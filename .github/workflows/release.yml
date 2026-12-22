@@ -24,11 +24,14 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        shell: pwsh
+        run: |
+          npm install --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Privacy & secrets guard
         run: npm run privacy:check
@@ -40,9 +43,12 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Run unit tests
+        shell: pwsh
         run: |
           node --test tests/securityAndLru.test.mjs tests/integrationAndSync.test.mjs tests/banIdentityAndAutostart.test.mjs tests/rconChatUtils.test.mjs tests/autoUpdaterUtils.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx tsx --test tests/chatLruCache.test.ts tests/panelFixesAndNodeLifecycle.test.ts tests/vaultMigration.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Configure package.json & Server config for current GitHub repo
         shell: pwsh
@@ -55,19 +61,19 @@ jobs:
           $overrideVer = "${{ inputs.release_version }}".Trim().TrimStart('v')
           if ($overrideVer) { $pkg.version = $overrideVer }
 
-          # 1. Client channel (default: latest -> latest.yml + Arma-Commander-Setup-<ver>.exe.blockmap)
+          # 1. Client channel (draft first so Server build can attach server.yml to the same release)
           $pkg.build.publish = @(
             @{
               provider = "github"
               owner = $owner
               repo = $repo
-              releaseType = "release"
+              releaseType = "draft"
               channel = "latest"
             }
           )
           $pkg | ConvertTo-Json -Depth 20 | Set-Content package.json -Encoding UTF8
 
-          # 2. Dedicated Server 24/7 config (channel: server -> server.yml + Arma-Commander-Server-Setup-<ver>.exe.blockmap)
+          # 2. Dedicated Server 24/7 config (channel: server -> server.yml + Server-Setup.exe.blockmap; publishes the release)
           $serverConfig = @{
             appId = "com.armacommander.server"
             productName = "Arma Commander Server"
@@ -106,10 +112,10 @@ jobs:
       - name: Build frontend (Vite)
         run: npm run build
 
-      - name: Build & Publish Client (Setup + .blockmap + latest.yml + Portable)
+      - name: Build & Upload Client (Setup + .blockmap + latest.yml + Portable)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CSC_IDENTITY_AUTO_DISCOVERY: false
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npx electron-builder --win nsis portable --x64 --publish always
 
       - name: Clean unpacked temp dir before Server build
@@ -127,8 +133,23 @@ jobs:
       - name: Build & Publish Server 24/7 (Setup + .blockmap + server.yml)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CSC_IDENTITY_AUTO_DISCOVERY: false
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npx electron-builder --win nsis --x64 --publish always --config electron-builder-server.json
+
+      - name: Publish Release (ensure not left in draft)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $tag = "v$($pkg.version)"
+          gh release edit $tag --draft=false 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Release $tag already published or not found via tag — listing releases:"
+            gh release list --limit 5
+          } else {
+            Write-Host "Release $tag is now PUBLIC!"
+          }
 
       - name: Cleanup temporary server build markers
         if: always()

@@ -27,6 +27,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const CHANGELOG_JSON_PATH = path.join(ROOT_DIR, 'src', 'data', 'changelog.json');
 const CHANGELOG_MD_PATH = path.join(ROOT_DIR, 'CHANGELOG.md');
 const PACKAGE_JSON_PATH = path.join(ROOT_DIR, 'package.json');
+const PACKAGE_LOCK_PATH = path.join(ROOT_DIR, 'package-lock.json');
 const APP_TSX_PATH = path.join(ROOT_DIR, 'src', 'App.tsx');
 const ELECTRON_MAIN_PATH = path.join(ROOT_DIR, 'electron', 'main.cjs');
 const ELECTRON_PRELOAD_PATH = path.join(ROOT_DIR, 'electron', 'preload.cjs');
@@ -140,6 +141,25 @@ function syncVersionInRuntimeFiles(version) {
       fs.writeFileSync(PACKAGE_JSON_PATH, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
       updated.push('package.json');
     }
+  }
+
+  if (fs.existsSync(PACKAGE_LOCK_PATH)) {
+    try {
+      const lock = JSON.parse(fs.readFileSync(PACKAGE_LOCK_PATH, 'utf8'));
+      let changed = false;
+      if (lock.version !== version) {
+        lock.version = version;
+        changed = true;
+      }
+      if (lock.packages && lock.packages[''] && lock.packages[''].version !== version) {
+        lock.packages[''].version = version;
+        changed = true;
+      }
+      if (changed) {
+        fs.writeFileSync(PACKAGE_LOCK_PATH, JSON.stringify(lock, null, 2) + '\n', 'utf8');
+        updated.push('package-lock.json');
+      }
+    } catch {}
   }
 
   if (fs.existsSync(APP_TSX_PATH)) {
