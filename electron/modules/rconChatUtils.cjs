@@ -375,6 +375,34 @@ function splitBattlEyeSayCommand(cmdStr, maxBytes = DEFAULT_MAX_SAY_COMMAND_BYTE
   return parts.map((p) => `${sayHeader}${p}`);
 }
 
+function isReforgerServerDescriptor(srv) {
+  if (!srv || typeof srv !== 'object') return false;
+  const gt = String(srv.gameType || srv.game_type || '').trim().toLowerCase();
+  const name = String(srv.name || srv.serverName || '').trim().toLowerCase();
+  const port = Number(srv.port) || 0;
+  return gt.includes('reforger') || name.includes('reforger') || port === 2001;
+}
+
+/**
+ * Detects non-chat Enfusion / Arma Reforger & BattlEye technical spam responses
+ * (such as `unknown command 'say -1 ...'`, `Found 37 mission(s) matching filter ""`,
+ * `{C47A1A6245A13B26}Missions/...conf` dumps) that should NEVER pollute MySQL `game_chat_logs`.
+ */
+function isReforgerOrSystemNoiseMessage(text) {
+  if (!text) return true;
+  const trimmed = String(text).trim();
+  if (!trimmed) return true;
+  if (/^unknown\s+command\b/i.test(trimmed)) return true;
+  if (/^invalid\s+command\b/i.test(trimmed)) return true;
+  if (/^command\s+not\s+found\b/i.test(trimmed)) return true;
+  if (/^found\s+\d+\s+mission\(s\)\s+matching\s+filter/i.test(trimmed)) return true;
+  if (/^\{[0-9A-Fa-f]{16}\}Missions\//m.test(trimmed)) return true;
+  if (/^Missions\/[^\r\n]+\.conf\b/im.test(trimmed)) return true;
+  if (/^Processing\s+Command:/i.test(trimmed)) return true;
+  if (/^No\s+players\s+connected/i.test(trimmed)) return true;
+  return false;
+}
+
 module.exports = {
   DEFAULT_MAX_SAY_COMMAND_BYTES,
   trimIncompleteTrailingUtf8,
@@ -383,4 +411,6 @@ module.exports = {
   parseIncomingRconChatLine,
   splitTextByUtf8ByteLimit,
   splitBattlEyeSayCommand,
+  isReforgerServerDescriptor,
+  isReforgerOrSystemNoiseMessage,
 };

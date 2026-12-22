@@ -8,6 +8,8 @@ const {
   reassembleServerBroadcast0x02,
   parseIncomingRconChatLine,
   splitBattlEyeSayCommand,
+  isReforgerServerDescriptor,
+  isReforgerOrSystemNoiseMessage,
 } = require('../electron/modules/rconChatUtils.cjs');
 
 function makePacket0x02(seq, payloadBuf) {
@@ -90,6 +92,27 @@ test('parseIncomingRconChatLine supports multiline messages and nicknames with c
   assert.equal(playerFmt.channel, 'group');
   assert.equal(playerFmt.senderName, 'Pilot');
   assert.equal(playerFmt.message, 'Нужна эвакуация на севере');
+});
+
+test('isReforgerOrSystemNoiseMessage filters Arma Reforger RCON command & mission dump spam while preserving real chat', () => {
+  assert.equal(
+    isReforgerOrSystemNoiseMessage("unknown command 'say -1 [ОБЪЯВЛЕНИЕ]: тест'"),
+    true
+  );
+  assert.equal(
+    isReforgerOrSystemNoiseMessage('Found 37 mission(s) matching filter "":'),
+    true
+  );
+  assert.equal(
+    isReforgerOrSystemNoiseMessage(
+      '{C47A1A6245A13B26}Missions/SP01_ReginaV2.conf\n{0648CDB32D6B02B3}Missions/SP02_AirSupport.conf'
+    ),
+    true
+  );
+  assert.equal(isReforgerOrSystemNoiseMessage('Привет всем на сервере!'), false);
+
+  assert.equal(isReforgerServerDescriptor({ gameType: 'Arma Reforger', name: 'Server 5' }), true);
+  assert.equal(isReforgerServerDescriptor({ gameType: 'Arma 3', name: 'Arma 3 CUP&RHS' }), false);
 });
 
 test('splitBattlEyeSayCommand splits long Russian say commands into <=120-byte UTF-8 chunks on word boundaries', () => {

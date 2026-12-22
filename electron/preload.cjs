@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-let appPackageVersion = '1.0.1';
+let appPackageVersion = '1.0.2';
 try {
   const path = require('path');
   const fs = require('fs');

@@ -51,6 +51,8 @@ const FORBIDDEN_RUNTIME_FILES = [
   '.node-tokens.json',
   '.node-running-servers.json',
   '.server-moderation-config.json',
+  '.server-moderation-audit.json',
+  '.admin-personal-prefs.json',
   '.server-presets.json',
   'arma-launch-settings.json',
   'arma-tray-settings.json',

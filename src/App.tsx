@@ -12,6 +12,18 @@ import { ServerModerationWorkspace } from './components/ServerModerationWorkspac
 import { LaunchSettingsForm } from './components/LaunchSettingsForm';
 import { AdminAuditLogPanel } from './components/AdminAuditLogPanel';
 import { ChatVisibilityFilterModal } from './components/ChatVisibilityFilterModal';
+import {
+  findStrictTargetServerForEvent,
+  findStrictRconSessionForServer,
+} from './utils/serverSessionMatch';
+import {
+  type AdminPersonalUiPreferences,
+  loadLocalAdminPersonalPrefs,
+  saveLocalAdminPersonalPrefs,
+  fetchServerAdminPersonalPrefs,
+  saveServerAdminPersonalPrefs,
+  pickNewerPersonalPrefs,
+} from './services/adminPersonalSettings';
 import { useModUpdateNotifications } from './hooks/useModUpdateNotifications';
 import { createDefaultBecProfile, type BecRssConfig } from './types/serverModeration';
 import {
@@ -393,7 +405,7 @@ import {
 import * as ReactWindow from 'react-window';
 import packageJsonMeta from '../package.json';
 
-export const FALLBACK_COMPILED_VERSION = '1.0.1';
+export const FALLBACK_COMPILED_VERSION = '1.0.2';
 export const FACTUAL_BUILTIN_APP_VERSION = (
   (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ||
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_VERSION) ||
@@ -4562,9 +4574,7 @@ export default function App() {
           String(chat.message || '').includes('[ИГРОК ПОДКЛЮЧИЛСЯ]') ||
           String(chat.message || '').includes('[ИГРОК ОТКЛЮЧИЛСЯ]')
         ) {
-          const matchedSrv =
-            serversRef.current.find(s => s.id === chat.serverId || (s.name && s.name === chat.serverName)) ||
-            currentServerRef.current;
+          const matchedSrv = findStrictTargetServerForEvent(serversRef.current, chat.serverId, chat.serverName);
           if (matchedSrv) {
             triggerServerUpdateByRconEvent(matchedSrv, 50);
           }
@@ -4573,9 +4583,7 @@ export default function App() {
         injectRealtimePlayerEvent(event);
         const srvId = event.data?.serverId || event.serverId;
         const srvName = event.data?.serverName || event.serverName;
-        const matchedSrv =
-          serversRef.current.find(s => s.id === srvId || (s.name && s.name === srvName)) ||
-          currentServerRef.current;
+        const matchedSrv = findStrictTargetServerForEvent(serversRef.current, srvId, srvName);
         if (matchedSrv && Array.isArray(event.data.players)) {
           const targetId = matchedSrv.id;
           const mappedPlayers: Player[] = event.data.players.map((rp: any, idx: number) => ({
@@ -4656,9 +4664,7 @@ export default function App() {
           }
         }
 
-        const matchedSrv =
-          serversRef.current.find(s => s.id === srvId || (s.name && s.name === srvName)) ||
-          currentServerRef.current;
+        const matchedSrv = findStrictTargetServerForEvent(serversRef.current, srvId, srvName);
         if (matchedSrv) {
           const targetId = matchedSrv.id;
           authoritativeServerPolledMapRef.current = { ...authoritativeServerPolledMapRef.current, [targetId]: true };
@@ -4811,6 +4817,13 @@ export default function App() {
         injectRealtimeAutomatedTasksConfigEvent(event.data);
       } else if (event.type === 'forbidden_nicks:mutation' && event.data) {
         injectRealtimeForbiddenNicksEvent(event.data);
+      } else if (
+        (event.type === 'bec:config_updated' ||
+          event.type === 'bec:audit_entry' ||
+          event.type === 'bec:audit_cleared') &&
+        typeof window !== 'undefined'
+      ) {
+        window.dispatchEvent(new CustomEvent('arma:bec_realtime', { detail: event }));
       } else if (event.type === 'chat_visibility_filter:updated' && event.data) {
         const viewerRole = currentUserRef.current?.role || '';
         injectRealtimeChatVisibilityFilterConfigEvent(event.data, viewerRole);
@@ -4833,9 +4846,7 @@ export default function App() {
         const kSrvId = event.data?.serverId || event.serverId;
         const kSrvName = event.data?.serverName || event.serverName || 'сервера';
         showToast(`👢 Админ ${kAdmin} кикнул ${kPlayer} с ${kSrvName} (${kReason})`);
-        const matchedSrv =
-          serversRef.current.find(s => s.id === kSrvId || (s.name && s.name === kSrvName)) ||
-          currentServerRef.current;
+        const matchedSrv = findStrictTargetServerForEvent(serversRef.current, kSrvId, kSrvName);
         if (matchedSrv) {
           const targetId = matchedSrv.id;
           const pData = event.data?.player;
@@ -4929,12 +4940,11 @@ export default function App() {
           activeServersList.forEach(srv => {
             const plainIp = resolveServerPlainIp(srv);
             const plainRconPort = resolveServerPlainRconPort(srv);
-            const sessionKey = plainIp ? `${plainIp}:${plainRconPort}` : '';
-            const sessionMatch = res.sessions?.find(
-              s =>
-                (s.serverId && s.serverId === srv.id) ||
-                (sessionKey && s.key === sessionKey) ||
-                (plainIp && s.ip === plainIp && (!plainRconPort || Number(s.rconPort) === Number(plainRconPort)))
+            const sessionMatch = findStrictRconSessionForServer(
+              res.sessions,
+              srv,
+              plainIp,
+              plainRconPort
             );
             if (!sessionMatch) return;
 
@@ -5056,9 +5066,7 @@ export default function App() {
 
       if (!isJoin && !isLeave) continue;
 
-      const targetSrv =
-        serversRef.current.find(s => s.id === logItem.serverId || (s.name && s.name === logItem.serverName)) ||
-        currentServerRef.current;
+      const targetSrv = findStrictTargetServerForEvent(serversRef.current, logItem.serverId, logItem.serverName);
       if (!targetSrv) continue;
 
       // Мгновенно обновляем локальный список игроков и счётчик сервера до завершения RCON-опроса
@@ -5252,13 +5260,15 @@ export default function App() {
   ) => {
     const allServers = serversRef.current;
     const activeSrv = currentServerRef.current;
+    const isCommand = task.type === 'command';
+    const isReforgerServer = (s: ArmaServer | null | undefined) =>
+      String(s?.gameType || '').toLowerCase().includes('reforger') ||
+      String(s?.name || '').toLowerCase().includes('reforger');
     const targetServers: ArmaServer[] =
       task.serverId === 'all'
-        ? allServers.length > 0
-          ? allServers
-          : activeSrv
-          ? [activeSrv]
-          : []
+        ? (allServers.length > 0 ? allServers : activeSrv ? [activeSrv] : []).filter(
+            s => isCommand || !isReforgerServer(s)
+          )
         : (() => {
             const matched =
               resolveConfiguredServerForTaskOrChat(task.serverId, task.serverName, allServers) ||
@@ -5266,6 +5276,10 @@ export default function App() {
               activeSrv;
             return matched ? [matched] : [];
           })();
+
+    if (targetServers.length === 0) {
+      return;
+    }
 
     const canonicalTaskServerId =
       task.serverId === 'all' ? 'all' : targetServers[0]?.id || task.serverId;
@@ -5275,7 +5289,6 @@ export default function App() {
         : targetServers[0]?.name || resolveAdminAssignedServerName(task.serverId, task.serverName, allServers);
 
     const nowStr = new Date().toISOString();
-    const isCommand = task.type === 'command';
     const rconCmd = isCommand ? task.content.trim() : `say -1 ${task.content.trim()}`;
     const senderNameTag = isCommand ? '[RCON SCHEDULER]' : '[AUTO-DISPATCH]';
 
@@ -7328,8 +7341,16 @@ export default function App() {
         const senderLabel = currentUser?.nickname || currentUser?.login || 'АДМИН';
         const formatted = `[ОБЪЯВЛЕНИЕ ${senderLabel}]: ${msgToSend}`;
         let sentCount = 0;
+        // Exclude Arma Reforger servers from standard BattlEye `say -1` global broadcasts (Reforger rejects `say -1` with spam)
+        const eligibleBroadcastServers = servers.filter(
+          srv =>
+            srv &&
+            srv.enabled !== false &&
+            !String(srv.gameType || '').toLowerCase().includes('reforger') &&
+            !String(srv.name || '').toLowerCase().includes('reforger')
+        );
         await Promise.allSettled(
-          servers.map(async srv => {
+          eligibleBroadcastServers.map(async srv => {
             try {
               const res = await executeRealRconCommand(srv, `say -1 ${formatted}`);
               if (res.authenticated) sentCount++;
@@ -7347,7 +7368,7 @@ export default function App() {
           })
         );
         if (!overrideMsg) setGlobalBroadcastText('');
-        showToast(`📢 Глобальное объявление отправлено на ${sentCount} из ${servers.length} серверов!`);
+        showToast(`📢 Глобальное объявление отправлено на ${sentCount} из ${eligibleBroadcastServers.length} серверов (Arma Reforger пропущен — не поддерживает say -1)!`);
       } finally {
         setIsSendingGlobalBroadcast(false);
       }
@@ -7666,31 +7687,41 @@ export default function App() {
     return {};
   });
 
+  const loadedLayoutAdminKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
+    const adminId = currentUser?.id || currentUser?.login || '';
+    if (!adminId) {
+      loadedLayoutAdminKeyRef.current = null;
+      return;
+    }
+    loadedLayoutAdminKeyRef.current = adminId;
     try {
-      const raw =
-        readEncryptedLocalStorage(clientLayoutStorageKey) ||
-        readEncryptedLocalStorage('arma_client_resize_layout_v1_default');
+      const raw = readEncryptedLocalStorage(clientLayoutStorageKey);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          if (parsed.colWidths) setClientColWidths(parsed.colWidths);
-          if (parsed.panelSizes) setClientPanelSizes(parsed.panelSizes);
+          setClientColWidths(parsed.colWidths || {});
+          setClientPanelSizes(parsed.panelSizes || {});
+          return;
         }
       }
+      setClientColWidths({});
+      setClientPanelSizes({});
     } catch {}
-  }, [clientLayoutStorageKey]);
+  }, [clientLayoutStorageKey, currentUser?.id, currentUser?.login]);
 
   useEffect(() => {
+    const adminId = currentUser?.id || currentUser?.login || '';
+    if (!adminId || loadedLayoutAdminKeyRef.current !== adminId) return;
     try {
       const payload = JSON.stringify({
         colWidths: clientColWidths,
         panelSizes: clientPanelSizes,
       });
       writeEncryptedLocalStorage(clientLayoutStorageKey, payload);
-      writeEncryptedLocalStorage('arma_client_resize_layout_v1_default', payload);
     } catch {}
-  }, [clientColWidths, clientPanelSizes, clientLayoutStorageKey]);
+  }, [clientColWidths, clientPanelSizes, clientLayoutStorageKey, currentUser?.id, currentUser?.login]);
 
   const startColumnResize = (
     colKey: string,
@@ -10812,6 +10843,215 @@ export default function App() {
     setCurrentUser(updatedUser);
     updateAdminAccount(updatedUser).catch(() => {});
   };
+
+  // --- STRICT PER-ADMINISTRATOR PERSONAL UI PREFERENCES (Local + Server Isolated Sync) ---
+  // Keeps fonts, themes, pipette colors, styles, sounds, notifications, window/block layout,
+  // and tab order strictly individual to each administrator without overwriting other admins.
+  const personalPrefsLoadedAdminRef = useRef<string | null>(null);
+  const personalPrefsSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isApplyingPersonalPrefsRef = useRef(false);
+
+  const applyPersonalPrefsSnapshot = useCallback((prefs: AdminPersonalUiPreferences | null) => {
+    isApplyingPersonalPrefsRef.current = true;
+    try {
+      if (!prefs) {
+        setUiTheme({ ...DEFAULT_UI_THEME });
+        setObjectOverrides([]);
+        setTextSizes({ ...DEFAULT_TEXT_SIZES });
+        setButtonColorTheme('amber');
+        setCustomButtonHex('#f59e0b');
+        setContourGlowColor('gold');
+        setCustomContourHex('#f59e0b');
+        setActiveHighlightColor('accent');
+        setCustomActiveHex('#3b82f6');
+        setUiAnimationsEnabled(true);
+        setAnimationType('pulse');
+        setAnimationSpeed('normal');
+        setAnimationIntensity('medium');
+        setUiScaleMode('auto');
+        setIsCompactTableDensity(false);
+        setTopInfoBarMode('full');
+        setAdminNotificationSettings(DEFAULT_ADMIN_NOTIFICATION_SETTINGS);
+        return;
+      }
+      if (prefs.uiTheme && typeof prefs.uiTheme === 'object') {
+        setUiTheme({ ...DEFAULT_UI_THEME, ...prefs.uiTheme });
+      }
+      if (Array.isArray(prefs.objectOverrides)) {
+        setObjectOverrides(prefs.objectOverrides);
+      }
+      if (prefs.textSizes && typeof prefs.textSizes === 'object') {
+        setTextSizes({ ...DEFAULT_TEXT_SIZES, ...prefs.textSizes });
+      }
+      if (prefs.buttonColorTheme) setButtonColorTheme(prefs.buttonColorTheme as any);
+      if (prefs.customButtonHex) setCustomButtonHex(prefs.customButtonHex);
+      if (prefs.contourGlowColor) setContourGlowColor(prefs.contourGlowColor as any);
+      if (prefs.customContourHex) setCustomContourHex(prefs.customContourHex);
+      if (prefs.activeHighlightColor) setActiveHighlightColor(prefs.activeHighlightColor as any);
+      if (prefs.customActiveHex) setCustomActiveHex(prefs.customActiveHex);
+      if (typeof prefs.uiAnimationsEnabled === 'boolean') setUiAnimationsEnabled(prefs.uiAnimationsEnabled);
+      if (prefs.animationType) setAnimationType(prefs.animationType as any);
+      if (prefs.animationSpeed) setAnimationSpeed(prefs.animationSpeed as any);
+      if (prefs.animationIntensity) setAnimationIntensity(prefs.animationIntensity as any);
+      if (prefs.uiScaleMode) setUiScaleMode(prefs.uiScaleMode);
+      if (typeof prefs.compactTableDensity === 'boolean') setIsCompactTableDensity(prefs.compactTableDensity);
+      if (prefs.topInfoBarMode === 'full' || prefs.topInfoBarMode === 'compact' || prefs.topInfoBarMode === 'hidden') {
+        setTopInfoBarMode(prefs.topInfoBarMode);
+      }
+      if (prefs.logFontFamily && ['mono', 'sans', 'consolas'].includes(prefs.logFontFamily)) {
+        setNetworkDartSettings((prev) => ({ ...prev, logFontFamily: prefs.logFontFamily! }));
+      }
+      if (prefs.adminNotificationSettings && typeof prefs.adminNotificationSettings === 'object') {
+        setAdminNotificationSettings({
+          ...DEFAULT_ADMIN_NOTIFICATION_SETTINGS,
+          ...prefs.adminNotificationSettings,
+          events: {
+            ...DEFAULT_ADMIN_NOTIFICATION_SETTINGS.events,
+            ...(prefs.adminNotificationSettings.events || {}),
+          },
+        });
+      }
+      if (prefs.clientColWidths && typeof prefs.clientColWidths === 'object') {
+        setClientColWidths(prefs.clientColWidths);
+      }
+      if (prefs.clientPanelSizes && typeof prefs.clientPanelSizes === 'object') {
+        setClientPanelSizes(prefs.clientPanelSizes);
+      }
+      if (prefs.monitoringLayoutMode === 'stacked' || prefs.monitoringLayoutMode === 'split') {
+        setMonitoringLayoutMode(prefs.monitoringLayoutMode);
+      }
+      if (prefs.playersColumnMode === 'auto' || prefs.playersColumnMode === '1col' || prefs.playersColumnMode === '2col') {
+        setPlayersColumnMode(prefs.playersColumnMode);
+      }
+      if (prefs.playersListHeightMode === 'compact' || prefs.playersListHeightMode === 'medium' || prefs.playersListHeightMode === 'full') {
+        setPlayersListHeightMode(prefs.playersListHeightMode);
+      }
+      if (Array.isArray(prefs.mainTabOrder) && prefs.mainTabOrder.length > 0) {
+        setMainTabOrder(normalizeTabOrder(prefs.mainTabOrder, DEFAULT_MAIN_TAB_ORDER));
+      }
+      if (Array.isArray(prefs.settingsTabOrder) && prefs.settingsTabOrder.length > 0) {
+        setSettingsTabOrder(normalizeTabOrder(prefs.settingsTabOrder, DEFAULT_SETTINGS_TAB_ORDER));
+      }
+      if (prefs.workspaceBlocks && typeof prefs.workspaceBlocks === 'object') {
+        setWorkspaceBlocks(prefs.workspaceBlocks);
+      }
+      if (prefs.universalTabBlocks && typeof prefs.universalTabBlocks === 'object') {
+        setUniversalTabBlocks(prefs.universalTabBlocks);
+      }
+    } finally {
+      setTimeout(() => {
+        isApplyingPersonalPrefsRef.current = false;
+      }, 150);
+    }
+  }, []);
+
+  useEffect(() => {
+    const adminKey = currentUser?.id || currentUser?.login || '';
+    if (!adminKey) {
+      personalPrefsLoadedAdminRef.current = null;
+      return;
+    }
+    if (personalPrefsLoadedAdminRef.current === adminKey) return;
+    personalPrefsLoadedAdminRef.current = adminKey;
+
+    let cancelled = false;
+    const localPrefs = loadLocalAdminPersonalPrefs(adminKey);
+    if (localPrefs) {
+      applyPersonalPrefsSnapshot(localPrefs);
+    }
+
+    fetchServerAdminPersonalPrefs(modApiBaseUrl, getActiveAdminAuthHeaders())
+      .then((remotePrefs) => {
+        if (cancelled) return;
+        const winner = pickNewerPersonalPrefs(localPrefs, remotePrefs);
+        if (winner && winner !== localPrefs) {
+          saveLocalAdminPersonalPrefs(adminKey, winner);
+          applyPersonalPrefsSnapshot(winner);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, currentUser?.login, modApiBaseUrl, applyPersonalPrefsSnapshot]);
+
+  useEffect(() => {
+    const adminKey = currentUser?.id || currentUser?.login || '';
+    if (!adminKey || personalPrefsLoadedAdminRef.current !== adminKey || isApplyingPersonalPrefsRef.current) {
+      return;
+    }
+    const snapshot: AdminPersonalUiPreferences = {
+      version: 3,
+      updatedAt: new Date().toISOString(),
+      uiTheme,
+      objectOverrides,
+      textSizes,
+      buttonColorTheme,
+      customButtonHex,
+      contourGlowColor,
+      customContourHex,
+      activeHighlightColor,
+      customActiveHex,
+      uiAnimationsEnabled,
+      animationType,
+      animationSpeed,
+      animationIntensity,
+      uiScaleMode,
+      compactTableDensity: isCompactTableDensity,
+      topInfoBarMode,
+      logFontFamily: networkDartSettings.logFontFamily,
+      adminNotificationSettings,
+      clientColWidths,
+      clientPanelSizes,
+      monitoringLayoutMode,
+      playersColumnMode,
+      playersListHeightMode,
+      mainTabOrder,
+      settingsTabOrder,
+      workspaceBlocks,
+      universalTabBlocks,
+    };
+    saveLocalAdminPersonalPrefs(adminKey, snapshot);
+    if (personalPrefsSyncTimerRef.current) {
+      clearTimeout(personalPrefsSyncTimerRef.current);
+    }
+    personalPrefsSyncTimerRef.current = setTimeout(() => {
+      personalPrefsSyncTimerRef.current = null;
+      void saveServerAdminPersonalPrefs(modApiBaseUrl, getActiveAdminAuthHeaders(), snapshot);
+    }, 600);
+  }, [
+    currentUser?.id,
+    currentUser?.login,
+    modApiBaseUrl,
+    uiTheme,
+    objectOverrides,
+    textSizes,
+    buttonColorTheme,
+    customButtonHex,
+    contourGlowColor,
+    customContourHex,
+    activeHighlightColor,
+    customActiveHex,
+    uiAnimationsEnabled,
+    animationType,
+    animationSpeed,
+    animationIntensity,
+    uiScaleMode,
+    isCompactTableDensity,
+    topInfoBarMode,
+    networkDartSettings.logFontFamily,
+    adminNotificationSettings,
+    clientColWidths,
+    clientPanelSizes,
+    monitoringLayoutMode,
+    playersColumnMode,
+    playersListHeightMode,
+    mainTabOrder,
+    settingsTabOrder,
+    workspaceBlocks,
+    universalTabBlocks,
+  ]);
 
   const handleReorderMainTabs = (draggedId: string, targetId: string) => {
     if (!draggedId || !targetId || draggedId === targetId) return;
@@ -30400,6 +30640,9 @@ function createWindow() {
                   {newServerGameType === 'Arma Reforger' ? (
                     <>
                       Для <strong>Arma Reforger</strong> стандартный игровой порт — <code className="text-amber-300 font-mono">2001</code>, порт RCON в <code className="text-amber-300 font-mono">config.json</code> / <code className="text-amber-300 font-mono">BEServer_x64.cfg</code> — <code className="text-amber-300 font-mono">19999</code> (или 2306), порт Steam Query (A2S) — <code className="text-amber-300 font-mono">17777</code>.
+                      <span className="block mt-1.5 text-emerald-300">
+                        🛡️ Активен режим «Только статус и список игроков»: системный RCON-спам Reforger (unknown command, списки миссий .conf) автоматически отфильтровывается и не сохраняется в БД, а автосообщения say -1 на Reforger пропускаются.
+                      </span>
                     </>
                   ) : (
                     <>

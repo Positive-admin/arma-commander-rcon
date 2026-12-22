@@ -120,12 +120,39 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
 
   const isDirtyRef = useRef(false);
   const saveSeqRef = useRef(0);
+  const lastLocalSaveTsRef = useRef(0);
   const latestConfigRef = useRef<BecConfig>(config);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     latestConfigRef.current = config;
   }, [config]);
+
+  // Real-time synchronization across ALL connected admin clients when any admin updates moderation settings or audit logs
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onBecRealtime = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (detail.type === 'bec:config_updated' && detail.data?.config) {
+        // Never overwrite active unsaved local edits or echo from our own save within the last 1.2s
+        if (isDirtyRef.current || Date.now() - lastLocalSaveTsRef.current < 1200) return;
+        const merged = createDefaultBecConfig(detail.data.config);
+        setConfig(merged);
+        latestConfigRef.current = merged;
+      } else if (detail.type === 'bec:audit_entry' && detail.data) {
+        const entry = detail.data as BecAuditEntry;
+        setAuditLogs((prev) => {
+          if (prev.some((x) => x.id === entry.id)) return prev;
+          return [entry, ...prev].slice(0, 300);
+        });
+      } else if (detail.type === 'bec:audit_cleared') {
+        setAuditLogs([]);
+      }
+    };
+    window.addEventListener('arma:bec_realtime', onBecRealtime);
+    return () => window.removeEventListener('arma:bec_realtime', onBecRealtime);
+  }, []);
 
   const fetchBecData = useCallback(async (force = false) => {
     setIsLoading(true);
@@ -190,6 +217,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
   const persistBecConfigToServer = useCallback(
     async (payloadCfg: BecConfig, silent = false) => {
       const seq = ++saveSeqRef.current;
+      lastLocalSaveTsRef.current = Date.now();
       if (!silent) setIsSaving(true);
       try {
         const resp = await fetch(`${apiBaseUrl}/api/bec/config`, {
@@ -207,6 +235,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
         if (resp.ok && json?.success) {
           if (seq === saveSeqRef.current) {
             isDirtyRef.current = false;
+            lastLocalSaveTsRef.current = Date.now();
             if (json.config) {
               const merged = createDefaultBecConfig(json.config);
               setConfig(merged);

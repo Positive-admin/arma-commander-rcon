@@ -16,6 +16,7 @@ const {
   serveUpdateAssetHttp,
   saveUploadedUpdateAssetStream,
 } = require('./modules/updateServerUtils.cjs');
+const { BridgeBecModerationRuntime } = require('./modules/becModerationRuntime.cjs');
 const {
   isScryptHash,
   hashPasswordScrypt,
@@ -59,6 +60,8 @@ const {
   reassembleServerBroadcast0x02,
   parseIncomingRconChatLine,
   splitBattlEyeSayCommand,
+  isReforgerServerDescriptor,
+  isReforgerOrSystemNoiseMessage,
 } = require('./modules/rconChatUtils.cjs');
 
 const APP_SERVER_VERSION = getAppPackageVersion('0.4.5');
@@ -496,6 +499,7 @@ function isNoisyRconSystemMessage(text) {
   if (!text) return true;
   const trimmed = String(text).trim();
   if (!trimmed) return true;
+  if (isReforgerOrSystemNoiseMessage(trimmed)) return true;
   // Filter out BattlEye RCon admin login / logout announcements & internal BE Master / Reforger command logs
   if (/^RCon admin #\d+\s*\([^)]+\)\s*logged in\.?$/i.test(trimmed)) return true;
   if (/^RCon admin #\d+\s*logged out\.?$/i.test(trimmed)) return true;
@@ -3313,16 +3317,20 @@ function findConfiguredServerForRconSession(sessionOrKey, explicitServerId) {
     };
   }
 
-  if (!ip) return servers[0] || null;
-  return (
-    servers.find((s) => s && decryptServerSecret(s.encryptedIp || s.ip || '') === ip) || {
-      id: `${ip}:${rconPort || 2306}`,
-      name: sessionName || `${ip}:${rconPort || 2306}`,
-      ip,
-      rconPort: rconPort || 2306,
-      chatRecordingEnabled: true,
-    }
-  );
+  if (!ip) return servers.length === 1 ? servers[0] : null;
+  // Match by IP alone ONLY if there is strictly ONE configured server on this IP;
+  // otherwise multiple servers sharing an IP (different ports) would contaminate each other!
+  const sameIpServers = servers.filter((s) => s && decryptServerSecret(s.encryptedIp || s.ip || '') === ip);
+  if (sameIpServers.length === 1) {
+    return sameIpServers[0];
+  }
+  return {
+    id: `${ip}:${rconPort || 2306}`,
+    name: sessionName || `${ip}:${rconPort || 2306}`,
+    ip,
+    rconPort: rconPort || 2306,
+    chatRecordingEnabled: true,
+  };
 }
 
 // Global active client connections for Real-Time Event Streaming (Electron IPC + WebSockets + SSE + Fast Ring Buffer)
@@ -3677,6 +3685,10 @@ async function persistLiveRconBroadcastToDatabase(session, rawText, evObj) {
 
   const msgText = String(rawText || '').trim();
   if (!msgText || isNoisyRconSystemMessage(msgText)) return;
+  // Arma Reforger status-and-players-only mode: never spam MySQL game_chat_logs with Reforger RCON system messages
+  if (isReforgerServerDescriptor(matchedSrv)) {
+    return;
+  }
   if (/^Player\s+#\d+\s+.+?\s+(?:connected|disconnected|kicked)/i.test(msgText)) return;
   if (/^Verified\s+GUID\s+\([0-9a-fA-F-]{8,64}\)\s+of\s+player\s+#\d+/i.test(msgText)) return;
 
@@ -4095,7 +4107,7 @@ async function connectAndInspectArmaServer(params = {}) {
   }
 
   const sessionKey = `${cleanIp}:${cleanRconPort}`;
-  const coalesceKey = `${sessionKey}:${cleanGamePort}`;
+  const coalesceKey = `${resolvedServerId || cleanIp}:${cleanRconPort}:${cleanGamePort}`;
 
   // 1. If a recent authoritative inspection completed recently, reuse it across concurrent admin clients
   // unless an administrator explicitly clicked manual refresh (`manualUserRefresh: true`).
@@ -4121,12 +4133,18 @@ async function connectAndInspectArmaServer(params = {}) {
   const inspectPromise = (async () => {
     const existingSession = persistentRconSessions.get(sessionKey);
 
-    // Query 'missions' on initial connection or once every 5 minutes (Note: BattlEye RCON has NO 'version' command!)
+    const isReforgerTarget =
+      String(gameType || '').toLowerCase().includes('reforger') ||
+      String(resolvedServerName || params.serverName || '').toLowerCase().includes('reforger') ||
+      Number(cleanGamePort) === 2001;
+
+    // Query 'missions' on initial connection or once every 5 minutes (skip for Arma Reforger to avoid 37-line mission list spam!)
     const needsMetadata =
-      !existingSession ||
-      !existingSession.authenticated ||
-      !existingSession.lastMetadataFetchAt ||
-      Date.now() - existingSession.lastMetadataFetchAt > 5 * 60 * 1000;
+      !isReforgerTarget &&
+      (!existingSession ||
+        !existingSession.authenticated ||
+        !existingSession.lastMetadataFetchAt ||
+        Date.now() - existingSession.lastMetadataFetchAt > 5 * 60 * 1000);
 
     const commandsToRun = needsMetadata ? ['players', 'missions'] : ['players'];
 
@@ -4816,6 +4834,7 @@ async function executeDirectRconCommand(body = {}) {
         /^(?:kick|ban|addban|removeban|#mission|#restart|#reassign)\b/i.test(String(c || '').trim())
       );
       if (modifiesServerState && result.authenticated) {
+        recentInspectCacheBySessionKey.delete(`${resolvedServerId || cleanIp}:${cleanRconPort}:${cleanGamePort}`);
         recentInspectCacheBySessionKey.delete(`${cleanIp}:${cleanRconPort}:${cleanGamePort}`);
         const sess = persistentRconSessions.get(`${cleanIp}:${cleanRconPort}`);
         if (sess) {
@@ -7479,10 +7498,10 @@ async function ensureMariaDbSchema(pool) {
 
   await loadPersistedSessionRevocations(pool).catch(() => {});
 
-  // Automatically purge any technical "RCon admin #X (...) logged in" and "BE Master" spam from game_chat_logs
+  // Automatically purge technical BattlEye & Arma Reforger RCON spam from game_chat_logs
   await pool
     .query(
-      `DELETE FROM \`game_chat_logs\` WHERE \`message\` LIKE 'RCon admin #% logged in%' OR \`message\` LIKE 'RCon admin #% logged out%' OR \`message\` LIKE '%BE Master%' OR \`message\` LIKE 'Master query timed out%'`
+      `DELETE FROM \`game_chat_logs\` WHERE \`message\` LIKE 'RCon admin #% logged in%' OR \`message\` LIKE 'RCon admin #% logged out%' OR \`message\` LIKE '%BE Master%' OR \`message\` LIKE 'Master query timed out%' OR \`message\` LIKE 'unknown command %' OR \`message\` LIKE 'Found % mission(s) matching filter%' OR \`message\` LIKE '{%}Missions/%.conf%'`
     )
     .catch(() => {});
 }
@@ -11687,12 +11706,27 @@ async function mutateMariaDB({ config, action, payload, _viewerAdmin = null }) {
         }
         break;
 
-      case 'logChat':
-        await mariaUpsertChatLog(pool, payload);
-        if (payload) {
-          broadcastRealtimeRconEvent('chat:message', payload, { serverId: payload.serverId, serverName: payload.serverName });
+      case 'logChat': {
+        if (!payload || isNoisyRconSystemMessage(payload.message)) {
+          break;
         }
+        const chatTargetSrv = (cloudFailoverState?.servers || []).find(
+          (s) => s && String(s.id) === String(payload.serverId || '')
+        );
+        if (
+          isReforgerServerDescriptor(chatTargetSrv || { serverName: payload.serverName }) &&
+          (payload.senderGuid === 'rcon-system-broadcast' ||
+            payload.senderGuid === 'system-timer' ||
+            payload.senderGuid === 'admin-broadcast' ||
+            payload.senderGuid === 'auto-dispatch' ||
+            String(payload.senderName || '').toLowerCase().includes('[battleye сервер]'))
+        ) {
+          break;
+        }
+        await mariaUpsertChatLog(pool, payload);
+        broadcastRealtimeRconEvent('chat:message', payload, { serverId: payload.serverId, serverName: payload.serverName });
         break;
+      }
 
       case 'deleteChatLog':
         if (payload && payload.id) {
@@ -12292,7 +12326,6 @@ async function mutateMariaDB({ config, action, payload, _viewerAdmin = null }) {
             adminId: r.admin_id || '',
             adminName:
               (r.admin_id && adminNickMap.get(String(r.admin_id))) ||
-              (r.admin_email && adminLoginMap.get(String(r.admin_email).toLowerCase())) ||
               r.admin_name ||
               'Admin',
             adminEmail: r.admin_email || '',
@@ -13605,6 +13638,28 @@ async function handleApiRequest(req, res) {
       }
       const status = listUpdateServerAssets(updatesDir);
       return sendJson(res, 200, { success: true, deleted: fileName, ...status });
+    }
+
+    if (url === '/api/admin/personal-prefs' && (req.method === 'GET' || req.method === 'PUT')) {
+      const authCheck = await verifyAdminPermission(req, {}, null);
+      if (!authCheck.authorized || !authCheck.admin) {
+        return sendJson(res, authCheck.statusCode || 401, {
+          success: false,
+          error: authCheck.error || 'Требуется авторизация администратора',
+        });
+      }
+      const adminId = String(authCheck.admin.id || authCheck.admin.login || '').trim();
+      if (!adminId) {
+        return sendJson(res, 400, { success: false, error: 'Не удалось определить идентификатор администратора' });
+      }
+      if (req.method === 'GET') {
+        const prefs = await loadAdminPersonalUiPrefs(adminId);
+        return sendJson(res, 200, { success: true, adminId, prefs });
+      }
+      const body = (await parseJsonBody(req)) || {};
+      const incomingPrefs = body.prefs && typeof body.prefs === 'object' ? body.prefs : body;
+      const saved = await saveAdminPersonalUiPrefs(adminId, incomingPrefs);
+      return sendJson(res, 200, { success: true, adminId, prefs: saved });
     }
 
     if (url === '/api/geoip' && req.method === 'GET') {
@@ -15939,7 +15994,8 @@ async function handleApiRequest(req, res) {
           });
         }
         const cfg = await loadBridgeModerationConfig();
-        return sendJson(res, 200, { success: true, config: sanitizeModerationConfigForClient(cfg) });
+        const auditLogs = loadBridgeModerationAuditLogs().slice(0, 150);
+        return sendJson(res, 200, { success: true, config: sanitizeModerationConfigForClient(cfg), auditLogs });
       }
 
       if (becOp === 'config' && req.method === 'PUT') {
@@ -15986,12 +16042,13 @@ async function handleApiRequest(req, res) {
         return sendJson(res, 200, { success: true, logs: filtered.slice(0, limit) });
       }
 
-      if (becOp === 'audit-logs' && req.method === 'DELETE') {
+      if ((becOp === 'audit-logs' && req.method === 'DELETE') || (becOp === 'audit-logs/clear' && req.method === 'POST')) {
         const authCheck = await verifyAdminPermission(req, {}, 'master_or_senior');
         if (!authCheck.authorized) {
           return sendJson(res, authCheck.statusCode || 403, { success: false, error: authCheck.error });
         }
         clearBridgeModerationAuditLogs();
+        broadcastRealtimeRconEvent('bec:audit_cleared', { ts: Date.now() });
         return sendJson(res, 200, { success: true });
       }
 
@@ -16940,24 +16997,227 @@ async function saveBridgeModerationConfig(nextConfig, updatedBy = 'Admin') {
   });
   bridgeModerationConfigCache = normalized;
   try {
-    const tmpPath = `${BRIDGE_MODERATION_CONFIG_FILE}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(normalized, null, 2), 'utf8');
-    fs.renameSync(tmpPath, BRIDGE_MODERATION_CONFIG_FILE);
+    atomicWriteFileSync(BRIDGE_MODERATION_CONFIG_FILE, JSON.stringify(normalized, null, 2));
   } catch {}
   try {
     if (activeMariaConfig && activeMariaConfig.host && !isMysqlFailoverActive) {
       const pool = await getMariaPool(activeMariaConfig, 3000);
       if (pool) {
+        const serialized = JSON.stringify(normalized);
         await pool.execute(
           `INSERT INTO \`ai_bot_state_store\` (\`store_key\`, \`payload_json\`) VALUES ('server_moderation_config', ?)
            ON DUPLICATE KEY UPDATE \`payload_json\` = VALUES(\`payload_json\`), \`updated_at\` = CURRENT_TIMESTAMP`,
-          [JSON.stringify(normalized)]
+          [serialized]
         );
+        await pool
+          .execute(
+            `CREATE TABLE IF NOT EXISTS \`arma_kv_settings\` (
+              \`setting_key\` VARCHAR(128) NOT NULL PRIMARY KEY,
+              \`setting_value\` LONGTEXT NOT NULL,
+              \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+          )
+          .catch(() => {});
+        await pool
+          .execute(
+            `INSERT INTO \`arma_kv_settings\` (\`setting_key\`, \`setting_value\`) VALUES ('bec_config', ?)
+             ON DUPLICATE KEY UPDATE \`setting_value\` = VALUES(\`setting_value\`), \`updated_at\` = CURRENT_TIMESTAMP`,
+            [serialized]
+          )
+          .catch(() => {});
       }
     }
   } catch {}
   broadcastRealtimeRconEvent('bec:config_updated', { config: sanitizeModerationConfigForClient(normalized) });
   return normalized;
+}
+
+const ADMIN_PERSONAL_PREFS_FILE = path.join(SERVER_DATA_DIR, '.admin-personal-prefs.json');
+let adminPersonalPrefsCache = null;
+
+function readLocalAdminPrefsMap() {
+  if (adminPersonalPrefsCache && typeof adminPersonalPrefsCache === 'object') {
+    return adminPersonalPrefsCache;
+  }
+  try {
+    if (fs.existsSync(ADMIN_PERSONAL_PREFS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_PERSONAL_PREFS_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        adminPersonalPrefsCache = parsed;
+        return adminPersonalPrefsCache;
+      }
+    }
+  } catch {}
+  adminPersonalPrefsCache = {};
+  return adminPersonalPrefsCache;
+}
+
+async function loadAdminPersonalUiPrefs(adminId) {
+  const cleanId = String(adminId || '').trim();
+  if (!cleanId) return null;
+  const storeKey = `admin_ui_prefs:${cleanId.slice(0, 48)}`;
+  try {
+    if (activeMariaConfig && activeMariaConfig.host && !isMysqlFailoverActive) {
+      const pool = await getMariaPool(activeMariaConfig, 2500);
+      if (pool) {
+        const [rows] = await pool.query(
+          'SELECT `payload_json` FROM `ai_bot_state_store` WHERE `store_key` = ? LIMIT 1',
+          [storeKey]
+        );
+        if (Array.isArray(rows) && rows[0] && rows[0].payload_json) {
+          const parsed = JSON.parse(rows[0].payload_json);
+          if (parsed && typeof parsed === 'object') {
+            const map = readLocalAdminPrefsMap();
+            map[cleanId] = parsed;
+            return parsed;
+          }
+        }
+      }
+    }
+  } catch {}
+  const map = readLocalAdminPrefsMap();
+  return map[cleanId] || null;
+}
+
+async function saveAdminPersonalUiPrefs(adminId, prefs) {
+  const cleanId = String(adminId || '').trim();
+  if (!cleanId || !prefs || typeof prefs !== 'object') return null;
+  const normalized = {
+    ...prefs,
+    updatedAt: prefs.updatedAt || new Date().toISOString(),
+  };
+  const map = readLocalAdminPrefsMap();
+  map[cleanId] = normalized;
+  try {
+    atomicWriteFileSync(ADMIN_PERSONAL_PREFS_FILE, JSON.stringify(map, null, 2));
+  } catch {}
+  const storeKey = `admin_ui_prefs:${cleanId.slice(0, 48)}`;
+  try {
+    if (activeMariaConfig && activeMariaConfig.host && !isMysqlFailoverActive) {
+      const pool = await getMariaPool(activeMariaConfig, 2500);
+      if (pool) {
+        await pool.execute(
+          `INSERT INTO \`ai_bot_state_store\` (\`store_key\`, \`payload_json\`) VALUES (?, ?)
+           ON DUPLICATE KEY UPDATE \`payload_json\` = VALUES(\`payload_json\`), \`updated_at\` = CURRENT_TIMESTAMP`,
+          [storeKey, JSON.stringify(normalized)]
+        );
+      }
+    }
+  } catch {}
+  return normalized;
+}
+
+function appendBridgeModerationAuditEntry(entry) {
+  if (!entry || typeof entry !== 'object') return;
+  const logs = loadBridgeModerationAuditLogs();
+  logs.unshift(entry);
+  if (logs.length > 500) logs.length = 500;
+  try {
+    atomicWriteFileSync(BRIDGE_MODERATION_AUDIT_FILE, JSON.stringify(logs, null, 2));
+  } catch {}
+  try {
+    broadcastRealtimeRconEvent('bec:audit_entry', entry, { serverId: entry.serverId || '' });
+  } catch {}
+}
+
+let defaultBridgeBecRuntime = null;
+function ensureDefaultBridgeBecRuntime() {
+  if (becRuntimeHooks) return;
+  if (!defaultBridgeBecRuntime) {
+    defaultBridgeBecRuntime = new BridgeBecModerationRuntime({
+      getConfig: () => bridgeModerationConfigCache || createDefaultBridgeBecConfig({}),
+      sendRcon: async (server, command) => {
+        if (!server || !command) return { success: false };
+        const ip = decryptServerSecret(server.ip || server.host || '');
+        const rconPort = Number(server.rconPort || server.rcon_port || server.port || 2306);
+        const rconPassword = decryptServerSecret(server.rconPassword || server.rcon_password || '');
+        if (!ip || !rconPassword) return { success: false };
+        return executeDirectRconCommand({
+          serverId: server.id,
+          serverName: server.name,
+          ip,
+          port: Number(server.port) || 2302,
+          rconPort,
+          rconPassword,
+          gameType: server.gameType || 'Arma 3',
+          command,
+        }).catch(() => ({ success: false }));
+      },
+      getAdminIdentities: () => {
+        const guids = new Set();
+        const ips = new Set();
+        const nicks = new Set();
+        const admins = Array.isArray(cloudFailoverState?.adminAccounts) ? cloudFailoverState.adminAccounts : [];
+        for (const a of admins) {
+          if (!a || a.isActive === false) continue;
+          if (a.trustedIp) ips.add(String(a.trustedIp).trim());
+          if (a.lastLoginIp) ips.add(String(a.lastLoginIp).trim());
+          if (a.nickname) nicks.add(String(a.nickname).trim().toLowerCase());
+          if (a.steamGuid) guids.add(String(a.steamGuid).trim().toLowerCase());
+        }
+        return { guids, ips, nicks };
+      },
+      getActiveServers: () => (Array.isArray(cloudFailoverState?.servers) ? cloudFailoverState.servers : []),
+      recordAudit: (entry) => appendBridgeModerationAuditEntry(entry),
+      onWarningBan: async (server, player, reason, durationMin) => {
+        const guid = String(player?.guid || '').trim();
+        const target = guid && !guid.startsWith('a2s-') ? guid : String(player?.ip || '').trim();
+        if (!target) return;
+        const mins = Math.max(0, Number(durationMin) || 60);
+        const ip = decryptServerSecret(server.ip || server.host || '');
+        const rconPort = Number(server.rconPort || server.rcon_port || server.port || 2306);
+        const rconPassword = decryptServerSecret(server.rconPassword || server.rcon_password || '');
+        if (ip && rconPassword) {
+          await executeDirectRconCommand({
+            serverId: server.id,
+            serverName: server.name,
+            ip,
+            port: Number(server.port) || 2302,
+            rconPort,
+            rconPassword,
+            gameType: server.gameType || 'Arma 3',
+            command: `addBan ${target} ${mins} [BattlEye] ${reason}`,
+          }).catch(() => {});
+        }
+        await mutateMariaDB({
+          config: activeMariaConfig,
+          action: 'addBan',
+          payload: {
+            id: `ban-bec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            playerName: player?.name || 'Unknown',
+            playerGuid: guid,
+            targetGuid: guid,
+            targetIp: player?.ip || '',
+            banType: guid ? 'guid' : 'ip',
+            reason: `[Авто-модерация] ${reason}`,
+            duration: mins === 0 ? 'Перманентно' : `${mins} мин.`,
+            bannedBy: 'BattlEye',
+            bannedAt: new Date().toISOString(),
+            expiresAt: mins === 0 ? 'PERMANENT' : new Date(Date.now() + mins * 60000).toISOString(),
+            serverId: server.id,
+            active: true,
+          },
+        }).catch(() => {});
+      },
+    });
+    defaultBridgeBecRuntime.startRssScheduler();
+  }
+  becRuntimeHooks = {
+    onChatMessage: async ({ server, session, chat }) => {
+      if (!chat) return;
+      const livePlayers = session && session.livePlayersBySlot ? Array.from(session.livePlayersBySlot.values()) : [];
+      await defaultBridgeBecRuntime.onChatMessage({
+        server,
+        message: chat.message,
+        senderName: chat.senderName,
+        senderGuid: chat.senderGuid,
+        players: livePlayers,
+      });
+    },
+    onPlayersPoll: async ({ server, players }) => {
+      await defaultBridgeBecRuntime.onPlayersPoll({ server, players });
+    },
+  };
 }
 
 function loadBridgeModerationAuditLogs() {
@@ -19883,12 +20143,12 @@ async function processServerScheduledTasksLoop() {
         }
         broadcastRealtimeRconEvent('task:mutation', { action: 'save', task: updatedTask }, { taskId: task.id });
 
+        const isCommand = task.type === 'command';
         const targetServers =
           task.serverId === 'all'
-            ? servers.filter((s) => s && s.enabled !== false)
+            ? servers.filter((s) => s && s.enabled !== false && (isCommand || !isReforgerServerDescriptor(s)))
             : servers.filter((s) => s && s.enabled !== false && (String(s.id) === String(task.serverId) || (task.serverName && s.name === task.serverName)));
 
-        const isCommand = task.type === 'command';
         const rconCmd = isCommand ? String(task.content || '').trim() : `say -1 ${String(task.content || '').trim()}`;
         const senderNameTag = isCommand ? '[RCON SCHEDULER]' : '[AUTO-DISPATCH]';
 
@@ -20087,6 +20347,11 @@ function startServerEngine() {
   serverEngineStarted = true;
   loadServerRuntimeConfig();
   loadServerAdminsConfigFile();
+  loadBridgeModerationConfig()
+    .catch(() => {})
+    .finally(() => {
+      ensureDefaultBridgeBecRuntime();
+    });
   bootstrapServerFromSql(true).finally(() => {
     setTimeout(ensureAllConfiguredServersRconConnected, 500);
   });

@@ -53,6 +53,8 @@ const EXCLUDED_FILES = new Set([
   'server-cluster.json',
   '.server-cluster-peers.json',
   '.server-moderation-config.json',
+  '.server-moderation-audit.json',
+  '.admin-personal-prefs.json',
   '.node-tokens.json',
   '.node-running-servers.json',
   '.server-presets.json',
