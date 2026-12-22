@@ -10,6 +10,13 @@ const os = require('os');
 const { exec } = require('child_process');
 const serverCluster = require('./serverCluster.cjs');
 const {
+  isSafeUpdateAssetFilename,
+  ensureUpdatesDirectory,
+  listUpdateServerAssets,
+  serveUpdateAssetHttp,
+  saveUploadedUpdateAssetStream,
+} = require('./modules/updateServerUtils.cjs');
+const {
   isScryptHash,
   hashPasswordScrypt,
   verifyPasswordAgainstStored,
@@ -13378,7 +13385,7 @@ function sendJson(res, status, data) {
       'Content-Type': 'application/json; charset=utf-8',
       'Access-Control-Allow-Origin': resolveCorsOrigin(reqOrigin),
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Arma-Admin-Id, X-Admin-Login, X-Admin-Token, X-Cluster-Secret, X-Master-Recovery-Token, X-Master-Device-Id, X-Master-Hardware-Sig, X-Master-Remember-Token',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Arma-Admin-Id, X-Admin-Login, X-Admin-Token, X-Cluster-Secret, X-Master-Recovery-Token, X-Master-Device-Id, X-Master-Hardware-Sig, X-Master-Remember-Token, X-Update-Filename',
       'Vary': 'Origin, Accept-Encoding',
     };
     if (status === 429 && data && Number(data.retryAfterSec) > 0) {
@@ -13523,6 +13530,83 @@ async function handleApiRequest(req, res) {
   const url = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
 
   try {
+    // ========================================================================
+    // SELF-HOSTED DIFFERENTIAL UPDATE SERVER (`/api/updates/*`)
+    // Works inside Russia without VPN — serves latest.yml, server.yml, Setup.exe & .blockmap with HTTP Range (206)
+    // ========================================================================
+    if (url === '/api/updates/status' && req.method === 'GET') {
+      const updatesDir = ensureUpdatesDirectory(SERVER_DATA_DIR);
+      const status = listUpdateServerAssets(updatesDir);
+      return sendJson(res, 200, { success: true, ...status });
+    }
+
+    if (url === '/api/updates/upload' && req.method === 'POST') {
+      const masterAuth = await verifyMasterAdminRequest(req, {});
+      if (!masterAuth.authorized) {
+        return sendJson(res, masterAuth.statusCode || 403, {
+          success: false,
+          error: masterAuth.error || 'Загрузка файлов обновлений доступна только Мастер-Администратору',
+        });
+      }
+      const qs = (req.url || '').split('?')[1] || '';
+      const params = new URLSearchParams(qs);
+      const rawName = String(req.headers['x-update-filename'] || params.get('filename') || '').trim();
+      let decodedName = rawName;
+      try {
+        decodedName = decodeURIComponent(rawName);
+      } catch {}
+      const updatesDir = ensureUpdatesDirectory(SERVER_DATA_DIR);
+      try {
+        const result = await saveUploadedUpdateAssetStream(req, updatesDir, decodedName);
+        return sendJson(res, 200, {
+          success: true,
+          filename: result.filename,
+          size: result.size,
+          ...result.status,
+        });
+      } catch (uploadErr) {
+        return sendJson(res, 400, {
+          success: false,
+          error: uploadErr?.message || 'Ошибка сохранения файла обновления',
+        });
+      }
+    }
+
+    if (url.startsWith('/api/updates/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const rawFile = url.slice('/api/updates/'.length);
+      let fileName = rawFile;
+      try {
+        fileName = decodeURIComponent(rawFile);
+      } catch {}
+      const updatesDir = ensureUpdatesDirectory(SERVER_DATA_DIR);
+      return serveUpdateAssetHttp(req, res, updatesDir, fileName);
+    }
+
+    if (url.startsWith('/api/updates/') && req.method === 'DELETE') {
+      const masterAuth = await verifyMasterAdminRequest(req, {});
+      if (!masterAuth.authorized) {
+        return sendJson(res, masterAuth.statusCode || 403, {
+          success: false,
+          error: masterAuth.error || 'Удаление файлов обновлений доступно только Мастер-Администратору',
+        });
+      }
+      const rawFile = url.slice('/api/updates/'.length);
+      let fileName = rawFile;
+      try {
+        fileName = decodeURIComponent(rawFile);
+      } catch {}
+      if (!isSafeUpdateAssetFilename(fileName)) {
+        return sendJson(res, 400, { success: false, error: 'Недопустимое имя файла обновления' });
+      }
+      const updatesDir = ensureUpdatesDirectory(SERVER_DATA_DIR);
+      const targetPath = path.join(updatesDir, fileName);
+      if (fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+      }
+      const status = listUpdateServerAssets(updatesDir);
+      return sendJson(res, 200, { success: true, deleted: fileName, ...status });
+    }
+
     if (url === '/api/geoip' && req.method === 'GET') {
       const authCheck = await verifyAdminPermission(req, {}, null);
       if (!authCheck.authorized) {

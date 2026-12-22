@@ -393,7 +393,7 @@ import {
 import * as ReactWindow from 'react-window';
 import packageJsonMeta from '../package.json';
 
-export const FALLBACK_COMPILED_VERSION = '1.0.0';
+export const FALLBACK_COMPILED_VERSION = '1.0.1';
 export const FACTUAL_BUILTIN_APP_VERSION = (
   (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ||
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_VERSION) ||
@@ -8954,13 +8954,122 @@ export default function App() {
   const updateSourceType = mysqlConfig.updateSourceType || 'github';
   const githubReleaseUrl =
     mysqlConfig.githubReleaseUrl || 'https://github.com/Positive-admin/arma-commander-rcon/releases';
+  const serverUpdatesBaseUrl = useMemo(() => {
+    const base = String(modApiBaseUrl || '').trim().replace(/\/+$/, '');
+    if (base && /^https?:\/\//i.test(base)) {
+      return `${base}/api/updates`;
+    }
+    if (typeof window !== 'undefined' && window.location && /^https?:$/i.test(window.location.protocol)) {
+      return `${window.location.origin}/api/updates`;
+    }
+    return '';
+  }, [modApiBaseUrl]);
+
+  const [serverUpdatesStatus, setServerUpdatesStatus] = useState<{
+    updatesDir?: string;
+    clientVersion?: string;
+    serverVersion?: string;
+    readyForClientDelta?: boolean;
+    readyForServerDelta?: boolean;
+    files?: Array<{ name: string; size: number; updatedAt: string }>;
+  } | null>(null);
+  const [isLoadingServerUpdatesStatus, setIsLoadingServerUpdatesStatus] = useState(false);
+  const [isUploadingUpdateAsset, setIsUploadingUpdateAsset] = useState(false);
+  const [updateUploadStatusText, setUpdateUploadStatusText] = useState('');
+
+  const refreshServerUpdatesStatus = useCallback(async () => {
+    if (!serverUpdatesBaseUrl) return;
+    setIsLoadingServerUpdatesStatus(true);
+    try {
+      const resp = await fetch(`${serverUpdatesBaseUrl}/status`, {
+        headers: getActiveAdminAuthHeaders(),
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data && data.success) {
+        setServerUpdatesStatus(data);
+      }
+    } catch {
+      // ignore if server is unreachable
+    } finally {
+      setIsLoadingServerUpdatesStatus(false);
+    }
+  }, [serverUpdatesBaseUrl]);
+
+  useEffect(() => {
+    if (currentUser?.role === 'master' && activeTab === 'master') {
+      void refreshServerUpdatesStatus();
+    }
+  }, [currentUser?.role, activeTab, refreshServerUpdatesStatus]);
+
+  const handleUploadUpdateAssets = useCallback(
+    async (fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0 || !serverUpdatesBaseUrl) return;
+      setIsUploadingUpdateAsset(true);
+      let okCount = 0;
+      try {
+        const filesArr = Array.from(fileList);
+        for (let i = 0; i < filesArr.length; i++) {
+          const file = filesArr[i];
+          setUpdateUploadStatusText(`Загрузка ${i + 1}/${filesArr.length}: ${file.name}...`);
+          const resp = await fetch(
+            `${serverUpdatesBaseUrl}/upload?filename=${encodeURIComponent(file.name)}`,
+            {
+              method: 'POST',
+              headers: {
+                ...getActiveAdminAuthHeaders(),
+                'Content-Type': 'application/octet-stream',
+                'X-Update-Filename': encodeURIComponent(file.name),
+              },
+              body: file,
+            }
+          );
+          const data = await resp.json().catch(() => null);
+          if (!resp.ok || !data?.success) {
+            throw new Error(data?.error || `Ошибка загрузки ${file.name} (HTTP ${resp.status})`);
+          }
+          setServerUpdatesStatus(data);
+          okCount += 1;
+        }
+        showToast(`✅ Загружено файлов обновления на сервер: ${okCount}. Клиенты готовы к дельта-обновлению без VPN!`);
+      } catch (err: any) {
+        showToast(`❌ ${err?.message || 'Ошибка загрузки файлов обновления'}`);
+      } finally {
+        setIsUploadingUpdateAsset(false);
+        setUpdateUploadStatusText('');
+      }
+    },
+    [serverUpdatesBaseUrl]
+  );
+
+  const handleDeleteUpdateAsset = useCallback(
+    async (filename: string) => {
+      if (!serverUpdatesBaseUrl || !filename) return;
+      try {
+        const resp = await fetch(`${serverUpdatesBaseUrl}/${encodeURIComponent(filename)}`, {
+          method: 'DELETE',
+          headers: getActiveAdminAuthHeaders(),
+        });
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data?.success) {
+          setServerUpdatesStatus(data);
+          showToast(`🗑️ Файл ${filename} удалён с сервера обновлений`);
+        } else {
+          showToast(`❌ ${data?.error || 'Не удалось удалить файл'}`);
+        }
+      } catch (err: any) {
+        showToast(`❌ ${err?.message || 'Ошибка удаления файла'}`);
+      }
+    },
+    [serverUpdatesBaseUrl]
+  );
 
   // Resolved Yandex.Disk public URL for downloading updates
   const resolvedYandexDiskUpdateUrl = useMemo(() => {
     const raw = (mysqlConfig.yandexDiskUrl || mysqlConfig.updateServerUrl || YANDEX_DISK_PUBLIC_URL).trim();
     if (
       !raw ||
-      raw.toLowerCase().startsWith('ftp://')
+      raw.toLowerCase().startsWith('ftp://') ||
+      raw.includes('/api/updates')
     ) {
       return YANDEX_DISK_PUBLIC_URL;
     }
@@ -8968,20 +9077,28 @@ export default function App() {
   }, [mysqlConfig.yandexDiskUrl, mysqlConfig.updateServerUrl]);
 
   const resolvedUpdateUrl = useMemo(() => {
+    if (updateSourceType === 'server') {
+      return serverUpdatesBaseUrl || (mysqlConfig.updateServerUrl || '').trim();
+    }
     if (updateSourceType === 'github') {
-      return githubReleaseUrl.trim() || 'https://github.com/';
+      return githubReleaseUrl.trim() || 'https://github.com/Positive-admin/arma-commander-rcon/releases';
     }
     return resolvedYandexDiskUpdateUrl;
-  }, [updateSourceType, githubReleaseUrl, resolvedYandexDiskUpdateUrl]);
+  }, [updateSourceType, serverUpdatesBaseUrl, mysqlConfig.updateServerUrl, githubReleaseUrl, resolvedYandexDiskUpdateUrl]);
 
   const openAppUpdateUrl = useCallback(
     (targetVersion?: string) => {
-      openExternalBrowserUrl(resolvedUpdateUrl);
+      const externalTarget =
+        updateSourceType === 'server'
+          ? githubReleaseUrl.trim() || 'https://github.com/Positive-admin/arma-commander-rcon/releases'
+          : resolvedUpdateUrl;
+      openExternalBrowserUrl(externalTarget);
       const verLabel = targetVersion ? ` v${String(targetVersion).replace(/^v/i, '')}` : '';
-      const sourceName = updateSourceType === 'github' ? 'GitHub Releases' : 'Яндекс.Диск';
+      const sourceName =
+        updateSourceType === 'yandex' ? 'Яндекс.Диск' : 'GitHub Releases';
       showToast(`🌐 Открыт источник ${sourceName} для скачивания обновления${verLabel}`);
     },
-    [resolvedUpdateUrl, updateSourceType]
+    [resolvedUpdateUrl, githubReleaseUrl, updateSourceType]
   );
 
   const openYandexDiskForUpdate = openAppUpdateUrl;
@@ -9020,11 +9137,21 @@ export default function App() {
     const finalChangelog = mysqlConfig.changelog || getLatestProjectChangelog(trimmed);
 
     // Sync announced version and update source URL to MySQL / MariaDB config for all clients
-    const chosenSourceType: 'github' | 'yandex' = mysqlConfig.updateSourceType === 'yandex' ? 'yandex' : 'github';
+    const chosenSourceType: 'server' | 'github' | 'yandex' =
+      mysqlConfig.updateSourceType === 'server'
+        ? 'server'
+        : mysqlConfig.updateSourceType === 'yandex'
+        ? 'yandex'
+        : 'github';
     const chosenGithubUrl =
       (mysqlConfig.githubReleaseUrl || '').trim() ||
       'https://github.com/Positive-admin/arma-commander-rcon/releases';
-    const chosenUpdateUrl = chosenSourceType === 'yandex' ? resolvedYandexDiskUpdateUrl : chosenGithubUrl;
+    const chosenUpdateUrl =
+      chosenSourceType === 'server'
+        ? serverUpdatesBaseUrl || chosenGithubUrl
+        : chosenSourceType === 'yandex'
+        ? resolvedYandexDiskUpdateUrl
+        : chosenGithubUrl;
 
     const updatedMysqlConfig: MySQLConfig = {
       ...mysqlConfig,
@@ -9050,11 +9177,17 @@ export default function App() {
       yandexDiskUrl: resolvedYandexDiskUpdateUrl,
       updateSourceType: chosenSourceType,
       githubReleaseUrl: chosenGithubUrl,
+      updateServerUrl: chosenUpdateUrl,
     });
 
-    const sourceLabel = (mysqlConfig.updateSourceType || 'github') === 'yandex' ? 'Яндекс.Диск' : 'GitHub Releases';
+    const sourceLabel =
+      chosenSourceType === 'server'
+        ? 'Свой сервер (/api/updates, без VPN)'
+        : chosenSourceType === 'yandex'
+        ? 'Яндекс.Диск'
+        : 'GitHub Releases';
     showToast(
-      `📢 Версия v${trimmed} анонсирована в MySQL! У всех клиентов загорелся статус «Версия устарела» с переходом на ${sourceLabel}.`
+      `📢 Версия v${trimmed} анонсирована в MySQL! У всех клиентов загорелся статус «Версия устарела» → ${sourceLabel}.`
     );
   };
 
@@ -9143,8 +9276,13 @@ export default function App() {
         isLatest: !isNewer,
       });
 
-      if (window.electronAPI?.checkForUpdates && updaterCapabilities.canAutoUpdate) {
-        await window.electronAPI.checkForUpdates(resolvedUpdateUrl).catch(() => null);
+      if (isNewer && window.electronAPI?.checkForUpdates && updaterCapabilities.canAutoUpdate) {
+        const chk = await window.electronAPI
+          .checkForUpdates(resolvedUpdateUrl, serverUpdatesBaseUrl || undefined)
+          .catch(() => null);
+        if (chk && !chk.success && chk.error) {
+          setUpdateDownloadError(chk.error);
+        }
       }
 
       if (isNewer) {
@@ -9160,6 +9298,7 @@ export default function App() {
     effectiveRemoteVersion,
     appVersion,
     resolvedUpdateUrl,
+    serverUpdatesBaseUrl,
     updateSourceType,
     githubReleaseUrl,
     resolvedYandexDiskUpdateUrl,
@@ -9177,12 +9316,17 @@ export default function App() {
       setUpdateDownloadError(null);
       setUpdateDownloadProgress({ percent: 0 });
       try {
-        const res = await window.electronAPI.downloadUpdate(resolvedUpdateUrl);
+        const res = await window.electronAPI.downloadUpdate(
+          resolvedUpdateUrl,
+          serverUpdatesBaseUrl || undefined
+        );
         if (!res || !res.success) {
           setIsDownloadingUpdate(false);
           setUpdateDownloadError(
-            res?.error || 'Не удалось скачать дифференциальное обновление. Откройте релиз GitHub вручную.'
+            res?.error || 'Не удалось скачать дифференциальное обновление. Проверьте файлы на сервере или GitHub Releases.'
           );
+        } else if (res.usedFallback) {
+          showToast('🔄 GitHub недоступен напрямую — дельта-патч загружается с вашего Управляющего Сервера!');
         }
         return;
       } catch (err: any) {
@@ -9193,7 +9337,15 @@ export default function App() {
     }
 
     openAppUpdateUrl(targetVer);
-  }, [updateInfo, effectiveRemoteVersion, appVersion, updaterCapabilities.canAutoUpdate, resolvedUpdateUrl, openAppUpdateUrl]);
+  }, [
+    updateInfo,
+    effectiveRemoteVersion,
+    appVersion,
+    updaterCapabilities.canAutoUpdate,
+    resolvedUpdateUrl,
+    serverUpdatesBaseUrl,
+    openAppUpdateUrl,
+  ]);
 
   const handleInstallAppUpdate = useCallback(async () => {
     const targetVer = String(updateInfo?.version || effectiveRemoteVersion || appVersion)
@@ -25408,11 +25560,30 @@ export default function App() {
                       </div>
 
                       <div className="space-y-2 sm:col-span-2">
-                        <div className="flex items-center justify-between">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                            Источник загрузки обновления (GitHub Releases или Яндекс.Диск):
+                            Источник загрузки обновления (Свой сервер без VPN / GitHub / Я.Диск):
                           </label>
-                          <div className="flex items-center space-x-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                isVersionDraftDirtyRef.current = true;
+                                setMysqlConfig({
+                                  ...mysqlConfig,
+                                  updateSourceType: 'server',
+                                  updateServerUrl: serverUpdatesBaseUrl || mysqlConfig.updateServerUrl,
+                                });
+                                void refreshServerUpdatesStatus();
+                              }}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer border transition-all ${
+                                mysqlConfig.updateSourceType === 'server'
+                                  ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-bold'
+                                  : 'bg-slate-900 text-slate-300 border-slate-700 hover:text-white'
+                              }`}
+                            >
+                              🖥️ Свой сервер (без VPN)
+                            </button>
                             <button
                               type="button"
                               onClick={() => {
@@ -25444,31 +25615,122 @@ export default function App() {
                           </div>
                         </div>
 
-                        {(mysqlConfig.updateSourceType || 'github') === 'github' ? (
-                          <div className="flex gap-1.5">
-                            <input
-                              type="text"
-                              value={mysqlConfig.githubReleaseUrl || ''}
-                              onChange={(e) => {
-                                isVersionDraftDirtyRef.current = true;
-                                setMysqlConfig({
-                                  ...mysqlConfig,
-                                  updateSourceType: 'github',
-                                  githubReleaseUrl: e.target.value,
-                                });
-                              }}
-                              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-amber-300 text-xs font-mono focus:border-amber-500 outline-none transition-all"
-                              placeholder="https://github.com/username/repository/releases"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => openExternalBrowserUrl(mysqlConfig.githubReleaseUrl || 'https://github.com/')}
-                              className="px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/40 text-xs font-bold shrink-0 cursor-pointer flex items-center space-x-1"
-                              title="Открыть релизы на GitHub"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>GitHub</span>
-                            </button>
+                        {mysqlConfig.updateSourceType === 'server' ? (
+                          <div className="p-3 rounded-xl bg-slate-950 border border-emerald-500/40 space-y-2.5 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="font-mono text-[11px] text-emerald-300 truncate">
+                                🔗 {serverUpdatesBaseUrl || '/api/updates'}
+                              </div>
+                              <div className="flex items-center gap-2">
+                                <label
+                                  className={`px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] cursor-pointer transition-colors ${
+                                    isUploadingUpdateAsset ? 'opacity-60 pointer-events-none' : ''
+                                  }`}
+                                >
+                                  {isUploadingUpdateAsset
+                                    ? updateUploadStatusText || 'Загрузка...'
+                                    : '⬆️ Загрузить файлы релиза (.exe / .blockmap / .yml)'}
+                                  <input
+                                    type="file"
+                                    multiple
+                                    accept=".exe,.blockmap,.yml"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                      void handleUploadUpdateAssets(e.target.files);
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => void refreshServerUpdatesStatus()}
+                                  disabled={isLoadingServerUpdatesStatus}
+                                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer"
+                                  title="Обновить список файлов в папке updates/ на сервере"
+                                >
+                                  ↻
+                                </button>
+                              </div>
+                            </div>
+
+                            {serverUpdatesStatus?.updatesDir && (
+                              <div className="text-[10px] text-slate-400 font-mono break-all">
+                                📁 Папка на сервере: <span className="text-slate-300">{serverUpdatesStatus.updatesDir}</span>
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              <span
+                                className={`px-2 py-0.5 rounded-md font-bold ${
+                                  serverUpdatesStatus?.readyForClientDelta
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                }`}
+                              >
+                                {serverUpdatesStatus?.readyForClientDelta
+                                  ? `✅ Клиент v${serverUpdatesStatus.clientVersion} готов к дельта-обновлению (.blockmap)`
+                                  : '⚠️ Загрузите Arma-Commander-Setup-<версия>.exe и .exe.blockmap (latest.yml создастся сам)'}
+                              </span>
+                            </div>
+
+                            {Array.isArray(serverUpdatesStatus?.files) && serverUpdatesStatus.files.length > 0 && (
+                              <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                                {serverUpdatesStatus.files.map((f) => (
+                                  <div
+                                    key={f.name}
+                                    className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-800 font-mono text-[10px]"
+                                  >
+                                    <span className="text-slate-200 truncate">{f.name}</span>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      <span className="text-slate-400">
+                                        {f.size >= 1024 * 1024
+                                          ? `${(f.size / (1024 * 1024)).toFixed(1)} МБ`
+                                          : `${Math.max(1, Math.round(f.size / 1024))} КБ`}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDeleteUpdateAsset(f.name)}
+                                        className="text-rose-400 hover:text-rose-300 font-bold cursor-pointer"
+                                        title="Удалить файл с сервера"
+                                      >
+                                        ✕
+                                      </button>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ) : (mysqlConfig.updateSourceType || 'github') === 'github' ? (
+                          <div className="space-y-1.5">
+                            <div className="flex gap-1.5">
+                              <input
+                                type="text"
+                                value={mysqlConfig.githubReleaseUrl || ''}
+                                onChange={(e) => {
+                                  isVersionDraftDirtyRef.current = true;
+                                  setMysqlConfig({
+                                    ...mysqlConfig,
+                                    updateSourceType: 'github',
+                                    githubReleaseUrl: e.target.value,
+                                  });
+                                }}
+                                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-amber-300 text-xs font-mono focus:border-amber-500 outline-none transition-all"
+                                placeholder="https://github.com/username/repository/releases"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => openExternalBrowserUrl(mysqlConfig.githubReleaseUrl || 'https://github.com/')}
+                                className="px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/40 text-xs font-bold shrink-0 cursor-pointer flex items-center space-x-1"
+                                title="Открыть релизы на GitHub"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                <span>GitHub</span>
+                              </button>
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              💡 Если у клиента в РФ провайдер сбрасывает GitHub CDN (ERR_CONNECTION_RESET), клиент автоматически заберёт дельта-патч с вашего Управляющего Сервера (<code className="text-emerald-300">/api/updates</code>), если файлы загружены в папку <code className="text-slate-300">updates/</code>.
+                            </div>
                           </div>
                         ) : (
                           <div className="flex gap-1.5">
@@ -25523,7 +25785,13 @@ export default function App() {
                     >
                       <Megaphone className="w-4 h-4" />
                       <span>
-                        📢 Оповестить всех клиентов по MySQL («Версия устарела» → {mysqlConfig.updateSourceType === 'yandex' ? 'Яндекс.Диск' : 'GitHub Releases'})
+                        📢 Оповестить всех клиентов по MySQL («Версия устарела» →{' '}
+                        {mysqlConfig.updateSourceType === 'server'
+                          ? 'Свой сервер (без VPN)'
+                          : mysqlConfig.updateSourceType === 'yandex'
+                          ? 'Яндекс.Диск'
+                          : 'GitHub Releases'}
+                        )
                       </span>
                     </button>
                 </div>

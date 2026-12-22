@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Loader2,
   Sparkles,
+  Server,
 } from 'lucide-react';
 
 export interface UpdateProgressInfo {
@@ -64,19 +65,26 @@ export const UpdateModal = ({
 
   const cleanCurrentVer = String(currentVersion || '1.0.0').replace(/^v/i, '');
   const cleanNewVer = String(updateInfo.version || cleanCurrentVer).replace(/^v/i, '');
+  const isSelfHostedServer =
+    updateInfo.updateSourceType === 'server' ||
+    String(updateInfo.url || '').includes('/api/updates');
   const isGithub =
-    updateInfo.updateSourceType === 'github' ||
-    Boolean(updateInfo.githubReleaseUrl) ||
-    String(updateInfo.url || '').toLowerCase().includes('github.com');
+    !isSelfHostedServer &&
+    (updateInfo.updateSourceType === 'github' ||
+      Boolean(updateInfo.githubReleaseUrl) ||
+      String(updateInfo.url || '').toLowerCase().includes('github.com'));
 
-  const updateUrl = isGithub
-    ? String(updateInfo.githubReleaseUrl || updateInfo.url || 'https://github.com/')
-    : updateInfo.url && !String(updateInfo.url).startsWith('ftp://')
-      ? String(updateInfo.url)
-      : 'https://github.com/';
+  const updateUrl = isSelfHostedServer
+    ? String(updateInfo.url || '')
+    : isGithub
+      ? String(updateInfo.githubReleaseUrl || updateInfo.url || 'https://github.com/')
+      : updateInfo.url && !String(updateInfo.url).startsWith('ftp://')
+        ? String(updateInfo.url)
+        : 'https://github.com/';
 
   const isUpToDate = Boolean(updateInfo.isLatest || cleanCurrentVer === cleanNewVer);
   const progressPct = Math.min(100, Math.max(0, Number(downloadProgress?.percent || 0)));
+  const isConnResetErr = /ERR_CONNECTION_RESET|ECONNRESET|ETIMEDOUT|ERR_TIMED_OUT/i.test(String(updateError || ''));
 
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-in fade-in duration-200">
@@ -190,12 +198,14 @@ export const UpdateModal = ({
             </div>
           )}
 
-          {updateError && (
+          {updateError && !isUpToDate && (
             <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/50 text-rose-200 text-xs space-y-1">
               <div className="font-bold text-rose-300">Не удалось выполнить автоматическую загрузку:</div>
               <div className="font-mono text-[11px] break-words text-rose-200/90">{updateError}</div>
               <div className="text-[11px] text-slate-300 pt-0.5">
-                Вы можете повторить попытку или открыть страницу релиза вручную кнопкой ниже.
+                {isConnResetErr
+                  ? 'Провайдер сбрасывает соединение к CDN GitHub (release-assets.githubusercontent.com). Рекомендуется загрузить файлы релиза в папку updates/ вашего Управляющего Сервера и выбрать источник «Свой сервер (без VPN)».'
+                  : 'Проверьте наличие файлов релиза (.exe, .blockmap, latest.yml) или откройте страницу релиза вручную.'}
               </div>
             </div>
           )}
@@ -222,14 +232,18 @@ export const UpdateModal = ({
 
           <div className="p-3 rounded-xl bg-slate-950 border border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-mono">
             <div className="text-slate-400 truncate flex items-center gap-1.5">
-              {isGithub ? <Github className="w-4 h-4 text-amber-400 shrink-0" /> : null}
+              {isSelfHostedServer ? (
+                <Server className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : isGithub ? (
+                <Github className="w-4 h-4 text-amber-400 shrink-0" />
+              ) : null}
               <span className="text-amber-400 font-bold block sm:inline mr-1.5">
-                {isGithub ? 'GitHub Releases:' : 'Источник:'}
+                {isSelfHostedServer ? 'Свой сервер (без VPN):' : isGithub ? 'GitHub Releases:' : 'Источник:'}
               </span>
-              <span className="text-slate-300 truncate">{updateUrl}</span>
+              <span className="text-slate-300 truncate">{updateUrl || 'Управляющий сервер (/api/updates)'}</span>
             </div>
             <div className="flex items-center gap-3 shrink-0">
-              {onOpenExternal && (
+              {onOpenExternal && !isSelfHostedServer && (
                 <button
                   type="button"
                   onClick={onOpenExternal}
@@ -239,18 +253,20 @@ export const UpdateModal = ({
                   <ExternalLink className="w-3 h-3" />
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  if (typeof navigator !== 'undefined' && navigator.clipboard) {
-                    navigator.clipboard.writeText(updateUrl);
-                  }
-                }}
-                className="text-indigo-400 hover:text-indigo-300 text-[10px] font-bold underline cursor-pointer"
-                title="Скопировать ссылку"
-              >
-                Копировать
-              </button>
+              {updateUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                      navigator.clipboard.writeText(updateUrl);
+                    }
+                  }}
+                  className="text-indigo-400 hover:text-indigo-300 text-[10px] font-bold underline cursor-pointer"
+                  title="Скопировать ссылку"
+                >
+                  Копировать
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -277,7 +293,12 @@ export const UpdateModal = ({
             )}
           </div>
 
-          {isDownloaded && onInstall ? (
+          {isUpToDate ? (
+            <span className="px-4 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold text-xs flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+              <span>Установлена последняя версия</span>
+            </span>
+          ) : isDownloaded && onInstall ? (
             <button
               type="button"
               onClick={onInstall}

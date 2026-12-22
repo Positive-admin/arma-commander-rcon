@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
-let appPackageVersion = '1.0.0';
+let appPackageVersion = '1.0.1';
 try {
   const path = require('path');
   const fs = require('fs');
@@ -32,8 +32,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateUserRole: (newRole) => ipcRenderer.invoke('arma:update-user-role', newRole),
   getUpdaterCapabilities: () => ipcRenderer.invoke('arma:get-updater-capabilities'),
   setUpdateUrl: (url) => ipcRenderer.invoke('arma:set-update-url', url),
-  checkForUpdates: (url) => ipcRenderer.invoke('arma:check-for-updates', url),
-  downloadUpdate: (url) => ipcRenderer.invoke('arma:download-update', url),
+  checkForUpdates: (url, fallbackUrl) => ipcRenderer.invoke('arma:check-for-updates', url, fallbackUrl),
+  downloadUpdate: (url, fallbackUrl) => ipcRenderer.invoke('arma:download-update', url, fallbackUrl),
   installUpdate: (params) => ipcRenderer.invoke('arma:install-update', params),
   onUpdateEvent: (channel, callback) => {
     const validChannels = [

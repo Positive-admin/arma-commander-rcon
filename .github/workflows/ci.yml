@@ -32,7 +32,7 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Run Node.js unit tests
-        run: node --test tests/securityAndLru.test.mjs tests/integrationAndSync.test.mjs tests/banIdentityAndAutostart.test.mjs tests/rconChatUtils.test.mjs tests/autoUpdaterUtils.test.mjs
+        run: node --test tests/securityAndLru.test.mjs tests/integrationAndSync.test.mjs tests/banIdentityAndAutostart.test.mjs tests/rconChatUtils.test.mjs tests/autoUpdaterUtils.test.mjs tests/updateServerUtils.test.mjs
 
       - name: Run TypeScript unit tests
         run: npx tsx --test tests/chatLruCache.test.ts tests/panelFixesAndNodeLifecycle.test.ts tests/vaultMigration.test.ts

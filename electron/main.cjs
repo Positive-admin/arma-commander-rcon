@@ -642,7 +642,24 @@ if (!gotTheLock) {
         }
     });
 
-    ipcMain.handle('arma:check-for-updates', async (_event, updateUrl) => {
+    function isRetryableNetworkUpdateError(err) {
+        const msg = String(err?.message || err || '').toUpperCase();
+        return (
+            msg.includes('ERR_CONNECTION_RESET') ||
+            msg.includes('ECONNRESET') ||
+            msg.includes('ETIMEDOUT') ||
+            msg.includes('ERR_TIMED_OUT') ||
+            msg.includes('ERR_CONNECTION_TIMED_OUT') ||
+            msg.includes('ERR_CONNECTION_CLOSED') ||
+            msg.includes('ENOTFOUND') ||
+            msg.includes('EAI_AGAIN') ||
+            msg.includes('ERR_NAME_NOT_RESOLVED') ||
+            msg.includes('ERR_TUNNEL_CONNECTION_FAILED') ||
+            msg.includes('ERR_SSL')
+        );
+    }
+
+    ipcMain.handle('arma:check-for-updates', async (_event, updateUrl, fallbackUrl) => {
         try {
             const caps = getUpdaterCapabilities({
                 isPackaged: app.isPackaged,
@@ -656,19 +673,37 @@ if (!gotTheLock) {
             if (updateUrl) {
                 configureUpdaterFeedFromUrl(updateUrl);
             }
-            const result = await autoUpdater.checkForUpdates();
-            return {
-                success: true,
-                updateInfo: result ? result.updateInfo : null,
-                capabilities: caps,
-            };
+            try {
+                const result = await autoUpdater.checkForUpdates();
+                return {
+                    success: true,
+                    updateInfo: result ? result.updateInfo : null,
+                    capabilities: caps,
+                    usedFallback: false,
+                };
+            } catch (primaryErr) {
+                if (fallbackUrl && fallbackUrl !== updateUrl && isRetryableNetworkUpdateError(primaryErr)) {
+                    const fb = configureUpdaterFeedFromUrl(fallbackUrl);
+                    if (fb.configured) {
+                        const fbResult = await autoUpdater.checkForUpdates();
+                        return {
+                            success: true,
+                            updateInfo: fbResult ? fbResult.updateInfo : null,
+                            capabilities: caps,
+                            usedFallback: true,
+                            fallbackUrl,
+                        };
+                    }
+                }
+                throw primaryErr;
+            }
         } catch (err) {
             console.error('Check for updates error:', err);
             return { success: false, error: err.message };
         }
     });
 
-    ipcMain.handle('arma:download-update', async (_event, updateUrl) => {
+    ipcMain.handle('arma:download-update', async (_event, updateUrl, fallbackUrl) => {
         try {
             const caps = getUpdaterCapabilities({
                 isPackaged: app.isPackaged,
@@ -679,20 +714,32 @@ if (!gotTheLock) {
             if (!caps.canAutoUpdate) {
                 return { success: false, unsupported: true, error: caps.reason, capabilities: caps };
             }
-            if (updateUrl) {
-                configureUpdaterFeedFromUrl(updateUrl);
+            const tryDownloadFromUrl = async (targetUrl) => {
+                if (targetUrl) {
+                    configureUpdaterFeedFromUrl(targetUrl);
+                }
+                isUpdateDownloadedReady = false;
+                const checkRes = await autoUpdater.checkForUpdates();
+                if (!checkRes || !checkRes.updateInfo) {
+                    throw new Error(
+                        `Релиз не найден на сервере обновлений (проверьте наличие ${updaterChannel}.yml и .blockmap).`
+                    );
+                }
+                await autoUpdater.downloadUpdate();
+                return checkRes.updateInfo;
+            };
+
+            try {
+                const info = await tryDownloadFromUrl(updateUrl);
+                return { success: true, updateInfo: info, usedFallback: false };
+            } catch (primaryErr) {
+                if (fallbackUrl && fallbackUrl !== updateUrl && isRetryableNetworkUpdateError(primaryErr)) {
+                    console.warn('[AutoUpdater] Primary feed failed with network error, retrying via server fallback:', fallbackUrl);
+                    const info = await tryDownloadFromUrl(fallbackUrl);
+                    return { success: true, updateInfo: info, usedFallback: true, fallbackUrl };
+                }
+                throw primaryErr;
             }
-            isUpdateDownloadedReady = false;
-            const checkRes = await autoUpdater.checkForUpdates();
-            if (!checkRes || !checkRes.updateInfo) {
-                return {
-                    success: false,
-                    error: `Релиз не найден на сервере обновлений (проверьте наличие ${updaterChannel}.yml и .blockmap в GitHub Releases).`,
-                };
-            }
-            // Differential .blockmap download via electron-updater (downloads only changed blocks)
-            await autoUpdater.downloadUpdate();
-            return { success: true, updateInfo: checkRes.updateInfo };
         } catch (err) {
             console.error('Download update error:', err);
             return { success: false, error: err.message };

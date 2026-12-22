@@ -3066,8 +3066,10 @@ export async function syncWithMariaDB(options?: {
         const ann = res.data.appVersionAnnouncement;
         const targetVer = (ann.announcedVersion || ann.currentVersion || '').trim().replace(/^v/i, '');
         if (targetVer) {
-          const nextSourceType: 'github' | 'yandex' =
-            ann.updateSourceType === 'yandex'
+          const nextSourceType: 'server' | 'github' | 'yandex' =
+            ann.updateSourceType === 'server'
+              ? 'server'
+              : ann.updateSourceType === 'yandex'
               ? 'yandex'
               : ann.updateSourceType === 'github'
               ? 'github'
@@ -3081,7 +3083,11 @@ export async function syncWithMariaDB(options?: {
             activeMySQLConfig.yandexDiskUrl ||
             YANDEX_DISK_PUBLIC_URL;
           const nextUpdateServerUrl =
-            nextSourceType === 'github' ? nextGithubUrl : nextYandexUrl;
+            nextSourceType === 'server'
+              ? (ann.updateServerUrl && String(ann.updateServerUrl).trim()) || activeMySQLConfig.updateServerUrl || ''
+              : nextSourceType === 'github'
+              ? nextGithubUrl
+              : nextYandexUrl;
 
           const isUpdated =
             activeMySQLConfig.announcedVersion !== targetVer ||
@@ -7922,19 +7928,24 @@ export async function announceAppVersionViaMySQL(announcement: {
   announcedBy?: string;
   changelog?: string;
   yandexDiskUrl?: string;
-  updateSourceType?: 'github' | 'yandex';
+  updateSourceType?: 'server' | 'github' | 'yandex';
   githubReleaseUrl?: string;
+  updateServerUrl?: string;
 }) {
   const trimmed = String(announcement.announcedVersion || '').trim().replace(/^v/i, '');
   if (!trimmed) return;
 
   const now = announcement.announcedAt || new Date().toISOString();
-  const chosenSource: 'github' | 'yandex' =
-    (announcement.updateSourceType || activeMySQLConfig.updateSourceType) === 'yandex' ? 'yandex' : 'github';
+  const rawSource = announcement.updateSourceType || activeMySQLConfig.updateSourceType;
+  const chosenSource: 'server' | 'github' | 'yandex' =
+    rawSource === 'server' ? 'server' : rawSource === 'yandex' ? 'yandex' : 'github';
   const chosenGithubUrl =
     (announcement.githubReleaseUrl || activeMySQLConfig.githubReleaseUrl || '').trim() || DEFAULT_GITHUB_RELEASES_URL;
   const chosenYandexUrl =
     (announcement.yandexDiskUrl || activeMySQLConfig.yandexDiskUrl || '').trim() || YANDEX_DISK_PUBLIC_URL;
+  const chosenServerUrl =
+    (announcement.updateServerUrl || '').trim() ||
+    (chosenSource === 'yandex' ? chosenYandexUrl : chosenGithubUrl);
 
   const annPayload = {
     announcedVersion: trimmed,
@@ -7945,7 +7956,7 @@ export async function announceAppVersionViaMySQL(announcement: {
     yandexDiskUrl: chosenYandexUrl,
     updateSourceType: chosenSource,
     githubReleaseUrl: chosenGithubUrl,
-    updateServerUrl: chosenSource === 'yandex' ? chosenYandexUrl : chosenGithubUrl,
+    updateServerUrl: chosenServerUrl,
   };
 
   activeMySQLConfig = unpackMySQLConfigFromVault({

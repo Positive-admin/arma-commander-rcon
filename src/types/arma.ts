@@ -559,7 +559,7 @@ export interface MySQLConfig {
   announcedVersion?: string;
   announcedAt?: string;
   announcedBy?: string;
-  updateSourceType?: 'github' | 'yandex';
+  updateSourceType?: 'server' | 'github' | 'yandex';
   githubReleaseUrl?: string;
 }
 
@@ -691,8 +691,8 @@ declare global {
         reason?: string;
       }>;
       setUpdateUrl: (url: string) => Promise<any>;
-      checkForUpdates?: (url?: string) => Promise<any>;
-      downloadUpdate?: (url?: string) => Promise<any>;
+      checkForUpdates?: (url?: string, fallbackUrl?: string) => Promise<any>;
+      downloadUpdate?: (url?: string, fallbackUrl?: string) => Promise<any>;
       installUpdate?: (params?: { version?: string; fileName?: string; localPath?: string; url?: string; applyDownloaded?: boolean }) => Promise<any>;
       onUpdateEvent: (channel: string, callback: (...args: any[]) => void) => void;
       openExternalUrl?: (url: string) => Promise<any>;

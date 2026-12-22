@@ -340,6 +340,19 @@ async function startServer() {
     }
     next();
   });
+
+  // Self-hosted differential updates (`/api/updates/*`) MUST be mounted BEFORE express.json()
+  // so binary uploads (up to 400 MB) and HTTP Range (206) downloads stream untouched.
+  app.all('/api/updates*', async (req, res) => {
+    try {
+      await handleApiRequest(req, res);
+    } catch (err: any) {
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, error: err?.message || 'Ошибка сервера обновлений' });
+      }
+    }
+  });
+
   app.use(express.json({ limit: '50mb' }));
 
 
