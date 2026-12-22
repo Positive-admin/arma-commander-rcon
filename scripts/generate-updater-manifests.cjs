@@ -98,7 +98,7 @@ function buildReleaseNotesMarkdown(version) {
 
 function main() {
   const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
-  const version = String(process.env.RELEASE_VERSION || pkg.version || '0.4.6').trim().replace(/^v/i, '');
+  const version = String(process.env.RELEASE_VERSION || pkg.version || '1.0.0').trim().replace(/^v/i, '');
   const nowIso = new Date().toISOString();
 
   if (!fs.existsSync(RELEASE_DIR)) {

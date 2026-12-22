@@ -3,7 +3,7 @@
 В этом руководстве пошагово разобраны **три сценария**:
 1. **Для владельца проекта:** как и куда загрузить файлы из папки `GitHub/` и опубликовать релиз (Клиент + Управляющий Сервер 24/7).
 2. **Для команды администраторов:** откуда и какой именно файл скачать один раз, чтобы дальше получать обновления автоматически без полной переустановки.
-3. **Как выпускать следующие версии (`v0.4.7`, `v0.4.8`, ...):** чтобы у всей команды обновлялись только изменившиеся блоки.
+3. **Как выпускать следующие версии (`v1.0.1`, `v1.1.0`, ...):** чтобы у всей команды обновлялись только изменившиеся блоки.
 
 ---
 
@@ -57,7 +57,7 @@ cd C:\Arma-Commander-Project\GitHub
 git init
 git branch -M main
 git add .
-git commit -m "chore: initial clean release v0.4.6"
+git commit -m "chore: initial release v1.0.0"
 git remote add origin https://github.com/ВАШ_ЛОГИН_НА_GITHUB/arma-commander-rcon.git
 git push -u origin main
 ```
@@ -74,13 +74,13 @@ git push -u origin main
 3. Прокрутите вниз до блока **Workflow permissions**.
 4. Выберите **Read and write permissions** и нажмите **Save**.
 
-### Шаг 5. Запустите сборку и публикацию первого релиза `v0.4.6`
+### Шаг 5. Запустите сборку и публикацию первого релиза `v1.0.0`
 
 **Способ 1 — Полностью автоматически в облаке GitHub (рекомендуемый):**
 - Через терминал (из папки `GitHub/`):
   ```powershell
-  git tag v0.4.6
-  git push origin v0.4.6
+  git tag v1.0.0
+  git push origin v1.0.0
   ```
 - **ИЛИ** прямо в браузере на GitHub:
   1. Откройте вкладку **Actions**.
@@ -97,11 +97,11 @@ git push -u origin main
    node scripts/build-runner.cjs
    ```
 2. В папке `release/` появятся файлы Клиента и Сервера вместе с `.blockmap`, `latest.yml` и `server.yml`.
-3. На GitHub откройте **Releases → Draft a new release**, укажите тег `v0.4.6`, перетащите все файлы из `release/` (кроме временных папок) и нажмите **Publish release**.
+3. На GitHub откройте **Releases → Draft a new release**, укажите тег `v1.0.0`, перетащите все файлы из `release/` (кроме временных папок) и нажмите **Publish release**.
 
 ### Шаг 6. Укажите ссылку GitHub Releases в панели (один раз)
 
-1. Установите себе на сервер `Arma-Commander-Server-Setup-0.4.6.exe` (если ещё не установлен) и войдите под **Мастер-Администратором**.
+1. Установите себе на сервер `Arma-Commander-Server-Setup-1.0.0.exe` (если ещё не установлен) и войдите под **Мастер-Администратором**.
 2. Откройте настройки обновлений в панели, выберите источник **GitHub Releases** и впишите ссылку на ваш репозиторий:
    ```text
    https://github.com/ВАШ_ЛОГИН_НА_GITHUB/arma-commander-rcon/releases
@@ -144,13 +144,13 @@ git push -u origin main
 
 ---
 
-## ЧАСТЬ 4. Шпаргалка — как выпустить следующую версию (например, `v0.4.7`)
+## ЧАСТЬ 4. Шпаргалка — как выпустить следующую версию (например, `v1.0.1`)
 
 1. Зафиксируйте изменения и поднимите версию во всём проекте одной командой:
    ```powershell
-   npm run changelog:sync -- --version 0.4.7 --title "Краткое описание релиза" --category "✨ Новые возможности" --item "Что нового сделано"
+   npm run changelog:sync -- --version 1.0.1 --title "Краткое описание релиза" --category "✨ Новые возможности" --item "Что нового сделано"
    ```
-   *(Автоматически обновятся `src/data/changelog.json`, `CHANGELOG.md`, `package.json`, `src/App.tsx`, `electron/main.cjs`, `electron/preload.cjs`.)*
+   *(Автоматически обновятся `src/data/changelog.json`, `CHANGELOG.md`, `package.json`, `package-lock.json`, `src/App.tsx`, `electron/main.cjs`, `electron/preload.cjs`.)*
 2. Обновите чистую папку `GitHub/` (с автопроверкой приватности):
    ```powershell
    npm run github:prepare
@@ -160,9 +160,9 @@ git push -u origin main
    ```powershell
    cd GitHub
    git add .
-   git commit -m "release: v0.4.7"
+   git commit -m "release: v1.0.1"
    git push origin main
-   git tag v0.4.7
-   git push origin v0.4.7
+   git tag v1.0.1
+   git push origin v1.0.1
    ```
 4. Дождитесь зелёной галочки в **GitHub Actions** (~5–8 минут), затем зайдите в панель Arma Commander от имени Мастер-Администратора и нажмите **«Сохранить список изменений и оповестить всех клиентов»** — вся команда сразу получит уведомление и обновится в 1 клик!

@@ -31,7 +31,7 @@ function formatBytes(bytes?: number): string {
 
 export const UpdateModal = ({
   updateInfo,
-  currentVersion = '0.4.6',
+  currentVersion = '1.0.0',
   onClose,
   onDownload,
   onInstall,
@@ -62,7 +62,7 @@ export const UpdateModal = ({
 }) => {
   if (!updateInfo) return null;
 
-  const cleanCurrentVer = String(currentVersion || '0.4.6').replace(/^v/i, '');
+  const cleanCurrentVer = String(currentVersion || '1.0.0').replace(/^v/i, '');
   const cleanNewVer = String(updateInfo.version || cleanCurrentVer).replace(/^v/i, '');
   const isGithub =
     updateInfo.updateSourceType === 'github' ||

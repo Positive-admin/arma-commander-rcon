@@ -231,7 +231,7 @@ function syncVersionChangelog(options = {}) {
     : {};
 
   const targetVersion = String(
-    options.version || raw.releases?.[0]?.version || pkg.version || raw.currentVersion || '0.4.6'
+    options.version || raw.releases?.[0]?.version || pkg.version || raw.currentVersion || '1.0.0'
   )
     .trim()
     .replace(/^v/i, '');

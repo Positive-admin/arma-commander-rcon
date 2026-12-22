@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Версия релиза без префикса v (например, 0.4.6). Оставьте пустым для версии из package.json.'
+        description: 'Версия релиза без префикса v (например, 1.0.0). Оставьте пустым для версии из package.json.'
         required: false
         default: ''
 
