@@ -48,6 +48,7 @@ export const DEFAULT_ADMINS: AdminAccount[] = [];
 
 export const YANDEX_DISK_PUBLIC_URL = 'https://disk.yandex.ru/d/YOUR_PUBLIC_FOLDER';
 export const YANDEX_DISK_FOLDER_NAME = 'ArmaCommander';
+export const DEFAULT_GITHUB_RELEASES_URL = 'https://github.com/Positive-admin/arma-commander-rcon/releases';
 
 // Remote MariaDB/MySQL is configured on the Server side; Client holds empty shell in RAM until fetched
 export const DEFAULT_MYSQL_CONFIG: MySQLConfig = {
@@ -64,7 +65,9 @@ export const DEFAULT_MYSQL_CONFIG: MySQLConfig = {
   backupDatabases: [],
   allowLocalOfflineMode: false,
   forceLocalOfflineMode: false,
-  updateServerUrl: YANDEX_DISK_PUBLIC_URL,
+  updateSourceType: 'github',
+  githubReleaseUrl: DEFAULT_GITHUB_RELEASES_URL,
+  updateServerUrl: DEFAULT_GITHUB_RELEASES_URL,
 };
 
 // ============================================================================
@@ -2353,6 +2356,8 @@ export async function syncWithMariaDB(options?: {
                 announcedBy: activeMySQLConfig.announcedBy || 'Главный администратор',
                 changelog: activeMySQLConfig.changelog || '',
                 yandexDiskUrl: activeMySQLConfig.yandexDiskUrl || YANDEX_DISK_PUBLIC_URL,
+                updateSourceType: activeMySQLConfig.updateSourceType || 'github',
+                githubReleaseUrl: activeMySQLConfig.githubReleaseUrl || DEFAULT_GITHUB_RELEASES_URL,
               }
             : undefined,
         }
@@ -3061,10 +3066,30 @@ export async function syncWithMariaDB(options?: {
         const ann = res.data.appVersionAnnouncement;
         const targetVer = (ann.announcedVersion || ann.currentVersion || '').trim().replace(/^v/i, '');
         if (targetVer) {
+          const nextSourceType: 'github' | 'yandex' =
+            ann.updateSourceType === 'yandex'
+              ? 'yandex'
+              : ann.updateSourceType === 'github'
+              ? 'github'
+              : activeMySQLConfig.updateSourceType || 'github';
+          const nextGithubUrl =
+            (ann.githubReleaseUrl && String(ann.githubReleaseUrl).trim()) ||
+            activeMySQLConfig.githubReleaseUrl ||
+            DEFAULT_GITHUB_RELEASES_URL;
+          const nextYandexUrl =
+            (ann.yandexDiskUrl && String(ann.yandexDiskUrl).trim()) ||
+            activeMySQLConfig.yandexDiskUrl ||
+            YANDEX_DISK_PUBLIC_URL;
+          const nextUpdateServerUrl =
+            nextSourceType === 'github' ? nextGithubUrl : nextYandexUrl;
+
           const isUpdated =
             activeMySQLConfig.announcedVersion !== targetVer ||
             activeMySQLConfig.announcedAt !== ann.announcedAt ||
-            activeMySQLConfig.changelog !== ann.changelog;
+            activeMySQLConfig.changelog !== ann.changelog ||
+            activeMySQLConfig.updateSourceType !== nextSourceType ||
+            activeMySQLConfig.githubReleaseUrl !== nextGithubUrl;
+
           activeMySQLConfig = {
             ...activeMySQLConfig,
             announcedVersion: targetVer,
@@ -3072,8 +3097,10 @@ export async function syncWithMariaDB(options?: {
             announcedAt: ann.announcedAt || activeMySQLConfig.announcedAt,
             announcedBy: ann.announcedBy || activeMySQLConfig.announcedBy,
             changelog: ann.changelog !== undefined ? ann.changelog : activeMySQLConfig.changelog,
-            yandexDiskUrl: ann.yandexDiskUrl || activeMySQLConfig.yandexDiskUrl,
-            updateServerUrl: ann.yandexDiskUrl || activeMySQLConfig.updateServerUrl,
+            updateSourceType: nextSourceType,
+            githubReleaseUrl: nextGithubUrl,
+            yandexDiskUrl: nextYandexUrl,
+            updateServerUrl: nextUpdateServerUrl,
           };
           saveCachedMySQLConfig(activeMySQLConfig);
           if (isUpdated) {
@@ -7902,15 +7929,23 @@ export async function announceAppVersionViaMySQL(announcement: {
   if (!trimmed) return;
 
   const now = announcement.announcedAt || new Date().toISOString();
+  const chosenSource: 'github' | 'yandex' =
+    (announcement.updateSourceType || activeMySQLConfig.updateSourceType) === 'yandex' ? 'yandex' : 'github';
+  const chosenGithubUrl =
+    (announcement.githubReleaseUrl || activeMySQLConfig.githubReleaseUrl || '').trim() || DEFAULT_GITHUB_RELEASES_URL;
+  const chosenYandexUrl =
+    (announcement.yandexDiskUrl || activeMySQLConfig.yandexDiskUrl || '').trim() || YANDEX_DISK_PUBLIC_URL;
+
   const annPayload = {
     announcedVersion: trimmed,
     currentVersion: trimmed,
     announcedAt: now,
     announcedBy: announcement.announcedBy || 'Главный администратор',
     changelog: announcement.changelog || '',
-    yandexDiskUrl: announcement.yandexDiskUrl || activeMySQLConfig.yandexDiskUrl || YANDEX_DISK_PUBLIC_URL,
-    updateSourceType: announcement.updateSourceType || activeMySQLConfig.updateSourceType || 'github',
-    githubReleaseUrl: announcement.githubReleaseUrl || activeMySQLConfig.githubReleaseUrl || 'https://github.com/',
+    yandexDiskUrl: chosenYandexUrl,
+    updateSourceType: chosenSource,
+    githubReleaseUrl: chosenGithubUrl,
+    updateServerUrl: chosenSource === 'yandex' ? chosenYandexUrl : chosenGithubUrl,
   };
 
   activeMySQLConfig = unpackMySQLConfigFromVault({

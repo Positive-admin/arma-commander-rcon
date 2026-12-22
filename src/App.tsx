@@ -8952,7 +8952,8 @@ export default function App() {
   }, [mysqlConfig.announcedVersion, mysqlConfig.currentVersion]);
 
   const updateSourceType = mysqlConfig.updateSourceType || 'github';
-  const githubReleaseUrl = mysqlConfig.githubReleaseUrl || 'https://github.com/';
+  const githubReleaseUrl =
+    mysqlConfig.githubReleaseUrl || 'https://github.com/Positive-admin/arma-commander-rcon/releases';
 
   // Resolved Yandex.Disk public URL for downloading updates
   const resolvedYandexDiskUpdateUrl = useMemo(() => {
@@ -9019,6 +9020,12 @@ export default function App() {
     const finalChangelog = mysqlConfig.changelog || getLatestProjectChangelog(trimmed);
 
     // Sync announced version and update source URL to MySQL / MariaDB config for all clients
+    const chosenSourceType: 'github' | 'yandex' = mysqlConfig.updateSourceType === 'yandex' ? 'yandex' : 'github';
+    const chosenGithubUrl =
+      (mysqlConfig.githubReleaseUrl || '').trim() ||
+      'https://github.com/Positive-admin/arma-commander-rcon/releases';
+    const chosenUpdateUrl = chosenSourceType === 'yandex' ? resolvedYandexDiskUpdateUrl : chosenGithubUrl;
+
     const updatedMysqlConfig: MySQLConfig = {
       ...mysqlConfig,
       currentVersion: trimmed,
@@ -9026,9 +9033,9 @@ export default function App() {
       announcedAt: now,
       announcedBy,
       yandexDiskUrl: resolvedYandexDiskUpdateUrl,
-      updateServerUrl: resolvedYandexDiskUpdateUrl,
-      updateSourceType: mysqlConfig.updateSourceType || 'github',
-      githubReleaseUrl: mysqlConfig.githubReleaseUrl || 'https://github.com/',
+      updateServerUrl: chosenUpdateUrl,
+      updateSourceType: chosenSourceType,
+      githubReleaseUrl: chosenGithubUrl,
       changelog: finalChangelog,
     };
     isVersionDraftDirtyRef.current = false;
@@ -9041,8 +9048,8 @@ export default function App() {
       announcedBy,
       changelog: finalChangelog,
       yandexDiskUrl: resolvedYandexDiskUpdateUrl,
-      updateSourceType: mysqlConfig.updateSourceType || 'github',
-      githubReleaseUrl: mysqlConfig.githubReleaseUrl || 'https://github.com/',
+      updateSourceType: chosenSourceType,
+      githubReleaseUrl: chosenGithubUrl,
     });
 
     const sourceLabel = (mysqlConfig.updateSourceType || 'github') === 'yandex' ? 'Яндекс.Диск' : 'GitHub Releases';
