@@ -61,19 +61,19 @@ jobs:
           $overrideVer = "${{ inputs.release_version }}".Trim().TrimStart('v')
           if ($overrideVer) { $pkg.version = $overrideVer }
 
-          # 1. Client channel (draft first so Server build can attach server.yml to the same release)
+          # 1. Client channel (latest -> latest.yml + Arma-Commander-Setup-<ver>.exe.blockmap)
           $pkg.build.publish = @(
             @{
               provider = "github"
               owner = $owner
               repo = $repo
-              releaseType = "draft"
+              releaseType = "release"
               channel = "latest"
             }
           )
           $pkg | ConvertTo-Json -Depth 20 | Set-Content package.json -Encoding UTF8
 
-          # 2. Dedicated Server 24/7 config (channel: server -> server.yml + Server-Setup.exe.blockmap; publishes the release)
+          # 2. Dedicated Server 24/7 config (server -> server.yml + Arma-Commander-Server-Setup-<ver>.exe.blockmap)
           $serverConfig = @{
             appId = "com.armacommander.server"
             productName = "Arma Commander Server"
@@ -112,11 +112,10 @@ jobs:
       - name: Build frontend (Vite)
         run: npm run build
 
-      - name: Build & Upload Client (Setup + .blockmap + latest.yml + Portable)
+      - name: Build Client (Setup + .blockmap + Portable)
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-builder --win nsis portable --x64 --publish always
+        run: npx electron-builder --win nsis portable --x64 --publish never
 
       - name: Clean unpacked temp dir before Server build
         shell: pwsh
@@ -130,26 +129,55 @@ jobs:
           }
           $roleMarker | ConvertTo-Json -Depth 5 | Set-Content electron\server-role.json -Encoding UTF8
 
-      - name: Build & Publish Server 24/7 (Setup + .blockmap + server.yml)
+      - name: Build Server 24/7 (Setup + .blockmap)
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-builder --win nsis --x64 --publish always --config electron-builder-server.json
+        run: npx electron-builder --win nsis --x64 --publish never --config electron-builder-server.json
 
-      - name: Publish Release (ensure not left in draft)
+      - name: Generate latest.yml, server.yml & RELEASE_NOTES.md
+        run: node scripts/generate-updater-manifests.cjs
+
+      - name: Publish Single Unified GitHub Release (Client + Server + .blockmap + .yml)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-          $tag = "v$($pkg.version)"
-          gh release edit $tag --draft=false 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "Release $tag already published or not found via tag — listing releases:"
-            gh release list --limit 5
-          } else {
-            Write-Host "Release $tag is now PUBLIC!"
+          $ver = $pkg.version
+          $tag = "v$ver"
+
+          $assets = @(
+            "release/Arma-Commander-Setup-$ver.exe",
+            "release/Arma-Commander-Setup-$ver.exe.blockmap",
+            "release/latest.yml",
+            "release/Arma-Commander-Portable-$ver.exe",
+            "release/Arma-Commander-Server-Setup-$ver.exe",
+            "release/Arma-Commander-Server-Setup-$ver.exe.blockmap",
+            "release/server.yml"
+          )
+
+          foreach ($f in $assets) {
+            if (-not (Test-Path $f)) {
+              Write-Error "Отсутствует обязательный файл релиза: $f"
+              exit 1
+            }
           }
+
+          # Check if release already exists for this tag
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Updating existing release $tag with all 7 assets..."
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title "v$ver" --notes-file "release/RELEASE_NOTES.md" --draft=false --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Creating single unified public release $tag with all 7 assets..."
+            gh release create $tag @assets --title "v$ver" --notes-file "release/RELEASE_NOTES.md" --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Write-Host "Published single release $tag with all 7 assets successfully!"
 
       - name: Cleanup temporary server build markers
         if: always()
