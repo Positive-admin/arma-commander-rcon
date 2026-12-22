@@ -1,0 +1,182 @@
+{
+  "entities": {
+    "Server": {
+      "title": "Arma Server",
+      "description": "Игровой сервер серии Arma (Arma 3, Reforger, DayZ)",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 128 },
+        "ip": { "type": "string", "maxLength": 64 },
+        "port": { "type": "number" },
+        "rconPort": { "type": "number" },
+        "gameType": { "type": "string", "enum": ["Arma 3", "Arma Reforger", "Arma 2", "DayZ"] },
+        "currentMap": { "type": "string", "maxLength": 64 },
+        "mission": { "type": "string", "maxLength": 128 },
+        "playersOnline": { "type": "number" },
+        "maxPlayers": { "type": "number" },
+        "serverFps": { "type": "number" },
+        "uptime": { "type": "string" },
+        "isOnline": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["name", "ip", "port", "gameType"]
+    },
+    "PlayerDossier": {
+      "title": "Player Dossier & History",
+      "description": "Полная историческая база игроков со всеми IP адресами, никнеймами и статистикой",
+      "type": "object",
+      "properties": {
+        "playerGuid": { "type": "string", "maxLength": 64 },
+        "steamId": { "type": "string", "maxLength": 32 },
+        "currentNickname": { "type": "string", "maxLength": 64 },
+        "allNicknames": { "type": "array" },
+        "allIps": { "type": "array" },
+        "lastIp": { "type": "string", "maxLength": 64 },
+        "firstSeen": { "type": "string" },
+        "lastSeen": { "type": "string" },
+        "totalSessions": { "type": "number" },
+        "totalPlayMinutes": { "type": "number" },
+        "kills": { "type": "number" },
+        "deaths": { "type": "number" },
+        "score": { "type": "number" },
+        "country": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["playerGuid", "currentNickname", "lastIp"]
+    },
+    "PlayerComment": {
+      "title": "Player Comment",
+      "description": "Комментарий администратора к игроку по GUID / SteamID",
+      "type": "object",
+      "properties": {
+        "playerGuid": { "type": "string", "maxLength": 64 },
+        "steamId": { "type": "string", "maxLength": 32 },
+        "playerName": { "type": "string", "maxLength": 64 },
+        "comment": { "type": "string", "maxLength": 2000 },
+        "adminName": { "type": "string", "maxLength": 64 },
+        "adminEmail": { "type": "string", "maxLength": 128 },
+        "serverId": { "type": "string", "maxLength": 64 },
+        "category": { "type": "string", "enum": ["info", "warning", "suspect", "vip"] },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["playerGuid", "playerName", "comment", "adminName", "createdAt"]
+    },
+    "Ban": {
+      "title": "Player Ban",
+      "description": "Запись о бане игрока на сервере по GUID, IP или GUID+IP",
+      "type": "object",
+      "properties": {
+        "playerGuid": { "type": "string", "maxLength": 64 },
+        "steamId": { "type": "string", "maxLength": 32 },
+        "playerName": { "type": "string", "maxLength": 64 },
+        "banType": { "type": "string", "enum": ["guid", "ip", "both"] },
+        "targetGuid": { "type": "string", "maxLength": 64 },
+        "targetIp": { "type": "string", "maxLength": 64 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "duration": { "type": "string", "maxLength": 64 },
+        "bannedBy": { "type": "string", "maxLength": 64 },
+        "bannedAt": { "type": "string" },
+        "expiresAt": { "type": "string" },
+        "serverId": { "type": "string", "maxLength": 64 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["playerName", "banType", "reason", "bannedBy", "bannedAt"]
+    },
+    "ChatLog": {
+      "title": "In-Game Chat Message",
+      "description": "Сообщение внутриигрового чата с политикой хранения 6 месяцев",
+      "type": "object",
+      "properties": {
+        "serverId": { "type": "string", "maxLength": 64 },
+        "serverName": { "type": "string", "maxLength": 128 },
+        "channel": { "type": "string", "enum": ["global", "side", "direct", "vehicle", "command", "admin"] },
+        "senderName": { "type": "string", "maxLength": 64 },
+        "senderGuid": { "type": "string", "maxLength": 64 },
+        "message": { "type": "string", "maxLength": 1000 },
+        "timestamp": { "type": "number" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["serverId", "channel", "senderName", "message", "timestamp"]
+    },
+    "AdminAccount": {
+      "title": "Admin Account",
+      "description": "Учётная запись администратора с логином, паролем и ролью",
+      "type": "object",
+      "properties": {
+        "login": { "type": "string", "maxLength": 64 },
+        "passwordHash": { "type": "string", "maxLength": 128 },
+        "nickname": { "type": "string", "maxLength": 64 },
+        "role": { "type": "string", "enum": ["master", "admin", "moderator"] },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "lastLogin": { "type": "string" }
+      },
+      "required": ["login", "passwordHash", "nickname", "role"]
+    },
+    "ScheduledTask": {
+      "title": "Scheduled Server Task / Message",
+      "description": "Автоматическое сообщение или RCON команда по расписанию",
+      "type": "object",
+      "properties": {
+        "serverId": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["message", "command"] },
+        "title": { "type": "string", "maxLength": 128 },
+        "content": { "type": "string", "maxLength": 500 },
+        "channel": { "type": "string", "maxLength": 32 },
+        "mode": { "type": "string", "enum": ["interval", "exact_time"] },
+        "intervalMinutes": { "type": "number" },
+        "exactTime": { "type": "string", "maxLength": 16 },
+        "enabled": { "type": "boolean" },
+        "lastExecuted": { "type": "string" }
+      },
+      "required": ["title", "content", "type", "mode", "enabled"]
+    },
+    "MySQLConfig": {
+      "title": "Remote MySQL Server Settings",
+      "description": "Параметры удаленного MySQL сервера для прямого подключения",
+      "type": "object",
+      "properties": {
+        "host": { "type": "string", "maxLength": 128 },
+        "port": { "type": "number" },
+        "user": { "type": "string", "maxLength": 64 },
+        "database": { "type": "string", "maxLength": 64 },
+        "ssl": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["host", "port", "user", "database"]
+    }
+  },
+  "firestore": {
+    "/servers/{serverId}": {
+      "schema": "Server",
+      "description": "Коллекция серверов Arma для администрирования"
+    },
+    "/playerDossiers/{dossierId}": {
+      "schema": "PlayerDossier",
+      "description": "Историческая база данных игроков, IP адресов и псевдонимов"
+    },
+    "/playerComments/{commentId}": {
+      "schema": "PlayerComment",
+      "description": "Синхронизируемые комментарии ко всем игрокам от всех администраторов"
+    },
+    "/bans/{banId}": {
+      "schema": "Ban",
+      "description": "Общий реестр банов игроков (по GUID, IP или GUID+IP)"
+    },
+    "/chatLogs/{chatId}": {
+      "schema": "ChatLog",
+      "description": "Логи игрового чата со сроком хранения до 6 месяцев"
+    },
+    "/adminAccounts/{accountId}": {
+      "schema": "AdminAccount",
+      "description": "Учётные записи администраторов, управляемые Мастер-Администратором"
+    },
+    "/scheduledTasks/{taskId}": {
+      "schema": "ScheduledTask",
+      "description": "Периодические сообщения и команды по расписанию"
+    },
+    "/appConfig/{configId}": {
+      "schema": "MySQLConfig",
+      "description": "Настройки подключения к внешнему MySQL серверу"
+    }
+  }
+}

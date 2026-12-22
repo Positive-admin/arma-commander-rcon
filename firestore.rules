@@ -1,0 +1,98 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-\\.]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Servers Collection
+    match /servers/{serverId} {
+      allow read: if true;
+      allow create, update: if isValidId(serverId)
+        && incoming().name is string && incoming().name.size() <= 128
+        && incoming().ip is string && incoming().ip.size() <= 64;
+      allow delete: if isValidId(serverId);
+    }
+
+    // Player Dossiers Collection (Historical Player DB)
+    match /playerDossiers/{dossierId} {
+      allow read: if true;
+      allow create, update: if isValidId(dossierId)
+        && incoming().playerGuid is string && incoming().playerGuid.size() <= 64;
+      allow delete: if isValidId(dossierId);
+    }
+
+    // Player Comments Collection
+    match /playerComments/{commentId} {
+      allow read: if true;
+      allow create, update: if isValidId(commentId)
+        && incoming().playerGuid is string && incoming().playerGuid.size() <= 64
+        && incoming().comment is string && incoming().comment.size() <= 2000
+        && incoming().adminName is string && incoming().adminName.size() <= 64;
+      allow delete: if isValidId(commentId);
+    }
+
+    // Bans Collection
+    match /bans/{banId} {
+      allow read: if true;
+      allow create, update: if isValidId(banId)
+        && incoming().playerName is string && incoming().playerName.size() <= 64
+        && incoming().reason is string && incoming().reason.size() <= 500
+        && incoming().bannedBy is string && incoming().bannedBy.size() <= 64;
+      allow delete: if isValidId(banId);
+    }
+
+    // Chat Logs Collection (Auto-pruned after 6 months)
+    match /chatLogs/{chatId} {
+      allow read: if true;
+      allow create: if isValidId(chatId)
+        && incoming().message is string && incoming().message.size() <= 1000
+        && incoming().senderName is string && incoming().senderName.size() <= 64;
+      allow update: if false;
+      allow delete: if isValidId(chatId);
+    }
+
+    // Admin Accounts Collection
+    match /adminAccounts/{accountId} {
+      allow read: if true;
+      allow create, update: if isValidId(accountId)
+        && incoming().login is string && incoming().login.size() <= 64
+        && incoming().nickname is string && incoming().nickname.size() <= 64;
+      allow delete: if isValidId(accountId);
+    }
+
+    // Scheduled Tasks Collection
+    match /scheduledTasks/{taskId} {
+      allow read: if true;
+      allow create, update: if isValidId(taskId)
+        && incoming().title is string && incoming().title.size() <= 128
+        && incoming().content is string && incoming().content.size() <= 500;
+      allow delete: if isValidId(taskId);
+    }
+
+    // App & MySQL Configuration
+    match /appConfig/{configId} {
+      allow read: if true;
+      allow create, update: if isValidId(configId);
+      allow delete: if isValidId(configId);
+    }
+
+    // Server Telemetry & Historical Statistics Collection
+    match /serverTelemetry/{telemetryId} {
+      allow read: if true;
+      allow create, update: if isValidId(telemetryId)
+        && incoming().serverId is string && incoming().serverId.size() <= 64;
+      allow delete: if isValidId(telemetryId);
+    }
+  }
+}
