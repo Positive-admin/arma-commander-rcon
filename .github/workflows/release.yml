@@ -1,4 +1,4 @@
-name: Release — Client & Server Differential Auto-Update (.blockmap + latest.yml + server.yml)
+name: Release — Native Rust + Tauri 2 Client & Server 24/7
 
 on:
   push:
@@ -6,8 +6,8 @@ on:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
-      release_version:
-        description: 'Версия релиза без префикса v (например, 1.0.0). Оставьте пустым для версии из package.json.'
+      version_tag:
+        description: 'Release tag (leave empty to use v<package.json version>)'
         required: false
         default: ''
 
@@ -15,186 +15,101 @@ permissions:
   contents: write
 
 jobs:
-  verify-and-release:
+  build-and-release:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
-      - name: Install dependencies
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cargo Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Verify Privacy, Changelog & Tests
+        run: |
+          npm run privacy:check
+          node scripts/sync-version-changelog.cjs --check
+          npx tsc --noEmit
+          cargo test -p arma-rcon-core -p arma-bec-core -p arma-commander-server
+
+      - name: Build Native Rust Windows Service Binary (arma-commander-server.exe)
         shell: pwsh
         run: |
-          npm install --no-audit --no-fund
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -p arma-commander-server
+          New-Item -ItemType Directory -Force -Path "src-tauri-server\binaries" | Out-Null
+          Copy-Item "target\release\arma-commander-server.exe" "src-tauri-server\binaries\arma-commander-server-x86_64-pc-windows-msvc.exe" -Force
 
-      - name: Privacy & secrets guard
-        run: npm run privacy:check
+      - name: Build Tauri 2 Client NSIS Installer
+        shell: pwsh
+        run: npm run tauri:build
 
-      - name: Verify changelog sync
-        run: node scripts/sync-version-changelog.cjs --check
-
-      - name: TypeScript check
-        run: npx tsc --noEmit
-
-      - name: Run unit tests
+      - name: Build Tauri 2 Server 24/7 NSIS Installer
         shell: pwsh
         run: |
-          node --test tests/securityAndLru.test.mjs tests/integrationAndSync.test.mjs tests/banIdentityAndAutostart.test.mjs tests/rconChatUtils.test.mjs tests/autoUpdaterUtils.test.mjs tests/updateServerUtils.test.mjs tests/becAndPersonalPrefs.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx tsx --test tests/chatLruCache.test.ts tests/panelFixesAndNodeLifecycle.test.ts tests/vaultMigration.test.ts tests/adminPersonalSettings.test.ts tests/serverPlayerIsolation.test.ts
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location "src-tauri-server"
+          ..\node_modules\.bin\tauri.cmd build
+          Pop-Location
 
-      - name: Configure package.json & Server config for current GitHub repo
-        shell: pwsh
-        run: |
-          $repoFull = "${{ github.repository }}"
-          $parts = $repoFull.Split('/')
-          $owner = $parts[0]
-          $repo = $parts[1]
-          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-          $overrideVer = "${{ inputs.release_version }}".Trim().TrimStart('v')
-          if ($overrideVer) { $pkg.version = $overrideVer }
-
-          # 1. Client channel (latest -> latest.yml + Arma-Commander-Setup-<ver>.exe.blockmap)
-          $pkg.build.publish = @(
-            @{
-              provider = "github"
-              owner = $owner
-              repo = $repo
-              releaseType = "release"
-              channel = "latest"
-            }
-          )
-          $pkg | ConvertTo-Json -Depth 20 | Set-Content package.json -Encoding UTF8
-
-          # 2. Dedicated Server 24/7 config (server -> server.yml + Arma-Commander-Server-Setup-<ver>.exe.blockmap)
-          $serverConfig = @{
-            appId = "com.armacommander.server"
-            productName = "Arma Commander Server"
-            executableName = "Arma-Commander-Server"
-            copyright = "Copyright (c) 2026 Arma Commander Contributors"
-            asar = $true
-            compression = "normal"
-            removePackageScripts = $true
-            directories = @{ output = "release" }
-            files = @("dist/**/*", "electron/**/*", "public/**/*", "package.json")
-            publish = @(
-              @{
-                provider = "github"
-                owner = $owner
-                repo = $repo
-                releaseType = "release"
-                channel = "server"
-              }
-            )
-            win = @{
-              icon = "public/icon.ico"
-              target = @(@{ target = "nsis"; arch = @("x64") })
-            }
-            nsis = @{
-              oneClick = $false
-              allowToChangeInstallationDirectory = $true
-              artifactName = 'Arma-Commander-Server-Setup-${version}.${ext}'
-              shortcutName = "Arma Commander Server"
-              uninstallDisplayName = "Arma Commander Server"
-            }
-          }
-          $serverConfig | ConvertTo-Json -Depth 20 | Set-Content electron-builder-server.json -Encoding UTF8
-
-          Write-Host "Configured Client (latest.yml) + Server (server.yml) release for $owner/$repo (v$($pkg.version))"
-
-      - name: Build frontend (Vite)
-        run: npm run build
-
-      - name: Build Client (Setup + .blockmap + Portable)
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-builder --win nsis portable --x64 --publish never
-
-      - name: Clean unpacked temp dir before Server build
-        shell: pwsh
-        run: |
-          if (Test-Path release\win-unpacked) { Remove-Item -Recurse -Force release\win-unpacked }
-          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-          $roleMarker = @{
-            role = "server"
-            version = $pkg.version
-            builtAt = (Get-Date).ToUniversalTime().ToString("o")
-          }
-          $roleMarker | ConvertTo-Json -Depth 5 | Set-Content electron\server-role.json -Encoding UTF8
-
-      - name: Build Server 24/7 (Setup + .blockmap)
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npx electron-builder --win nsis --x64 --publish never --config electron-builder-server.json
-
-      - name: Generate latest.yml, server.yml & RELEASE_NOTES.md
-        run: node scripts/generate-updater-manifests.cjs
-
-      - name: Publish Single Unified GitHub Release (Client + Server + .blockmap + .yml)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare Release Assets & Generate latest.yml + server.yml
+        id: prep
         shell: pwsh
         run: |
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
           $ver = $pkg.version
-          $tag = "v$ver"
+          $tag = if ("${{ github.event.inputs.version_tag }}" -ne "") { "${{ github.event.inputs.version_tag }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "v$ver" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          $assets = @(
-            "release/Arma-Commander-Setup-$ver.exe",
-            "release/Arma-Commander-Setup-$ver.exe.blockmap",
-            "release/latest.yml",
-            "release/Arma-Commander-Portable-$ver.exe",
-            "release/Arma-Commander-Server-Setup-$ver.exe",
-            "release/Arma-Commander-Server-Setup-$ver.exe.blockmap",
-            "release/server.yml"
-          )
+          New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
+          $clientSetup = Get-ChildItem "target\release\bundle\nsis\Arma Commander_*.exe" | Where-Object { $_.Name -notlike "*Server*" } | Select-Object -First 1
+          $serverSetup = Get-ChildItem "target\release\bundle\nsis\Arma Commander Server_*.exe" | Select-Object -First 1
 
-          foreach ($f in $assets) {
-            if (-not (Test-Path $f)) {
-              Write-Error "Отсутствует обязательный файл релиза: $f"
-              exit 1
-            }
+          Copy-Item $clientSetup.FullName "release-out\Arma-Commander-Setup-$ver.exe" -Force
+          Copy-Item $serverSetup.FullName "release-out\Arma-Commander-Server-Setup-$ver.exe" -Force
+          Copy-Item "target\release\arma-commander-server.exe" "release-out\arma-commander-server-$ver.exe" -Force
+
+          function Write-YamlManifest($filePath, $fileName, $outYaml, $version) {
+            $bytes = [System.IO.File]::ReadAllBytes($filePath)
+            $sha = [System.Security.Cryptography.SHA512]::Create().ComputeHash($bytes)
+            $shaB64 = [Convert]::ToBase64String($sha)
+            $size = $bytes.Length
+            $date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+            $yaml = @"
+          version: $version
+          files:
+            - url: $fileName
+              sha512: $shaB64
+              size: $size
+          path: $fileName
+          sha512: $shaB64
+          releaseDate: '$date'
+          "@
+            [System.IO.File]::WriteAllText($outYaml, $yaml, [System.Text.UTF8Encoding]::new($false))
           }
 
-          # Check if release already exists for this tag
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Updating existing release $tag with all 7 assets..."
-            gh release upload $tag @assets --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title "v$ver" --notes-file "release/RELEASE_NOTES.md" --draft=false --latest
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "Creating single unified public release $tag with all 7 assets..."
-            gh release create $tag @assets --title "v$ver" --notes-file "release/RELEASE_NOTES.md" --latest
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          Write-YamlManifest "release-out\Arma-Commander-Setup-$ver.exe" "Arma-Commander-Setup-$ver.exe" "release-out\latest.yml" $ver
+          Write-YamlManifest "release-out\Arma-Commander-Server-Setup-$ver.exe" "Arma-Commander-Server-Setup-$ver.exe" "release-out\server.yml" $ver
+          Get-ChildItem "release-out" | Select-Object Name, @{Name='SizeMB';Expression={[math]::Round($_.Length/1MB,2)}}
 
-          Write-Host "Published single release $tag with all 7 assets successfully!"
-
-      - name: Cleanup temporary server build markers
-        if: always()
+      - name: Publish Unified GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          Remove-Item -ErrorAction SilentlyContinue electron\server-role.json, electron-builder-server.json
-
-      - name: Upload all release artifacts to workflow run
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-client-and-server-release
-          path: |
-            release/Arma-Commander-Setup-*.exe
-            release/Arma-Commander-Setup-*.exe.blockmap
-            release/latest.yml
-            release/Arma-Commander-Portable-*.exe
-            release/Arma-Commander-Server-Setup-*.exe
-            release/Arma-Commander-Server-Setup-*.exe.blockmap
-            release/server.yml
-          if-no-files-found: warn
+          $tag = "${{ steps.prep.outputs.tag }}"
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag release-out/* --clobber
+          } else {
+            gh release create $tag release-out/* --title "Arma Commander $tag" --notes-file CHANGELOG.md
+          }

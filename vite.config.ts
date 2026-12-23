@@ -19,13 +19,14 @@ function resolveCompiledAppVersion(): string {
   } catch {
     // ignore
   }
-  return '0.2.8';
+  return '1.0.0';
 }
 
 export default defineConfig(() => {
   const compiledVersion = resolveCompiledAppVersion();
   return {
     base: './',
+    clearScreen: false,
     define: {
       __APP_VERSION__: JSON.stringify(compiledVersion),
       'import.meta.env.VITE_APP_VERSION': JSON.stringify(compiledVersion),
@@ -38,13 +39,11 @@ export default defineConfig(() => {
       extensions: ['.mjs', '.js', '.ts', '.jsx', '.tsx', '.json'],
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      port: 5173,
+      strictPort: true,
     },
     build: {
+      target: ['es2022', 'chrome105'],
       minify: 'esbuild' as const,
       cssMinify: true,
       sourcemap: false,

@@ -14,7 +14,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
+const ROOT_DIR = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(__dirname, '..');
 
 const IGNORED_DIRS = new Set([
   '.git',
@@ -22,7 +22,11 @@ const IGNORED_DIRS = new Set([
   'node_modules',
   'dist',
   'dist-electron',
+  'target',
+  'gen',
+  'binaries',
   'release',
+  'release-out',
   'build',
   'coverage',
   'logs',
@@ -31,6 +35,7 @@ const IGNORED_DIRS = new Set([
 
 const IGNORED_FILES = new Set([
   'package-lock.json',
+  'Cargo.lock',
   'bun.lock',
   'check-privacy.cjs',
 ]);
@@ -116,6 +121,8 @@ function isAllowedIp(ip) {
   if (parts[0] === 192 && parts[1] === 0 && parts[2] === 2) return true;
   if (parts[0] === 198 && parts[1] === 51 && parts[2] === 100) return true;
   if (parts[0] === 203 && parts[1] === 0 && parts[2] === 113) return true;
+  // RFC multicast (e.g. UPnP SSDP 239.255.255.250)
+  if (parts[0] >= 224 && parts[0] <= 239) return true;
   return false;
 }
 

@@ -405,7 +405,7 @@ import {
 import * as ReactWindow from 'react-window';
 import packageJsonMeta from '../package.json';
 
-export const FALLBACK_COMPILED_VERSION = '1.0.2';
+export const FALLBACK_COMPILED_VERSION = '1.0.0';
 export const FACTUAL_BUILTIN_APP_VERSION = (
   (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ||
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_VERSION) ||

@@ -1,41 +1,28 @@
+# Dependencies & build outputs
 node_modules/
-GitHub/
-build/
 dist/
-dist-electron/
+target/
 release/
-coverage/
-logs/
-updates/
-.DS_Store
-*.log
+GitHub/
+src-tauri/gen/
+src-tauri-server/gen/
+src-tauri-server/binaries/*.exe
+
+# Environment, secrets, logs & runtime data (NEVER commit!)
 .env
 .env.*
 !.env.example
+*.log
 *.vault
 .vault-key
-*.bak
-*.db
-*.sqlite
-*.sqlite3
-MASTER-RECOVERY-KEY.txt
+.session-secret
+server-sql-config.json
+arma-commander-data/
+arma-commander-2-data/
+updates-storage/
 
-# Runtime server configuration, credentials, cluster peers, tokens, and cloud backups
-mariadb-config*.json
-server-admins.json
-server-settings.json
-server-cluster.json
-.server-cluster-peers.json
-.server-moderation-config.json
-.server-moderation-audit.json
-.admin-personal-prefs.json
-.node-tokens.json
-.node-running-servers.json
-.server-presets.json
-arma-launch-settings.json
-arma-tray-settings.json
-yandex-cloud-backup.json
-arma-commander-backup.json
-electron/node-role.json
-electron/server-role.json
-electron-builder-*.json
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

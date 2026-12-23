@@ -1,0 +1,13 @@
+[package]
+name = "arma-rcon-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust BattlEye UDP RCON, Steam A2S query, parsers, and Arma Reforger spam filter"
+
+[dependencies]
+crc32fast = "1.4"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt-multi-thread"] }

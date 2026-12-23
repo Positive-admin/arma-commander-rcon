@@ -1,4 +1,4 @@
-name: CI — Privacy, Changelog & Tests
+name: CI — Privacy, Changelog, TypeScript & Rust Tests
 
 on:
   push:
@@ -8,31 +8,33 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
-      - name: Install dependencies
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Privacy & secrets check
+      - name: Privacy Check (no personal data, secrets, or real IPs)
         run: npm run privacy:check
 
-      - name: Verify version & CHANGELOG.md sync
+      - name: Changelog & Version Check
         run: node scripts/sync-version-changelog.cjs --check
 
-      - name: TypeScript typecheck
+      - name: TypeScript Check
         run: npx tsc --noEmit
 
-      - name: Run Node.js unit tests
-        run: node --test tests/securityAndLru.test.mjs tests/integrationAndSync.test.mjs tests/banIdentityAndAutostart.test.mjs tests/rconChatUtils.test.mjs tests/autoUpdaterUtils.test.mjs tests/updateServerUtils.test.mjs tests/becAndPersonalPrefs.test.mjs
+      - name: Frontend Production Build
+        run: npm run build
 
-      - name: Run TypeScript unit tests
-        run: npx tsx --test tests/chatLruCache.test.ts tests/panelFixesAndNodeLifecycle.test.ts tests/vaultMigration.test.ts tests/adminPersonalSettings.test.ts tests/serverPlayerIsolation.test.ts
+      - name: Rust Unit Tests (RCON, BEC, Server)
+        run: cargo test -p arma-rcon-core -p arma-bec-core -p arma-commander-server

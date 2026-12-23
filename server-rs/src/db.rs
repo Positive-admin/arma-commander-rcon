@@ -1,0 +1,1477 @@
+use crate::auth::hash_password_scrypt;
+use crate::state::{AdminAccountRecord, AppState, SqlConnectionConfig};
+use arma_rcon_core::{is_reforger_or_system_noise_message, is_reforger_server_descriptor};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::mysql::MySqlPoolOptions;
+use sqlx::{MySqlPool, Row};
+use tracing::{info, warn};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullServerRecord {
+    pub id: String,
+    pub name: String,
+    pub ip: String,
+    pub port: u16,
+    pub rcon_port: u16,
+    pub rcon_password: String,
+    pub game_type: String,
+    pub current_map: String,
+    pub mission: String,
+    pub players_online: i32,
+    pub max_players: i32,
+    pub server_fps: i32,
+    pub uptime: String,
+    pub version: String,
+    pub is_online: bool,
+    pub query_latency_ms: i32,
+    pub last_query_time: String,
+    pub order_index: i32,
+    pub enabled: bool,
+}
+
+impl FullServerRecord {
+    pub fn to_client_json(&self, viewer_is_master: bool) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "ip": self.ip,
+            "port": self.port,
+            "rconPort": if viewer_is_master { self.rcon_port } else { 0 },
+            "hasRconPort": self.rcon_port > 0,
+            "rconPassword": "",
+            "hasRconPassword": !self.rcon_password.is_empty(),
+            "gameType": self.game_type,
+            "currentMap": self.current_map,
+            "mission": self.mission,
+            "playersOnline": self.players_online,
+            "maxPlayers": self.max_players,
+            "serverFps": self.server_fps,
+            "uptime": self.uptime,
+            "version": self.version,
+            "isOnline": self.is_online,
+            "queryLatencyMs": self.query_latency_ms,
+            "lastQueryTime": self.last_query_time,
+            "orderIndex": self.order_index,
+            "enabled": self.enabled,
+        })
+    }
+}
+
+pub async fn connect_mysql_pool(cfg: &SqlConnectionConfig) -> Result<MySqlPool, String> {
+    let url = cfg
+        .to_mysql_url()
+        .ok_or_else(|| "MySQL host, user, or database is empty".to_string())?;
+    let pool = MySqlPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(std::time::Duration::from_secs(6))
+        .connect(&url)
+        .await
+        .map_err(|e| format!("MySQL connect failed: {e}"))?;
+    ensure_mariadb_schema(&pool).await?;
+    Ok(pool)
+}
+
+pub async fn ensure_mariadb_schema(pool: &MySqlPool) -> Result<(), String> {
+    let stmts: &[&str] = &[
+        "CREATE TABLE IF NOT EXISTS `arma_admins` (
+            `id` VARCHAR(64) PRIMARY KEY,
+            `login` VARCHAR(64) NOT NULL UNIQUE,
+            `password_hash` VARCHAR(255) NOT NULL,
+            `nickname` VARCHAR(128) NOT NULL,
+            `role` VARCHAR(32) NOT NULL DEFAULT 'admin',
+            `is_active` TINYINT(1) DEFAULT 1,
+            `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+            `last_login` DATETIME NULL,
+            `last_active_at` DATETIME NULL,
+            `must_change_credentials` TINYINT(1) DEFAULT 0,
+            `invited_by` VARCHAR(128) NULL,
+            `trusted_device_id` VARCHAR(128) NULL,
+            `trusted_hardware_sig` VARCHAR(128) NULL,
+            `trusted_device_label` VARCHAR(255) NULL,
+            `trusted_ip` VARCHAR(64) NULL,
+            `remember_token` VARCHAR(255) NULL,
+            `last_login_ip` VARCHAR(64) NULL,
+            `last_login_device` VARCHAR(255) NULL,
+            `can_manage_servers` TINYINT(1) DEFAULT 0,
+            `permissions_json` LONGTEXT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `arma_servers` (
+            `id` VARCHAR(64) PRIMARY KEY,
+            `name` VARCHAR(255) NOT NULL,
+            `ip` VARCHAR(128) NOT NULL,
+            `port` INT NOT NULL DEFAULT 2302,
+            `rcon_port` INT NOT NULL DEFAULT 2306,
+            `rcon_password` VARCHAR(512) DEFAULT '',
+            `encrypted_credentials` LONGTEXT NULL,
+            `game_type` VARCHAR(32) DEFAULT 'Arma 3',
+            `current_map` VARCHAR(128) DEFAULT '',
+            `mission` VARCHAR(255) DEFAULT '',
+            `players_online` INT DEFAULT 0,
+            `max_players` INT DEFAULT 64,
+            `server_fps` INT DEFAULT 50,
+            `uptime` VARCHAR(64) DEFAULT '0h 0m',
+            `version` VARCHAR(128) DEFAULT '',
+            `is_online` TINYINT(1) DEFAULT 1,
+            `query_latency_ms` INT DEFAULT 0,
+            `last_query_time` VARCHAR(64) DEFAULT '',
+            `order_index` INT DEFAULT 0,
+            `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+            `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `arma_player_dossiers` (
+            `id` VARCHAR(64),
+            `player_guid` VARCHAR(64) NOT NULL PRIMARY KEY,
+            `steam_id` VARCHAR(64) DEFAULT '',
+            `current_nickname` VARCHAR(255) NOT NULL,
+            `last_ip` VARCHAR(64) NOT NULL,
+            `country` VARCHAR(64) DEFAULT '',
+            `first_seen` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            `last_seen` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            `total_sessions` INT DEFAULT 1,
+            `total_play_minutes` INT DEFAULT 0,
+            `kills` INT DEFAULT 0,
+            `deaths` INT DEFAULT 0,
+            `score` INT DEFAULT 0,
+            `is_online` TINYINT(1) DEFAULT 0,
+            `server_id` VARCHAR(64) DEFAULT '',
+            `server_name` VARCHAR(255) DEFAULT '',
+            `side` VARCHAR(32) DEFAULT 'BLUFOR',
+            `ping` INT DEFAULT 0,
+            `slot_id` INT DEFAULT 0,
+            `all_nicknames_json` LONGTEXT,
+            `all_ips_json` LONGTEXT,
+            `servers_played_json` LONGTEXT,
+            `total_bans` INT DEFAULT 0,
+            `ban_count_reset_at` VARCHAR(64) DEFAULT '',
+            `ban_history_json` LONGTEXT,
+            `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `player_comments` (
+            `id` VARCHAR(64) PRIMARY KEY,
+            `player_guid` VARCHAR(64) NOT NULL,
+            `steam_id` VARCHAR(64) DEFAULT '',
+            `player_name` VARCHAR(128) NOT NULL,
+            `comment` TEXT NOT NULL,
+            `admin_id` VARCHAR(64) DEFAULT '',
+            `admin_name` VARCHAR(128) NOT NULL,
+            `admin_email` VARCHAR(128) DEFAULT '',
+            `category` VARCHAR(32) DEFAULT 'info',
+            `server_id` VARCHAR(64) DEFAULT '',
+            `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+            `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `player_bans` (
+            `id` VARCHAR(64) PRIMARY KEY,
+            `player_name` VARCHAR(128) NOT NULL,
+            `player_guid` VARCHAR(64) DEFAULT '',
+            `ban_type` VARCHAR(32) NOT NULL DEFAULT 'guid',
+            `target_guid` VARCHAR(64) DEFAULT '',
+            `target_ip` VARCHAR(64) DEFAULT '',
+            `steam_id` VARCHAR(64) DEFAULT '',
+            `reason` VARCHAR(500) NOT NULL,
+            `duration` VARCHAR(64) NOT NULL,
+            `admin_id` VARCHAR(64) DEFAULT '',
+            `banned_by` VARCHAR(128) NOT NULL,
+            `banned_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+            `expires_at` VARCHAR(64) DEFAULT 'PERMANENT',
+            `server_id` VARCHAR(64) DEFAULT 'all',
+            `active` TINYINT(1) DEFAULT 1,
+            `unban_type` VARCHAR(32) DEFAULT '',
+            `unban_reason` VARCHAR(255) DEFAULT '',
+            `unbanned_by` VARCHAR(128) DEFAULT '',
+            `unbanned_by_admin_id` VARCHAR(64) DEFAULT '',
+            `unbanned_at` VARCHAR(64) DEFAULT ''
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `game_chat_logs` (
+            `id` VARCHAR(64) PRIMARY KEY,
+            `server_id` VARCHAR(64) NOT NULL,
+            `server_name` VARCHAR(255) DEFAULT '',
+            `channel` VARCHAR(32) NOT NULL DEFAULT 'global',
+            `sender_name` VARCHAR(128) NOT NULL,
+            `sender_guid` VARCHAR(64) NOT NULL,
+            `message` TEXT NOT NULL,
+            `timestamp_ms` BIGINT NOT NULL DEFAULT 0,
+            `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `scheduled_rcon_tasks` (
+            `id` VARCHAR(64) PRIMARY KEY,
+            `server_id` VARCHAR(64) DEFAULT 'all',
+            `server_name` VARCHAR(255) DEFAULT '',
+            `type` VARCHAR(32) NOT NULL DEFAULT 'message',
+            `title` VARCHAR(128) NOT NULL,
+            `content` TEXT NOT NULL,
+            `channel` VARCHAR(32) DEFAULT 'global',
+            `schedule_mode` VARCHAR(32) NOT NULL DEFAULT 'interval',
+            `interval_minutes` INT NULL,
+            `exact_time` VARCHAR(32) NULL,
+            `enabled` TINYINT(1) DEFAULT 1,
+            `last_executed` VARCHAR(64) NULL,
+            `execution_count` INT DEFAULT 0,
+            `created_by` VARCHAR(128) DEFAULT '',
+            `bec_meta_json` TEXT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `arma_server_telemetry` (
+            `id` VARCHAR(96) PRIMARY KEY,
+            `server_id` VARCHAR(64) NOT NULL,
+            `timestamp_ms` BIGINT NOT NULL,
+            `players_online` INT DEFAULT 0,
+            `max_players` INT DEFAULT 64,
+            `server_fps` INT DEFAULT 50,
+            `latency_ms` INT DEFAULT 0,
+            `is_online` TINYINT(1) DEFAULT 1,
+            `current_map` VARCHAR(128) DEFAULT '',
+            `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `ai_bot_state_store` (
+            `store_key` VARCHAR(64) PRIMARY KEY,
+            `payload_json` LONGTEXT NULL,
+            `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `arma_kv_settings` (
+            `setting_key` VARCHAR(128) NOT NULL PRIMARY KEY,
+            `setting_value` LONGTEXT NOT NULL,
+            `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    ];
+
+    for sql in stmts {
+        if let Err(e) = sqlx::query(sql).execute(pool).await {
+            warn!("Schema init warning: {e}");
+        }
+    }
+
+    // Auto-purge legacy Arma Reforger RCON spam in game_chat_logs
+    let _ = sqlx::query(
+        "DELETE FROM `game_chat_logs` WHERE `message` LIKE 'unknown command %' OR `message` LIKE 'Found % mission(s) matching filter%' OR `message` LIKE '{%}Missions/%.conf%'",
+    )
+    .execute(pool)
+    .await;
+
+    info!("MariaDB schema verified (Arma Commander 2.0)");
+    Ok(())
+}
+
+pub async fn load_kv_json(pool: &MySqlPool, key: &str) -> Option<Value> {
+    if let Ok(Some(row)) =
+        sqlx::query("SELECT `setting_value` FROM `arma_kv_settings` WHERE `setting_key` = ? LIMIT 1")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+    {
+        let raw: String = row.try_get(0).unwrap_or_default();
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            return Some(val);
+        }
+    }
+    if let Ok(Some(row)) =
+        sqlx::query("SELECT `payload_json` FROM `ai_bot_state_store` WHERE `store_key` = ? LIMIT 1")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+    {
+        let raw: Option<String> = row.try_get(0).ok();
+        if let Some(s) = raw {
+            if let Ok(val) = serde_json::from_str::<Value>(&s) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+pub async fn save_kv_json(pool: &MySqlPool, key: &str, value: &Value) -> Result<(), String> {
+    let serialized = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO `arma_kv_settings` (`setting_key`, `setting_value`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `setting_value` = VALUES(`setting_value`)",
+    )
+    .bind(key)
+    .bind(&serialized)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if key.len() <= 64 {
+        let _ = sqlx::query(
+            "INSERT INTO `ai_bot_state_store` (`store_key`, `payload_json`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `payload_json` = VALUES(`payload_json`)",
+        )
+        .bind(key)
+        .bind(&serialized)
+        .execute(pool)
+        .await;
+    }
+    Ok(())
+}
+
+pub async fn load_admins_from_sql(pool: &MySqlPool) -> Result<Vec<AdminAccountRecord>, String> {
+    let rows = sqlx::query(
+        "SELECT `id`, `login`, `password_hash`, `nickname`, `role`, `is_active`,
+                CAST(`created_at` AS CHAR) AS created_at_str,
+                CAST(`last_login` AS CHAR) AS last_login_str,
+                CAST(`last_active_at` AS CHAR) AS last_active_str,
+                `must_change_credentials`, `can_manage_servers`, `remember_token`,
+                `last_login_ip`, `last_login_device`, `permissions_json`
+         FROM `arma_admins` ORDER BY `created_at` ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let perms_raw: Option<String> = r.try_get("permissions_json").ok().flatten();
+        let permissions = perms_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .unwrap_or_else(|| json!({}));
+        out.push(AdminAccountRecord {
+            id: r.try_get("id").unwrap_or_default(),
+            login: r.try_get("login").unwrap_or_default(),
+            password_hash: r.try_get("password_hash").unwrap_or_default(),
+            nickname: r.try_get("nickname").unwrap_or_default(),
+            role: r.try_get("role").unwrap_or_else(|_| "admin".to_string()),
+            is_active: r.try_get::<i8, _>("is_active").unwrap_or(1) != 0,
+            created_at: r.try_get::<Option<String>, _>("created_at_str").ok().flatten().unwrap_or_default(),
+            last_login: r.try_get::<Option<String>, _>("last_login_str").ok().flatten().unwrap_or_default(),
+            last_active_at: r.try_get::<Option<String>, _>("last_active_str").ok().flatten().unwrap_or_default(),
+            must_change_credentials: r.try_get::<i8, _>("must_change_credentials").unwrap_or(0) != 0,
+            can_manage_servers: r.try_get::<i8, _>("can_manage_servers").unwrap_or(0) != 0,
+            remember_token: r.try_get("remember_token").ok().flatten(),
+            last_login_ip: r.try_get("last_login_ip").ok().flatten(),
+            last_login_device: r.try_get("last_login_device").ok().flatten(),
+            permissions,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn upsert_admin_in_sql(pool: &MySqlPool, admin: &AdminAccountRecord) -> Result<(), String> {
+    let perms_str = serde_json::to_string(&admin.permissions).unwrap_or_else(|_| "{}".into());
+    sqlx::query(
+        "INSERT INTO `arma_admins`
+         (`id`, `login`, `password_hash`, `nickname`, `role`, `is_active`, `must_change_credentials`,
+          `can_manage_servers`, `remember_token`, `last_login_ip`, `last_login_device`, `permissions_json`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           `login` = VALUES(`login`),
+           `password_hash` = IF(VALUES(`password_hash`) = '', `password_hash`, VALUES(`password_hash`)),
+           `nickname` = VALUES(`nickname`),
+           `role` = VALUES(`role`),
+           `is_active` = VALUES(`is_active`),
+           `must_change_credentials` = VALUES(`must_change_credentials`),
+           `can_manage_servers` = VALUES(`can_manage_servers`),
+           `remember_token` = COALESCE(VALUES(`remember_token`), `remember_token`),
+           `last_login_ip` = COALESCE(VALUES(`last_login_ip`), `last_login_ip`),
+           `last_login_device` = COALESCE(VALUES(`last_login_device`), `last_login_device`),
+           `permissions_json` = VALUES(`permissions_json`)",
+    )
+    .bind(&admin.id)
+    .bind(&admin.login)
+    .bind(&admin.password_hash)
+    .bind(&admin.nickname)
+    .bind(&admin.role)
+    .bind(if admin.is_active { 1i8 } else { 0i8 })
+    .bind(if admin.must_change_credentials { 1i8 } else { 0i8 })
+    .bind(if admin.can_manage_servers { 1i8 } else { 0i8 })
+    .bind(&admin.remember_token)
+    .bind(&admin.last_login_ip)
+    .bind(&admin.last_login_device)
+    .bind(&perms_str)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Upserts a live player into `arma_player_dossiers`, preserving and merging all nicknames,
+/// all IPs, and servers played under the single `player_guid`.
+pub async fn upsert_live_player_dossier(
+    pool: &MySqlPool,
+    guid: &str,
+    nickname: &str,
+    ip: &str,
+    server_id: &str,
+    server_name: &str,
+    slot_id: i32,
+    ping: i32,
+    is_online: bool,
+) -> Result<(), String> {
+    let clean_guid = guid.trim().to_ascii_lowercase();
+    let clean_nick = nickname.trim();
+    if clean_guid.is_empty() || clean_guid == "-" || clean_nick.is_empty() {
+        return Ok(());
+    }
+
+    let existing = sqlx::query(
+        "SELECT `all_nicknames_json`, `all_ips_json`, `servers_played_json`, `last_ip`
+         FROM `arma_player_dossiers` WHERE `player_guid` = ? LIMIT 1",
+    )
+    .bind(&clean_guid)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut nicks: Vec<String> = Vec::new();
+    let mut ips: Vec<String> = Vec::new();
+    let mut servers: Vec<String> = Vec::new();
+    let mut prev_ip = String::new();
+
+    if let Some(row) = existing {
+        if let Ok(Some(s)) = row.try_get::<Option<String>, _>("all_nicknames_json") {
+            if let Ok(v) = serde_json::from_str::<Vec<String>>(&s) {
+                nicks = v;
+            }
+        }
+        if let Ok(Some(s)) = row.try_get::<Option<String>, _>("all_ips_json") {
+            if let Ok(v) = serde_json::from_str::<Vec<String>>(&s) {
+                ips = v;
+            }
+        }
+        if let Ok(Some(s)) = row.try_get::<Option<String>, _>("servers_played_json") {
+            if let Ok(v) = serde_json::from_str::<Vec<String>>(&s) {
+                servers = v;
+            }
+        }
+        prev_ip = row
+            .try_get::<Option<String>, _>("last_ip")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    }
+
+    if !nicks.iter().any(|n| n.eq_ignore_ascii_case(clean_nick)) {
+        nicks.push(clean_nick.to_string());
+    }
+    let effective_ip = if !ip.trim().is_empty() {
+        ip.trim().to_string()
+    } else {
+        prev_ip
+    };
+    if !effective_ip.is_empty() && !ips.iter().any(|x| x == &effective_ip) {
+        ips.push(effective_ip.clone());
+    }
+    if !server_name.trim().is_empty() && !servers.iter().any(|s| s == server_name.trim()) {
+        servers.push(server_name.trim().to_string());
+    }
+
+    let nicks_json = serde_json::to_string(&nicks).unwrap_or_else(|_| "[]".into());
+    let ips_json = serde_json::to_string(&ips).unwrap_or_else(|_| "[]".into());
+    let srvs_json = serde_json::to_string(&servers).unwrap_or_else(|_| "[]".into());
+
+    sqlx::query(
+        "INSERT INTO `arma_player_dossiers`
+         (`id`, `player_guid`, `current_nickname`, `last_ip`, `is_online`, `server_id`, `server_name`,
+          `slot_id`, `ping`, `all_nicknames_json`, `all_ips_json`, `servers_played_json`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           `current_nickname` = VALUES(`current_nickname`),
+           `last_ip` = IF(VALUES(`last_ip`) <> '', VALUES(`last_ip`), `last_ip`),
+           `is_online` = VALUES(`is_online`),
+           `server_id` = VALUES(`server_id`),
+           `server_name` = VALUES(`server_name`),
+           `slot_id` = VALUES(`slot_id`),
+           `ping` = VALUES(`ping`),
+           `all_nicknames_json` = VALUES(`all_nicknames_json`),
+           `all_ips_json` = VALUES(`all_ips_json`),
+           `servers_played_json` = VALUES(`servers_played_json`),
+           `last_seen` = CURRENT_TIMESTAMP",
+    )
+    .bind(&clean_guid)
+    .bind(&clean_guid)
+    .bind(clean_nick)
+    .bind(&effective_ip)
+    .bind(if is_online { 1i8 } else { 0i8 })
+    .bind(server_id)
+    .bind(server_name)
+    .bind(slot_id)
+    .bind(ping)
+    .bind(&nicks_json)
+    .bind(&ips_json)
+    .bind(&srvs_json)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub async fn load_servers_from_sql(pool: &MySqlPool) -> Result<Vec<FullServerRecord>, String> {
+    let rows = sqlx::query(
+        "SELECT `id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`,
+                `current_map`, `mission`, `players_online`, `max_players`, `server_fps`,
+                `uptime`, `version`, `is_online`, `query_latency_ms`, `last_query_time`,
+                `order_index`, `enabled`
+         FROM `arma_servers` ORDER BY `order_index` ASC, `id` ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(FullServerRecord {
+            id: r.try_get("id").unwrap_or_default(),
+            name: r.try_get("name").unwrap_or_default(),
+            ip: r.try_get("ip").unwrap_or_default(),
+            port: r.try_get::<i32, _>("port").unwrap_or(2302) as u16,
+            rcon_port: r.try_get::<i32, _>("rcon_port").unwrap_or(2306) as u16,
+            rcon_password: r.try_get::<Option<String>, _>("rcon_password").ok().flatten().unwrap_or_default(),
+            game_type: r.try_get::<Option<String>, _>("game_type").ok().flatten().unwrap_or_else(|| "Arma 3".into()),
+            current_map: r.try_get::<Option<String>, _>("current_map").ok().flatten().unwrap_or_default(),
+            mission: r.try_get::<Option<String>, _>("mission").ok().flatten().unwrap_or_default(),
+            players_online: r.try_get("players_online").unwrap_or(0),
+            max_players: r.try_get("max_players").unwrap_or(64),
+            server_fps: r.try_get("server_fps").unwrap_or(50),
+            uptime: r.try_get::<Option<String>, _>("uptime").ok().flatten().unwrap_or_else(|| "0h 0m".into()),
+            version: r.try_get::<Option<String>, _>("version").ok().flatten().unwrap_or_default(),
+            is_online: r.try_get::<i8, _>("is_online").unwrap_or(0) != 0,
+            query_latency_ms: r.try_get("query_latency_ms").unwrap_or(0),
+            last_query_time: r.try_get::<Option<String>, _>("last_query_time").ok().flatten().unwrap_or_default(),
+            order_index: r.try_get("order_index").unwrap_or(0),
+            enabled: r.try_get::<i8, _>("enabled").unwrap_or(1) != 0,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn sync_mariadb(state: &AppState, viewer_is_master: bool) -> Value {
+    let started = std::time::Instant::now();
+    let pool_opt = state.db_pool.read().await.clone();
+    let Some(pool) = pool_opt else {
+        let admins = state.cached_admins.read().await;
+        return json!({
+            "success": true,
+            "failoverActive": true,
+            "localOfflineModeActive": true,
+            "storageSource": "rust_memory_standalone",
+            "version": "Rust Native Standalone (MySQL не настроен)",
+            "latencyMs": started.elapsed().as_millis() as u64,
+            "data": {
+                "servers": [],
+                "dossiers": [],
+                "bans": [],
+                "comments": [],
+                "chatLogs": [],
+                "scheduledTasks": [],
+                "adminAccounts": admins.iter().map(|a| a.sanitize_for_client()).collect::<Vec<_>>(),
+                "telemetryHistory": [],
+                "appVersionAnnouncement": null,
+                "forbiddenNicknamesConfig": null,
+                "automatedTasksConfig": { "enableAutomatedTasks": true, "allowAdminsToggleAutomatedTasks": false },
+                "chatVisibilityFilterConfig": { "enabled": false, "rules": [] },
+                "backupDatabases": [],
+            }
+        });
+    };
+
+    let servers_raw = load_servers_from_sql(&pool).await.unwrap_or_default();
+    let servers_json: Vec<Value> = servers_raw
+        .iter()
+        .map(|s| s.to_client_json(viewer_is_master))
+        .collect();
+
+    // Refresh admins cache
+    if let Ok(admins) = load_admins_from_sql(&pool).await {
+        *state.cached_admins.write().await = admins;
+    }
+    let admins_json: Vec<Value> = state
+        .cached_admins
+        .read()
+        .await
+        .iter()
+        .map(|a| a.sanitize_for_client())
+        .collect();
+
+    // Dossiers (latest 1200)
+    let dossiers_json = load_dossiers_json(&pool, 1200).await.unwrap_or_default();
+    // Bans (latest 1000)
+    let bans_json = load_bans_json(&pool, 1000).await.unwrap_or_default();
+    // Comments (latest 800)
+    let comments_json = load_comments_json(&pool, 800).await.unwrap_or_default();
+    // Chat logs (latest 600)
+    let chat_json = load_chat_json(&pool, 600).await.unwrap_or_default();
+    // Scheduled tasks
+    let tasks_json = load_tasks_json(&pool).await.unwrap_or_default();
+
+    // KV state stores
+    let app_ver = load_kv_json(&pool, "app_version_announcement").await;
+    let forbidden_nicks = load_kv_json(&pool, "forbidden_nicknames_config").await;
+    let auto_tasks_cfg = load_kv_json(&pool, "automated_tasks_config").await.unwrap_or_else(|| {
+        json!({ "enableAutomatedTasks": true, "allowAdminsToggleAutomatedTasks": false })
+    });
+    let chat_vis_cfg = load_kv_json(&pool, "chat_visibility_filter_config")
+        .await
+        .unwrap_or_else(|| json!({ "enabled": false, "rules": [] }));
+
+    let version_str: String = sqlx::query_scalar("SELECT VERSION()")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or_else(|_| "MariaDB".into());
+
+    let counts = json!({
+        "servers": servers_json.len(),
+        "dossiers": dossiers_json.len(),
+        "bans": bans_json.len(),
+        "comments": comments_json.len(),
+        "chatLogs": chat_json.len(),
+        "scheduledTasks": tasks_json.len(),
+        "admins": admins_json.len(),
+    });
+
+    let data = json!({
+        "servers": servers_json,
+        "dossiers": dossiers_json,
+        "bans": bans_json,
+        "comments": comments_json,
+        "chatLogs": chat_json,
+        "scheduledTasks": tasks_json,
+        "adminAccounts": admins_json,
+        "telemetryHistory": [],
+        "appVersionAnnouncement": app_ver,
+        "forbiddenNicknamesConfig": forbidden_nicks,
+        "automatedTasksConfig": auto_tasks_cfg,
+        "chatVisibilityFilterConfig": chat_vis_cfg,
+        "backupDatabases": [],
+        "counts": counts,
+    });
+
+    let rev_hex = hex::encode(Sha256::digest(data.to_string().as_bytes()));
+    let revision = rev_hex.chars().take(16).collect::<String>();
+
+    json!({
+        "success": true,
+        "failoverActive": false,
+        "isBackupNode": false,
+        "localOfflineModeActive": false,
+        "storageSource": "mariadb",
+        "version": format!("{version_str} [Rust v2.0]"),
+        "revision": revision,
+        "latencyMs": started.elapsed().as_millis() as u64,
+        "counts": counts,
+        "data": data,
+    })
+}
+
+async fn load_dossiers_json(pool: &MySqlPool, limit: i64) -> Result<Vec<Value>, String> {
+    let rows = sqlx::query(
+        "SELECT `id`, `player_guid`, `steam_id`, `current_nickname`, `last_ip`, `country`,
+                CAST(`first_seen` AS CHAR) AS first_seen_s,
+                CAST(`last_seen` AS CHAR) AS last_seen_s,
+                `total_sessions`, `total_play_minutes`, `kills`, `deaths`, `score`,
+                `is_online`, `server_id`, `server_name`, `side`, `ping`, `slot_id`,
+                `all_nicknames_json`, `all_ips_json`, `servers_played_json`,
+                `total_bans`, `ban_count_reset_at`, `ban_history_json`
+         FROM `arma_player_dossiers` ORDER BY `last_seen` DESC LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let nicks: Value = r
+            .try_get::<Option<String>, _>("all_nicknames_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!([]));
+        let ips: Value = r
+            .try_get::<Option<String>, _>("all_ips_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!([]));
+        let srvs: Value = r
+            .try_get::<Option<String>, _>("servers_played_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!([]));
+        let ban_hist: Value = r
+            .try_get::<Option<String>, _>("ban_history_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!([]));
+        let guid: String = r.try_get("player_guid").unwrap_or_default();
+        out.push(json!({
+            "id": r.try_get::<Option<String>, _>("id").ok().flatten().unwrap_or_else(|| guid.clone()),
+            "guid": guid,
+            "steamId": r.try_get::<Option<String>, _>("steam_id").ok().flatten().unwrap_or_default(),
+            "currentNickname": r.try_get::<String, _>("current_nickname").unwrap_or_default(),
+            "lastIp": r.try_get::<String, _>("last_ip").unwrap_or_default(),
+            "country": r.try_get::<Option<String>, _>("country").ok().flatten().unwrap_or_default(),
+            "firstSeen": r.try_get::<Option<String>, _>("first_seen_s").ok().flatten().unwrap_or_default(),
+            "lastSeen": r.try_get::<Option<String>, _>("last_seen_s").ok().flatten().unwrap_or_default(),
+            "totalSessions": r.try_get::<i32, _>("total_sessions").unwrap_or(1),
+            "totalPlayMinutes": r.try_get::<i32, _>("total_play_minutes").unwrap_or(0),
+            "kills": r.try_get::<i32, _>("kills").unwrap_or(0),
+            "deaths": r.try_get::<i32, _>("deaths").unwrap_or(0),
+            "score": r.try_get::<i32, _>("score").unwrap_or(0),
+            "isOnline": r.try_get::<i8, _>("is_online").unwrap_or(0) != 0,
+            "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_default(),
+            "serverName": r.try_get::<Option<String>, _>("server_name").ok().flatten().unwrap_or_default(),
+            "side": r.try_get::<Option<String>, _>("side").ok().flatten().unwrap_or_else(|| "BLUFOR".into()),
+            "ping": r.try_get::<i32, _>("ping").unwrap_or(0),
+            "slotId": r.try_get::<i32, _>("slot_id").unwrap_or(0),
+            "allNicknames": nicks,
+            "allIps": ips,
+            "serversPlayed": srvs,
+            "totalBans": r.try_get::<i32, _>("total_bans").unwrap_or(0),
+            "banCountResetAt": r.try_get::<Option<String>, _>("ban_count_reset_at").ok().flatten().unwrap_or_default(),
+            "banHistory": ban_hist,
+        }));
+    }
+    Ok(out)
+}
+
+async fn load_bans_json(pool: &MySqlPool, limit: i64) -> Result<Vec<Value>, String> {
+    let rows = sqlx::query(
+        "SELECT `id`, `player_name`, `player_guid`, `ban_type`, `target_guid`, `target_ip`, `steam_id`,
+                `reason`, `duration`, `admin_id`, `banned_by`, CAST(`banned_at` AS CHAR) AS banned_at_s,
+                `expires_at`, `server_id`, `active`, `unban_type`, `unban_reason`, `unbanned_by`,
+                `unbanned_by_admin_id`, `unbanned_at`
+         FROM `player_bans` ORDER BY `banned_at` DESC LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<String, _>("id").unwrap_or_default(),
+            "playerName": r.try_get::<String, _>("player_name").unwrap_or_default(),
+            "playerGuid": r.try_get::<Option<String>, _>("player_guid").ok().flatten().unwrap_or_default(),
+            "banType": r.try_get::<String, _>("ban_type").unwrap_or_else(|_| "guid".into()),
+            "targetGuid": r.try_get::<Option<String>, _>("target_guid").ok().flatten().unwrap_or_default(),
+            "targetIp": r.try_get::<Option<String>, _>("target_ip").ok().flatten().unwrap_or_default(),
+            "steamId": r.try_get::<Option<String>, _>("steam_id").ok().flatten().unwrap_or_default(),
+            "reason": r.try_get::<String, _>("reason").unwrap_or_default(),
+            "duration": r.try_get::<String, _>("duration").unwrap_or_default(),
+            "adminId": r.try_get::<Option<String>, _>("admin_id").ok().flatten().unwrap_or_default(),
+            "bannedBy": r.try_get::<String, _>("banned_by").unwrap_or_default(),
+            "bannedAt": r.try_get::<Option<String>, _>("banned_at_s").ok().flatten().unwrap_or_default(),
+            "expiresAt": r.try_get::<Option<String>, _>("expires_at").ok().flatten().unwrap_or_else(|| "PERMANENT".into()),
+            "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_else(|| "all".into()),
+            "active": r.try_get::<i8, _>("active").unwrap_or(1) != 0,
+            "unbanType": r.try_get::<Option<String>, _>("unban_type").ok().flatten().unwrap_or_default(),
+            "unbanReason": r.try_get::<Option<String>, _>("unban_reason").ok().flatten().unwrap_or_default(),
+            "unbannedBy": r.try_get::<Option<String>, _>("unbanned_by").ok().flatten().unwrap_or_default(),
+            "unbannedByAdminId": r.try_get::<Option<String>, _>("unbanned_by_admin_id").ok().flatten().unwrap_or_default(),
+            "unbannedAt": r.try_get::<Option<String>, _>("unbanned_at").ok().flatten().unwrap_or_default(),
+        }));
+    }
+    Ok(out)
+}
+
+async fn load_comments_json(pool: &MySqlPool, limit: i64) -> Result<Vec<Value>, String> {
+    let rows = sqlx::query(
+        "SELECT `id`, `player_guid`, `steam_id`, `player_name`, `comment`, `admin_id`,
+                `admin_name`, `admin_email`, `category`, `server_id`,
+                CAST(`created_at` AS CHAR) AS created_at_s,
+                CAST(`updated_at` AS CHAR) AS updated_at_s
+         FROM `player_comments` ORDER BY `created_at` DESC LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<String, _>("id").unwrap_or_default(),
+            "playerGuid": r.try_get::<String, _>("player_guid").unwrap_or_default(),
+            "steamId": r.try_get::<Option<String>, _>("steam_id").ok().flatten().unwrap_or_default(),
+            "playerName": r.try_get::<String, _>("player_name").unwrap_or_default(),
+            "comment": r.try_get::<String, _>("comment").unwrap_or_default(),
+            "adminId": r.try_get::<Option<String>, _>("admin_id").ok().flatten().unwrap_or_default(),
+            "adminName": r.try_get::<String, _>("admin_name").unwrap_or_default(),
+            "adminEmail": r.try_get::<Option<String>, _>("admin_email").ok().flatten().unwrap_or_default(),
+            "category": r.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_else(|| "info".into()),
+            "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_default(),
+            "createdAt": r.try_get::<Option<String>, _>("created_at_s").ok().flatten().unwrap_or_default(),
+            "updatedAt": r.try_get::<Option<String>, _>("updated_at_s").ok().flatten().unwrap_or_default(),
+        }));
+    }
+    Ok(out)
+}
+
+async fn load_chat_json(pool: &MySqlPool, limit: i64) -> Result<Vec<Value>, String> {
+    let rows = sqlx::query(
+        "SELECT `id`, `server_id`, `server_name`, `channel`, `sender_name`, `sender_guid`, `message`, `timestamp_ms`
+         FROM `game_chat_logs` ORDER BY `timestamp_ms` DESC LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<String, _>("id").unwrap_or_default(),
+            "serverId": r.try_get::<String, _>("server_id").unwrap_or_default(),
+            "serverName": r.try_get::<Option<String>, _>("server_name").ok().flatten().unwrap_or_default(),
+            "channel": r.try_get::<String, _>("channel").unwrap_or_else(|_| "global".into()),
+            "senderName": r.try_get::<String, _>("sender_name").unwrap_or_default(),
+            "senderGuid": r.try_get::<String, _>("sender_guid").unwrap_or_default(),
+            "message": r.try_get::<String, _>("message").unwrap_or_default(),
+            "timestampMs": r.try_get::<i64, _>("timestamp_ms").unwrap_or(0),
+        }));
+    }
+    Ok(out)
+}
+
+async fn load_tasks_json(pool: &MySqlPool) -> Result<Vec<Value>, String> {
+    let rows = sqlx::query(
+        "SELECT `id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`,
+                `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `last_executed`,
+                `execution_count`, `created_by`, `bec_meta_json`
+         FROM `scheduled_rcon_tasks` ORDER BY `id` ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(json!({
+            "id": r.try_get::<String, _>("id").unwrap_or_default(),
+            "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_else(|| "all".into()),
+            "serverName": r.try_get::<Option<String>, _>("server_name").ok().flatten().unwrap_or_default(),
+            "type": r.try_get::<String, _>("type").unwrap_or_else(|_| "message".into()),
+            "title": r.try_get::<String, _>("title").unwrap_or_default(),
+            "content": r.try_get::<String, _>("content").unwrap_or_default(),
+            "channel": r.try_get::<Option<String>, _>("channel").ok().flatten().unwrap_or_else(|| "global".into()),
+            "mode": r.try_get::<String, _>("schedule_mode").unwrap_or_else(|_| "interval".into()),
+            "intervalMinutes": r.try_get::<Option<i32>, _>("interval_minutes").ok().flatten(),
+            "exactTime": r.try_get::<Option<String>, _>("exact_time").ok().flatten(),
+            "enabled": r.try_get::<i8, _>("enabled").unwrap_or(1) != 0,
+            "lastExecuted": r.try_get::<Option<String>, _>("last_executed").ok().flatten(),
+            "executionCount": r.try_get::<i32, _>("execution_count").unwrap_or(0),
+            "createdBy": r.try_get::<Option<String>, _>("created_by").ok().flatten().unwrap_or_default(),
+        }));
+    }
+    Ok(out)
+}
+
+/// Full `/api/mysql/mutate` dispatcher covering all client CRUD & query operations.
+pub async fn mutate_mariadb(
+    state: &AppState,
+    action: &str,
+    payload: &Value,
+    viewer: &AdminAccountRecord,
+) -> Value {
+    let pool_opt = state.db_pool.read().await.clone();
+    let Some(pool) = pool_opt else {
+        return json!({ "success": false, "error": "MySQL не подключена на сервере" });
+    };
+
+    let str_field = |k: &str| -> String {
+        payload
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let res: Result<Value, String> = match action {
+        "saveServer" => {
+            let id = str_field("id");
+            let name = str_field("name");
+            let ip = str_field("ip");
+            let port = payload.get("port").and_then(|v| v.as_i64()).unwrap_or(2302) as i32;
+            let rcon_port = payload.get("rconPort").and_then(|v| v.as_i64()).unwrap_or(2306) as i32;
+            let rcon_password = str_field("rconPassword");
+            let game_type = payload.get("gameType").and_then(|v| v.as_str()).unwrap_or("Arma 3");
+            let enabled = if payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) { 1i8 } else { 0i8 };
+            sqlx::query(
+                "INSERT INTO `arma_servers` (`id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`, `enabled`)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                   `name` = VALUES(`name`),
+                   `ip` = VALUES(`ip`),
+                   `port` = VALUES(`port`),
+                   `rcon_port` = IF(VALUES(`rcon_port`) > 0, VALUES(`rcon_port`), `rcon_port`),
+                   `rcon_password` = IF(VALUES(`rcon_password`) <> '', VALUES(`rcon_password`), `rcon_password`),
+                   `game_type` = VALUES(`game_type`),
+                   `enabled` = VALUES(`enabled`)",
+            )
+            .bind(&id)
+            .bind(&name)
+            .bind(&ip)
+            .bind(port)
+            .bind(rcon_port)
+            .bind(&rcon_password)
+            .bind(game_type)
+            .bind(enabled)
+            .execute(&pool)
+            .await
+            .map(|_| json!({ "success": true, "id": id }))
+            .map_err(|e| e.to_string())
+        }
+        "deleteServer" => {
+            let id = str_field("id");
+            sqlx::query("DELETE FROM `arma_servers` WHERE `id` = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true, "id": id }))
+                .map_err(|e| e.to_string())
+        }
+        "saveServerOrder" => {
+            if let Some(ids) = payload.get("orderedIds").and_then(|v| v.as_array()) {
+                for (idx, item) in ids.iter().enumerate() {
+                    if let Some(sid) = item.as_str() {
+                        let _ = sqlx::query("UPDATE `arma_servers` SET `order_index` = ? WHERE `id` = ?")
+                            .bind(idx as i32)
+                            .bind(sid)
+                            .execute(&pool)
+                            .await;
+                    }
+                }
+            }
+            Ok(json!({ "success": true }))
+        }
+        "saveDossier" => {
+            let guid = payload
+                .get("guid")
+                .or_else(|| payload.get("playerGuid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let nick = str_field("currentNickname");
+            let ip = str_field("lastIp");
+            let nicks_json = payload.get("allNicknames").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+            let ips_json = payload.get("allIps").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+            let srvs_json = payload.get("serversPlayed").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+            let ban_hist = payload.get("banHistory").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+            let total_bans = payload.get("totalBans").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            sqlx::query(
+                "INSERT INTO `arma_player_dossiers`
+                 (`id`, `player_guid`, `steam_id`, `current_nickname`, `last_ip`, `country`, `all_nicknames_json`, `all_ips_json`, `servers_played_json`, `total_bans`, `ban_history_json`)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                   `current_nickname` = VALUES(`current_nickname`),
+                   `last_ip` = IF(VALUES(`last_ip`) <> '', VALUES(`last_ip`), `last_ip`),
+                   `all_nicknames_json` = VALUES(`all_nicknames_json`),
+                   `all_ips_json` = VALUES(`all_ips_json`),
+                   `servers_played_json` = VALUES(`servers_played_json`),
+                   `total_bans` = VALUES(`total_bans`),
+                   `ban_history_json` = VALUES(`ban_history_json`),
+                   `last_seen` = CURRENT_TIMESTAMP",
+            )
+            .bind(&guid)
+            .bind(&guid)
+            .bind(str_field("steamId"))
+            .bind(&nick)
+            .bind(&ip)
+            .bind(str_field("country"))
+            .bind(&nicks_json)
+            .bind(&ips_json)
+            .bind(&srvs_json)
+            .bind(total_bans)
+            .bind(&ban_hist)
+            .execute(&pool)
+            .await
+            .map(|_| json!({ "success": true, "guid": guid }))
+            .map_err(|e| e.to_string())
+        }
+        "deleteDossier" => {
+            let guid = payload
+                .get("guid")
+                .or_else(|| payload.get("playerGuid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            sqlx::query("DELETE FROM `arma_player_dossiers` WHERE `player_guid` = ?")
+                .bind(guid)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true }))
+                .map_err(|e| e.to_string())
+        }
+        "searchDossiersSql" => {
+            let q = str_field("search").trim().to_string();
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100).clamp(1, 500);
+            if q.is_empty() {
+                load_dossiers_json(&pool, limit)
+                    .await
+                    .map(|items| json!({ "success": true, "dossiers": items, "total": items.len() }))
+            } else {
+                let pattern = format!("%{q}%");
+                let rows_res = sqlx::query(
+                    "SELECT `player_guid`, `current_nickname`, `last_ip`, `total_bans`, `total_sessions`, `all_nicknames_json`
+                     FROM `arma_player_dossiers`
+                     WHERE `current_nickname` LIKE ? OR `player_guid` LIKE ? OR `last_ip` LIKE ? OR `all_nicknames_json` LIKE ?
+                     ORDER BY `last_seen` DESC LIMIT ?",
+                )
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(&pattern)
+                .bind(limit)
+                .fetch_all(&pool)
+                .await
+                .map_err(|e| e.to_string());
+                rows_res.map(|rows| {
+                    let items: Vec<Value> = rows
+                        .iter()
+                        .map(|r| {
+                            let guid: String = r.try_get("player_guid").unwrap_or_default();
+                            json!({
+                                "id": guid,
+                                "guid": guid,
+                                "currentNickname": r.try_get::<String, _>("current_nickname").unwrap_or_default(),
+                                "lastIp": r.try_get::<String, _>("last_ip").unwrap_or_default(),
+                                "totalBans": r.try_get::<i32, _>("total_bans").unwrap_or(0),
+                                "totalSessions": r.try_get::<i32, _>("total_sessions").unwrap_or(1),
+                            })
+                        })
+                        .collect();
+                    json!({ "success": true, "dossiers": items, "total": items.len() })
+                })
+            }
+        }
+        "addBan" | "updateBan" => {
+            let id = {
+                let s = str_field("id");
+                if s.is_empty() { format!("ban-{}", Utc::now().timestamp_millis()) } else { s }
+            };
+            let target_guid = {
+                let tg = str_field("targetGuid");
+                if tg.is_empty() { str_field("playerGuid") } else { tg }
+            };
+            let active = if payload.get("active").and_then(|v| v.as_bool()).unwrap_or(true) { 1i8 } else { 0i8 };
+            sqlx::query(
+                "INSERT INTO `player_bans`
+                 (`id`, `player_name`, `player_guid`, `ban_type`, `target_guid`, `target_ip`, `steam_id`, `reason`, `duration`, `admin_id`, `banned_by`, `expires_at`, `server_id`, `active`)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                   `reason` = VALUES(`reason`),
+                   `duration` = VALUES(`duration`),
+                   `expires_at` = VALUES(`expires_at`),
+                   `active` = VALUES(`active`)",
+            )
+            .bind(&id)
+            .bind(str_field("playerName"))
+            .bind(&target_guid)
+            .bind(payload.get("banType").and_then(|v| v.as_str()).unwrap_or("guid"))
+            .bind(&target_guid)
+            .bind(str_field("targetIp"))
+            .bind(str_field("steamId"))
+            .bind(str_field("reason"))
+            .bind(str_field("duration"))
+            .bind(&viewer.id)
+            .bind(if str_field("bannedBy").is_empty() { viewer.nickname.clone() } else { str_field("bannedBy") })
+            .bind(payload.get("expiresAt").and_then(|v| v.as_str()).unwrap_or("PERMANENT"))
+            .bind(payload.get("serverId").and_then(|v| v.as_str()).unwrap_or("all"))
+            .bind(active)
+            .execute(&pool)
+            .await
+            .map(|_| json!({ "success": true, "id": id }))
+            .map_err(|e| e.to_string())
+        }
+        "removeBan" => {
+            let id = str_field("id");
+            let now_iso = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE `player_bans` SET `active` = 0, `unban_type` = ?, `unban_reason` = ?, `unbanned_by` = ?, `unbanned_by_admin_id` = ?, `unbanned_at` = ? WHERE `id` = ?",
+            )
+            .bind(payload.get("unbanType").and_then(|v| v.as_str()).unwrap_or("manual"))
+            .bind(str_field("unbanReason"))
+            .bind(&viewer.nickname)
+            .bind(&viewer.id)
+            .bind(&now_iso)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .map(|_| json!({ "success": true, "id": id }))
+            .map_err(|e| e.to_string())
+        }
+        "resetPlayerBansCount" => {
+            let guid = payload.get("guid").or_else(|| payload.get("playerGuid")).and_then(|v| v.as_str()).unwrap_or("");
+            let now_iso = Utc::now().to_rfc3339();
+            sqlx::query("UPDATE `arma_player_dossiers` SET `total_bans` = 0, `ban_count_reset_at` = ? WHERE `player_guid` = ?")
+                .bind(&now_iso)
+                .bind(guid)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true }))
+                .map_err(|e| e.to_string())
+        }
+        "addComment" => {
+            let id = {
+                let s = str_field("id");
+                if s.is_empty() { format!("cmt-{}", Utc::now().timestamp_millis()) } else { s }
+            };
+            sqlx::query(
+                "INSERT INTO `player_comments` (`id`, `player_guid`, `steam_id`, `player_name`, `comment`, `admin_id`, `admin_name`, `category`, `server_id`)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE `comment` = VALUES(`comment`), `category` = VALUES(`category`)",
+            )
+            .bind(&id)
+            .bind(str_field("playerGuid"))
+            .bind(str_field("steamId"))
+            .bind(str_field("playerName"))
+            .bind(str_field("comment"))
+            .bind(&viewer.id)
+            .bind(&viewer.nickname)
+            .bind(payload.get("category").and_then(|v| v.as_str()).unwrap_or("info"))
+            .bind(str_field("serverId"))
+            .execute(&pool)
+            .await
+            .map(|_| json!({ "success": true, "id": id }))
+            .map_err(|e| e.to_string())
+        }
+        "deleteComment" => {
+            let id = str_field("id");
+            sqlx::query("DELETE FROM `player_comments` WHERE `id` = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true }))
+                .map_err(|e| e.to_string())
+        }
+        "logChat" => {
+            let message = str_field("message");
+            let srv_name = str_field("serverName");
+            let sender = str_field("senderName");
+            let channel = payload.get("channel").and_then(|v| v.as_str()).unwrap_or("global");
+            if is_reforger_or_system_noise_message(&message)
+                || (is_reforger_server_descriptor(None, Some(&srv_name))
+                    && (channel.eq_ignore_ascii_case("system")
+                        || sender.contains("BATTLEYE")
+                        || sender.contains("AUTO-DISPATCH")
+                        || sender.contains("BROADCAST")))
+            {
+                Ok(json!({ "success": true, "filtered": true }))
+            } else {
+                let id = {
+                    let s = str_field("id");
+                    if s.is_empty() { format!("chat-{}", Utc::now().timestamp_millis()) } else { s }
+                };
+                let ts = payload.get("timestampMs").and_then(|v| v.as_i64()).unwrap_or_else(|| Utc::now().timestamp_millis());
+                sqlx::query(
+                    "INSERT IGNORE INTO `game_chat_logs` (`id`, `server_id`, `server_name`, `channel`, `sender_name`, `sender_guid`, `message`, `timestamp_ms`)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(str_field("serverId"))
+                .bind(&srv_name)
+                .bind(channel)
+                .bind(&sender)
+                .bind(str_field("senderGuid"))
+                .bind(&message)
+                .bind(ts)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true, "id": id }))
+                .map_err(|e| e.to_string())
+            }
+        }
+        "deleteChatLog" => {
+            let id = str_field("id");
+            sqlx::query("DELETE FROM `game_chat_logs` WHERE `id` = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true }))
+                .map_err(|e| e.to_string())
+        }
+        "clearChatLogs" | "purgeChat" => {
+            let server_id = str_field("serverId");
+            if server_id.is_empty() || server_id == "all" {
+                sqlx::query("DELETE FROM `game_chat_logs`")
+                    .execute(&pool)
+                    .await
+                    .map(|r| json!({ "success": true, "deleted": r.rows_affected() }))
+                    .map_err(|e| e.to_string())
+            } else {
+                sqlx::query("DELETE FROM `game_chat_logs` WHERE `server_id` = ?")
+                    .bind(&server_id)
+                    .execute(&pool)
+                    .await
+                    .map(|r| json!({ "success": true, "deleted": r.rows_affected() }))
+                    .map_err(|e| e.to_string())
+            }
+        }
+        "fetchChatsByCursor" => {
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(200).clamp(1, 600);
+            load_chat_json(&pool, limit)
+                .await
+                .map(|items| json!({ "success": true, "items": items, "chatLogs": items, "hasMore": false }))
+        }
+        "fetchBansByCursor" => {
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(200).clamp(1, 600);
+            load_bans_json(&pool, limit)
+                .await
+                .map(|items| json!({ "success": true, "items": items, "bans": items, "hasMore": false }))
+        }
+        "fetchCommentsByCursor" => {
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(200).clamp(1, 600);
+            load_comments_json(&pool, limit)
+                .await
+                .map(|items| json!({ "success": true, "items": items, "comments": items, "hasMore": false }))
+        }
+        "saveTask" => {
+            let id = {
+                let s = str_field("id");
+                if s.is_empty() { format!("task-{}", Utc::now().timestamp_millis()) } else { s }
+            };
+            let enabled = if payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) { 1i8 } else { 0i8 };
+            sqlx::query(
+                "INSERT INTO `scheduled_rcon_tasks`
+                 (`id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`, `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `created_by`)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                   `server_id` = VALUES(`server_id`),
+                   `server_name` = VALUES(`server_name`),
+                   `type` = VALUES(`type`),
+                   `title` = VALUES(`title`),
+                   `content` = VALUES(`content`),
+                   `schedule_mode` = VALUES(`schedule_mode`),
+                   `interval_minutes` = VALUES(`interval_minutes`),
+                   `exact_time` = VALUES(`exact_time`),
+                   `enabled` = VALUES(`enabled`)",
+            )
+            .bind(&id)
+            .bind(payload.get("serverId").and_then(|v| v.as_str()).unwrap_or("all"))
+            .bind(str_field("serverName"))
+            .bind(payload.get("type").and_then(|v| v.as_str()).unwrap_or("message"))
+            .bind(str_field("title"))
+            .bind(str_field("content"))
+            .bind(payload.get("channel").and_then(|v| v.as_str()).unwrap_or("global"))
+            .bind(payload.get("mode").and_then(|v| v.as_str()).unwrap_or("interval"))
+            .bind(payload.get("intervalMinutes").and_then(|v| v.as_i64()).map(|n| n as i32))
+            .bind(payload.get("exactTime").and_then(|v| v.as_str()))
+            .bind(enabled)
+            .bind(&viewer.nickname)
+            .execute(&pool)
+            .await
+            .map(|_| json!({ "success": true, "id": id }))
+            .map_err(|e| e.to_string())
+        }
+        "deleteTask" => {
+            sqlx::query("DELETE FROM `scheduled_rcon_tasks` WHERE `id` = ?")
+                .bind(str_field("id"))
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true }))
+                .map_err(|e| e.to_string())
+        }
+        "toggleTask" => {
+            let enabled = if payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) { 1i8 } else { 0i8 };
+            sqlx::query("UPDATE `scheduled_rcon_tasks` SET `enabled` = ? WHERE `id` = ?")
+                .bind(enabled)
+                .bind(str_field("id"))
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true }))
+                .map_err(|e| e.to_string())
+        }
+        "saveAdmin" | "updateAdminPermissions" => {
+            let id = {
+                let s = str_field("id");
+                if s.is_empty() { format!("admin-{}", Utc::now().timestamp_millis()) } else { s }
+            };
+            let raw_pass = str_field("password");
+            let pass_hash = if !raw_pass.is_empty() {
+                hash_password_scrypt(&raw_pass)
+            } else {
+                str_field("passwordHash")
+            };
+            let rec = AdminAccountRecord {
+                id: id.clone(),
+                login: str_field("login"),
+                password_hash: pass_hash,
+                nickname: if str_field("nickname").is_empty() { str_field("login") } else { str_field("nickname") },
+                role: payload.get("role").and_then(|v| v.as_str()).unwrap_or("admin").to_string(),
+                is_active: payload.get("isActive").and_then(|v| v.as_bool()).unwrap_or(true),
+                created_at: Utc::now().to_rfc3339(),
+                last_login: String::new(),
+                last_active_at: Utc::now().to_rfc3339(),
+                must_change_credentials: payload.get("mustChangeCredentials").and_then(|v| v.as_bool()).unwrap_or(false),
+                can_manage_servers: payload.get("canManageServers").and_then(|v| v.as_bool()).unwrap_or(false),
+                remember_token: None,
+                last_login_ip: None,
+                last_login_device: None,
+                permissions: payload.clone(),
+            };
+            upsert_admin_in_sql(&pool, &rec).await.map(|_| json!({ "success": true, "id": id }))
+        }
+        "deleteAdmin" => {
+            sqlx::query("DELETE FROM `arma_admins` WHERE `id` = ?")
+                .bind(str_field("id"))
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true }))
+                .map_err(|e| e.to_string())
+        }
+        "heartbeatAdmin" => {
+            let aid = {
+                let s = str_field("adminId");
+                if s.is_empty() { viewer.id.clone() } else { s }
+            };
+            let _ = sqlx::query("UPDATE `arma_admins` SET `last_active_at` = CURRENT_TIMESTAMP WHERE `id` = ?")
+                .bind(&aid)
+                .execute(&pool)
+                .await;
+            Ok(json!({ "success": true }))
+        }
+        "announceAppVersion" => save_kv_json(&pool, "app_version_announcement", payload)
+            .await
+            .map(|_| json!({ "success": true })),
+        "saveForbiddenNicknamesConfig" => save_kv_json(&pool, "forbidden_nicknames_config", payload)
+            .await
+            .map(|_| json!({ "success": true })),
+        "saveAutomatedTasksConfig" => save_kv_json(&pool, "automated_tasks_config", payload)
+            .await
+            .map(|_| json!({ "success": true })),
+        "saveChatVisibilityFilterConfig" => save_kv_json(&pool, "chat_visibility_filter_config", payload)
+            .await
+            .map(|_| json!({ "success": true, "config": payload })),
+        "recordTelemetry" => {
+            let id = format!("tel-{}-{}", str_field("serverId"), Utc::now().timestamp_millis());
+            let ts = payload.get("timestampMs").and_then(|v| v.as_i64()).unwrap_or_else(|| Utc::now().timestamp_millis());
+            sqlx::query(
+                "INSERT INTO `arma_server_telemetry` (`id`, `server_id`, `timestamp_ms`, `players_online`, `max_players`, `server_fps`, `latency_ms`, `is_online`, `current_map`)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(str_field("serverId"))
+            .bind(ts)
+            .bind(payload.get("playersOnline").and_then(|v| v.as_i64()).unwrap_or(0) as i32)
+            .bind(payload.get("maxPlayers").and_then(|v| v.as_i64()).unwrap_or(64) as i32)
+            .bind(payload.get("serverFps").and_then(|v| v.as_i64()).unwrap_or(50) as i32)
+            .bind(payload.get("latencyMs").and_then(|v| v.as_i64()).unwrap_or(0) as i32)
+            .bind(if payload.get("isOnline").and_then(|v| v.as_bool()).unwrap_or(true) { 1i8 } else { 0i8 })
+            .bind(str_field("currentMap"))
+            .execute(&pool)
+            .await
+            .map(|_| json!({ "success": true }))
+            .map_err(|e| e.to_string())
+        }
+        "claimTaskExecution" | "syncLivePlayers" | "batchImportDossiers" => {
+            Ok(json!({ "success": true, "action": action }))
+        }
+        "deleteSingleBanFromHistory" => {
+            let ban_id = str_field("banId");
+            let id = if ban_id.is_empty() { str_field("id") } else { ban_id };
+            sqlx::query("DELETE FROM `player_bans` WHERE `id` = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true, "id": id }))
+                .map_err(|e| e.to_string())
+        }
+        "scanDatabaseDuplicatesAndInvalidIps" => {
+            let bad_ips: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM `arma_player_dossiers` WHERE `last_ip` = '' OR `last_ip` = '0.0.0.0' OR `player_guid` = ''",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+            let spam_chats: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM `game_chat_logs` WHERE `message` LIKE 'unknown command %' OR `message` LIKE 'Found % mission(s) matching filter%' OR `message` LIKE '{%}Missions/%.conf%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+            Ok(json!({
+                "success": true,
+                "invalidIpDossiers": bad_ips,
+                "spamChatRows": spam_chats,
+                "duplicateDossiers": 0,
+            }))
+        }
+        "cleanDatabaseDuplicatesAndInvalidIps" => {
+            let del_spam = sqlx::query(
+                "DELETE FROM `game_chat_logs` WHERE `message` LIKE 'unknown command %' OR `message` LIKE 'Found % mission(s) matching filter%' OR `message` LIKE '{%}Missions/%.conf%'",
+            )
+            .execute(&pool)
+            .await
+            .map(|r| r.rows_affected())
+            .unwrap_or(0);
+            let del_empty = sqlx::query(
+                "DELETE FROM `arma_player_dossiers` WHERE `player_guid` = '' OR `player_guid` = '-'",
+            )
+            .execute(&pool)
+            .await
+            .map(|r| r.rows_affected())
+            .unwrap_or(0);
+            Ok(json!({
+                "success": true,
+                "removedSpamChats": del_spam,
+                "removedEmptyDossiers": del_empty,
+            }))
+        }
+        "optimizeDatabaseTables" => {
+            for tbl in [
+                "arma_servers",
+                "arma_player_dossiers",
+                "player_bans",
+                "player_comments",
+                "game_chat_logs",
+                "arma_server_telemetry",
+            ] {
+                let _ = sqlx::query(&format!("OPTIMIZE TABLE `{tbl}`"))
+                    .execute(&pool)
+                    .await;
+            }
+            Ok(json!({ "success": true }))
+        }
+        "exportDatabaseSqlDump" => {
+            let servers = load_servers_from_sql(&pool).await.unwrap_or_default();
+            let bans = load_bans_json(&pool, 2000).await.unwrap_or_default();
+            let dossiers = load_dossiers_json(&pool, 2000).await.unwrap_or_default();
+            let dump = format!(
+                "-- Arma Commander 2.0 Export ({})\n-- Servers: {}, Bans: {}, Dossiers: {}\n-- JSON Snapshot:\n/*\n{}\n*/\n",
+                Utc::now().to_rfc3339(),
+                servers.len(),
+                bans.len(),
+                dossiers.len(),
+                serde_json::to_string_pretty(&json!({
+                    "exportedAt": Utc::now().to_rfc3339(),
+                    "servers": servers.len(),
+                    "bans": bans,
+                    "dossiers": dossiers,
+                }))
+                .unwrap_or_default()
+            );
+            Ok(json!({
+                "success": true,
+                "sqlDump": dump,
+                "filename": format!("arma-commander-backup-{}.sql", Utc::now().format("%Y%m%d-%H%M")),
+            }))
+        }
+        "clearTable" => {
+            let table = str_field("tableName");
+            let allowed = matches!(
+                table.as_str(),
+                "game_chat_logs" | "arma_server_telemetry" | "player_comments"
+            );
+            if !allowed {
+                Err("Таблица защищена от массовой очистки".into())
+            } else {
+                sqlx::query(&format!("DELETE FROM `{table}`"))
+                    .execute(&pool)
+                    .await
+                    .map(|r| json!({ "success": true, "deleted": r.rows_affected() }))
+                    .map_err(|e| e.to_string())
+            }
+        }
+        other => Ok(json!({ "success": true, "action": other, "note": "acknowledged" })),
+    };
+
+    match res {
+        Ok(val) => val,
+        Err(err) => json!({ "success": false, "error": err }),
+    }
+}

@@ -1,6 +1,0 @@
-{
-  "name": "Arma Commander RCON",
-  "description": "Многопользовательская панель администрирования серверов серии Arma с RCON, MySQL, авто-сообщениями, досье игроков и отслеживанием подключений",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

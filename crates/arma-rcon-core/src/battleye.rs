@@ -1,0 +1,653 @@
+use crc32fast::Hasher;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
+
+#[derive(Debug, Error)]
+pub enum RconError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("RCON timeout")]
+    Timeout,
+    #[error("RCON authentication failed (invalid password)")]
+    AuthFailed,
+    #[error("Invalid BattlEye packet: {0}")]
+    InvalidPacket(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BattlEyePacket {
+    LoginResponse { success: bool },
+    CommandResponse {
+        seq: u8,
+        multi: Option<(u8, u8)>, // (total_packets, index)
+        payload: Vec<u8>,
+    },
+    ServerMessage {
+        seq: u8,
+        multi: Option<(u8, u8)>,
+        payload: Vec<u8>,
+    },
+}
+
+/// Build a BattlEye UDP packet: 'B' 'E' + CRC32(LE) + 0xFF + payload
+pub fn build_be_packet(payload: &[u8]) -> Vec<u8> {
+    let mut crc_input = Vec::with_capacity(1 + payload.len());
+    crc_input.push(0xFF);
+    crc_input.extend_from_slice(payload);
+
+    let mut hasher = Hasher::new();
+    hasher.update(&crc_input);
+    let crc = hasher.finalize();
+
+    let mut out = Vec::with_capacity(6 + crc_input.len());
+    out.extend_from_slice(b"BE");
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&crc_input);
+    out
+}
+
+/// Parse an incoming BattlEye UDP packet with CRC32 verification.
+pub fn parse_be_packet(buf: &[u8]) -> Result<BattlEyePacket, RconError> {
+    if buf.len() < 8 || &buf[0..2] != b"BE" || buf[6] != 0xFF {
+        return Err(RconError::InvalidPacket("Bad BE header".into()));
+    }
+    let expected_crc = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
+    let mut hasher = Hasher::new();
+    hasher.update(&buf[6..]);
+    let actual_crc = hasher.finalize();
+    if expected_crc != actual_crc {
+        return Err(RconError::InvalidPacket("CRC32 mismatch".into()));
+    }
+
+    let pkt_type = buf[7];
+    match pkt_type {
+        0x00 => {
+            if buf.len() < 9 {
+                return Err(RconError::InvalidPacket("Truncated login response".into()));
+            }
+            Ok(BattlEyePacket::LoginResponse {
+                success: buf[8] == 0x01,
+            })
+        }
+        0x01 => {
+            if buf.len() < 9 {
+                return Err(RconError::InvalidPacket("Truncated command response".into()));
+            }
+            let seq = buf[8];
+            let rest = &buf[9..];
+            if rest.len() >= 3 && rest[0] == 0x00 && rest[1] >= 1 && rest[2] < rest[1] {
+                Ok(BattlEyePacket::CommandResponse {
+                    seq,
+                    multi: Some((rest[1], rest[2])),
+                    payload: rest[3..].to_vec(),
+                })
+            } else {
+                Ok(BattlEyePacket::CommandResponse {
+                    seq,
+                    multi: None,
+                    payload: rest.to_vec(),
+                })
+            }
+        }
+        0x02 => {
+            if buf.len() < 9 {
+                return Err(RconError::InvalidPacket("Truncated server message".into()));
+            }
+            let seq = buf[8];
+            let rest = &buf[9..];
+            if rest.len() >= 3 && rest[0] == 0x00 && rest[1] >= 1 && rest[2] < rest[1] {
+                Ok(BattlEyePacket::ServerMessage {
+                    seq,
+                    multi: Some((rest[1], rest[2])),
+                    payload: rest[3..].to_vec(),
+                })
+            } else {
+                Ok(BattlEyePacket::ServerMessage {
+                    seq,
+                    multi: None,
+                    payload: rest.to_vec(),
+                })
+            }
+        }
+        other => Err(RconError::InvalidPacket(format!("Unknown type 0x{other:02X}"))),
+    }
+}
+
+/// Decodes UTF-8 bytes cleanly, trimming an incomplete trailing multi-byte UTF-8 sequence
+/// (which BattlEye sometimes truncates at packet boundaries) instead of emitting U+FFFD.
+pub fn decode_utf8_lossy_clean(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut end = bytes.len();
+    // Trim incomplete trailing UTF-8 sequence (at most 3 trailing bytes)
+    let start_check = end.saturating_sub(4);
+    for idx in (start_check..end).rev() {
+        let b = bytes[idx];
+        if b & 0x80 == 0 {
+            break;
+        }
+        if (b & 0xC0) != 0x80 {
+            let expected_len = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                1
+            };
+            if idx + expected_len > end {
+                end = idx;
+            }
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes[..end])
+        .replace('\0', "")
+        .trim_end_matches('\u{FFFD}')
+        .to_string()
+}
+
+/// Reassembles multi-packet 0x02 broadcast messages even if fragments arrive out of order.
+#[derive(Default)]
+pub struct BroadcastReassembler {
+    pending: HashMap<u8, (u8, HashMap<u8, Vec<u8>>, Instant)>,
+}
+
+impl BroadcastReassembler {
+    pub fn push(
+        &mut self,
+        seq: u8,
+        multi: Option<(u8, u8)>,
+        payload: Vec<u8>,
+    ) -> Option<String> {
+        let now = Instant::now();
+        self.pending
+            .retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(10));
+
+        match multi {
+            None => Some(decode_utf8_lossy_clean(&payload)),
+            Some((total, index)) => {
+                if total <= 1 {
+                    return Some(decode_utf8_lossy_clean(&payload));
+                }
+                let entry = self
+                    .pending
+                    .entry(seq)
+                    .or_insert_with(|| (total, HashMap::new(), now));
+                entry.1.insert(index, payload);
+                entry.2 = now;
+
+                if entry.1.len() >= total as usize {
+                    let (_, parts, _) = self.pending.remove(&seq)?;
+                    let mut combined = Vec::new();
+                    for i in 0..total {
+                        if let Some(chunk) = parts.get(&i) {
+                            combined.extend_from_slice(chunk);
+                        }
+                    }
+                    Some(decode_utf8_lossy_clean(&combined))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Splits long BattlEye `say <target> <text>` commands into <= max_bytes UTF-8 safe chunks
+/// on word boundaries so Arma 2 / Arma 3 chat never truncates Russian/UTF-8 broadcasts.
+pub fn split_battleye_say_command(cmd: &str, max_payload_bytes: usize) -> Vec<String> {
+    let trimmed = cmd.trim();
+    if trimmed.len() <= max_payload_bytes {
+        return vec![trimmed.to_string()];
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("say ") {
+        return vec![trimmed.to_string()];
+    }
+
+    let rest = trimmed[4..].trim_start();
+    let Some(space_idx) = rest.find(char::is_whitespace) else {
+        return vec![trimmed.to_string()];
+    };
+    let target = &rest[..space_idx];
+    let message = rest[space_idx..].trim();
+    let prefix = format!("say {target} ");
+    let budget = max_payload_bytes.saturating_sub(prefix.len()).max(24);
+
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+
+    for word in message.split_whitespace() {
+        let sep_len = if current.is_empty() { 0 } else { 1 };
+        if current.len() + sep_len + word.len() <= budget {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        } else {
+            if !current.is_empty() {
+                chunks.push(format!("{prefix}{current}"));
+                current.clear();
+            }
+            if word.len() <= budget {
+                current.push_str(word);
+            } else {
+                // Split very long single word safely on UTF-8 char boundaries
+                let mut part = String::new();
+                for ch in word.chars() {
+                    if part.len() + ch.len_utf8() > budget && !part.is_empty() {
+                        chunks.push(format!("{prefix}{part}"));
+                        part.clear();
+                    }
+                    part.push(ch);
+                }
+                if !part.is_empty() {
+                    current = part;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(format!("{prefix}{current}"));
+    }
+    if chunks.is_empty() {
+        chunks.push(trimmed.to_string());
+    }
+    chunks
+}
+
+/// One-shot / session BattlEye UDP RCON client built on Tokio.
+pub struct BattlEyeClient {
+    socket: UdpSocket,
+    seq: u8,
+}
+
+impl BattlEyeClient {
+    pub async fn connect(addr: SocketAddr, password: &str, timeout_ms: u64) -> Result<Self, RconError> {
+        let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let socket = UdpSocket::bind(bind_addr).await?;
+        socket.connect(addr).await?;
+
+        let mut login_payload = Vec::with_capacity(1 + password.len());
+        login_payload.push(0x00);
+        login_payload.extend_from_slice(password.as_bytes());
+        let pkt = build_be_packet(&login_payload);
+        socket.send(&pkt).await?;
+
+        let mut buf = [0u8; 4096];
+        let deadline = Duration::from_millis(timeout_ms.max(1000));
+        let n = timeout(deadline, socket.recv(&mut buf))
+            .await
+            .map_err(|_| RconError::Timeout)??;
+
+        match parse_be_packet(&buf[..n])? {
+            BattlEyePacket::LoginResponse { success: true } => Ok(Self { socket, seq: 0 }),
+            BattlEyePacket::LoginResponse { success: false } => Err(RconError::AuthFailed),
+            _ => Err(RconError::InvalidPacket("Unexpected packet during login".into())),
+        }
+    }
+
+    pub async fn execute(&mut self, command: &str, timeout_ms: u64) -> Result<String, RconError> {
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+
+        let mut payload = Vec::with_capacity(2 + command.len());
+        payload.push(0x01);
+        payload.push(seq);
+        payload.extend_from_slice(command.as_bytes());
+
+        let pkt = build_be_packet(&payload);
+        self.socket.send(&pkt).await?;
+
+        let mut buf = [0u8; 4096];
+        let mut multi_parts: HashMap<u8, Vec<u8>> = HashMap::new();
+        let mut expected_total: Option<u8> = None;
+        let start = Instant::now();
+        let total_budget = Duration::from_millis(timeout_ms.max(1200));
+
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= total_budget {
+                break;
+            }
+            let remaining = total_budget - elapsed;
+            let recv_res = timeout(remaining.min(Duration::from_millis(900)), self.socket.recv(&mut buf)).await;
+            let Ok(Ok(n)) = recv_res else {
+                // Commands like `say -1` or `kick` often produce no response packet
+                break;
+            };
+            let Ok(parsed) = parse_be_packet(&buf[..n]) else {
+                continue;
+            };
+            match parsed {
+                BattlEyePacket::ServerMessage { seq: msg_seq, .. } => {
+                    // Always ACK 0x02 broadcasts so server doesn't retransmit
+                    let ack = build_be_packet(&[0x02, msg_seq]);
+                    let _ = self.socket.send(&ack).await;
+                }
+                BattlEyePacket::CommandResponse {
+                    seq: resp_seq,
+                    multi,
+                    payload,
+                } if resp_seq == seq => match multi {
+                    None => return Ok(decode_utf8_lossy_clean(&payload)),
+                    Some((total, idx)) => {
+                        expected_total = Some(total);
+                        multi_parts.insert(idx, payload);
+                        if multi_parts.len() >= total as usize {
+                            let mut combined = Vec::new();
+                            for i in 0..total {
+                                if let Some(part) = multi_parts.get(&i) {
+                                    combined.extend_from_slice(part);
+                                }
+                            }
+                            return Ok(decode_utf8_lossy_clean(&combined));
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        if let Some(total) = expected_total {
+            let mut combined = Vec::new();
+            for i in 0..total {
+                if let Some(part) = multi_parts.get(&i) {
+                    combined.extend_from_slice(part);
+                }
+            }
+            return Ok(decode_utf8_lossy_clean(&combined));
+        }
+
+        Ok(String::new())
+    }
+}
+
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot, Mutex};
+
+/// Events pushed in real time from a persistent BattlEye UDP RCON session (`0x02` broadcasts).
+#[derive(Debug, Clone)]
+pub enum LiveRconBroadcast {
+    Message(String),
+    Disconnected(String),
+}
+
+/// Persistent full-duplex BattlEye UDP RCON session.
+/// Holds a single UDP socket per game server with:
+/// - automatic `0x02` ACK + out-of-order multi-packet UTF-8 reassembly
+/// - periodic keepalive (`0x01 <seq>`) every 25s so BattlEye never drops the session
+/// - multiplexed `execute(command)` requests while concurrently receiving live chat & player events
+pub struct PersistentBattlEyeSession {
+    socket: Arc<UdpSocket>,
+    seq: Arc<Mutex<u8>>,
+    pending_cmds: Arc<Mutex<HashMap<u8, oneshot::Sender<String>>>>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    task_handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl PersistentBattlEyeSession {
+    pub async fn connect(
+        addr: SocketAddr,
+        password: &str,
+        timeout_ms: u64,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<LiveRconBroadcast>), RconError> {
+        let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
+        socket.connect(addr).await?;
+
+        let mut login_payload = Vec::with_capacity(1 + password.len());
+        login_payload.push(0x00);
+        login_payload.extend_from_slice(password.as_bytes());
+        socket.send(&build_be_packet(&login_payload)).await?;
+
+        let mut buf = [0u8; 4096];
+        let deadline = Duration::from_millis(timeout_ms.max(1500));
+        let n = timeout(deadline, socket.recv(&mut buf))
+            .await
+            .map_err(|_| RconError::Timeout)??;
+
+        match parse_be_packet(&buf[..n])? {
+            BattlEyePacket::LoginResponse { success: true } => {}
+            BattlEyePacket::LoginResponse { success: false } => return Err(RconError::AuthFailed),
+            _ => return Err(RconError::InvalidPacket("Unexpected packet during login".into())),
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pending_cmds: Arc<Mutex<HashMap<u8, oneshot::Sender<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let seq = Arc::new(Mutex::new(0u8));
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        // Reader task: receives 0x02 broadcasts + 0x01 command responses continuously
+        let recv_sock = socket.clone();
+        let recv_pending = pending_cmds.clone();
+        let recv_alive = alive.clone();
+        let recv_tx = tx.clone();
+        let reader_handle = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut broadcast_reassembler = BroadcastReassembler::default();
+            let mut cmd_multi: HashMap<u8, (u8, HashMap<u8, Vec<u8>>, Instant)> = HashMap::new();
+            let mut last_activity = Instant::now();
+
+            loop {
+                match timeout(Duration::from_secs(45), recv_sock.recv(&mut buf)).await {
+                    Ok(Ok(n)) => {
+                        last_activity = Instant::now();
+                        let Ok(pkt) = parse_be_packet(&buf[..n]) else {
+                            continue;
+                        };
+                        match pkt {
+                            BattlEyePacket::ServerMessage {
+                                seq: msg_seq,
+                                multi,
+                                payload,
+                            } => {
+                                // Always ACK immediately so BattlEye stops retransmitting
+                                let ack = build_be_packet(&[0x02, msg_seq]);
+                                let _ = recv_sock.send(&ack).await;
+                                if let Some(text) = broadcast_reassembler.push(msg_seq, multi, payload)
+                                {
+                                    if !text.trim().is_empty() {
+                                        let _ = recv_tx.send(LiveRconBroadcast::Message(text));
+                                    }
+                                }
+                            }
+                            BattlEyePacket::CommandResponse {
+                                seq: resp_seq,
+                                multi,
+                                payload,
+                            } => {
+                                let now = Instant::now();
+                                cmd_multi.retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(10));
+                                let assembled = match multi {
+                                    None => Some(decode_utf8_lossy_clean(&payload)),
+                                    Some((total, idx)) => {
+                                        let entry = cmd_multi
+                                            .entry(resp_seq)
+                                            .or_insert_with(|| (total, HashMap::new(), now));
+                                        entry.1.insert(idx, payload);
+                                        entry.2 = now;
+                                        if entry.1.len() >= total as usize {
+                                            if let Some((_, parts, _)) = cmd_multi.remove(&resp_seq) {
+                                                let mut combined = Vec::new();
+                                                for i in 0..total {
+                                                    if let Some(chunk) = parts.get(&i) {
+                                                        combined.extend_from_slice(chunk);
+                                                    }
+                                                }
+                                                Some(decode_utf8_lossy_clean(&combined))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some(text) = assembled {
+                                    if let Some(waiter) = recv_pending.lock().await.remove(&resp_seq) {
+                                        let _ = waiter.send(text);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        recv_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = recv_tx.send(LiveRconBroadcast::Disconnected(e.to_string()));
+                        break;
+                    }
+                    Err(_) => {
+                        // Silence for >45s despite keepalives -> connection likely dead
+                        if last_activity.elapsed() > Duration::from_secs(65) {
+                            recv_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                            let _ = recv_tx.send(LiveRconBroadcast::Disconnected("RCON keepalive timeout".into()));
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Keepalive task: sends empty 0x01 command packet every 25s (BattlEye standard keepalive)
+        let ka_sock = socket.clone();
+        let ka_seq = seq.clone();
+        let ka_alive = alive.clone();
+        let ka_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(25));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if !ka_alive.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let s = {
+                    let mut g = ka_seq.lock().await;
+                    let cur = *g;
+                    *g = g.wrapping_add(1);
+                    cur
+                };
+                let pkt = build_be_packet(&[0x01, s]);
+                if ka_sock.send(&pkt).await.is_err() {
+                    ka_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                socket,
+                seq,
+                pending_cmds,
+                alive,
+                task_handles: vec![reader_handle, ka_handle],
+            },
+            rx,
+        ))
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub async fn execute(&self, command: &str, timeout_ms: u64) -> Result<String, RconError> {
+        if !self.is_alive() {
+            return Err(RconError::Timeout);
+        }
+        let s = {
+            let mut g = self.seq.lock().await;
+            let cur = *g;
+            *g = g.wrapping_add(1);
+            cur
+        };
+        let (tx, rx) = oneshot::channel();
+        self.pending_cmds.lock().await.insert(s, tx);
+
+        let mut payload = Vec::with_capacity(2 + command.len());
+        payload.push(0x01);
+        payload.push(s);
+        payload.extend_from_slice(command.as_bytes());
+        if let Err(e) = self.socket.send(&build_be_packet(&payload)).await {
+            self.pending_cmds.lock().await.remove(&s);
+            self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(RconError::Io(e));
+        }
+
+        match timeout(Duration::from_millis(timeout_ms.max(1200)), rx).await {
+            Ok(Ok(text)) => Ok(text),
+            _ => {
+                self.pending_cmds.lock().await.remove(&s);
+                // Commands like `say -1` / `kick` produce no response packet — return empty Ok
+                Ok(String::new())
+            }
+        }
+    }
+}
+
+impl Drop for PersistentBattlEyeSession {
+    fn drop(&mut self) {
+        self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        for h in &self.task_handles {
+            h.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn be_packet_roundtrip_and_crc_verification() {
+        let raw = build_be_packet(&[0x00, 0x01]);
+        assert_eq!(
+            parse_be_packet(&raw).unwrap(),
+            BattlEyePacket::LoginResponse { success: true }
+        );
+        let mut corrupted = raw.clone();
+        corrupted[8] ^= 0xFF;
+        assert!(parse_be_packet(&corrupted).is_err());
+    }
+
+    #[test]
+    fn decode_utf8_clean_trims_broken_trailing_cyrillic() {
+        let mut bytes = "Привет".as_bytes().to_vec();
+        bytes.push(0xD0); // Incomplete first byte of a 2-byte Cyrillic char
+        assert_eq!(decode_utf8_lossy_clean(&bytes), "Привет");
+    }
+
+    #[test]
+    fn broadcast_reassembler_handles_out_of_order_utf8_split() {
+        let mut reassembler = BroadcastReassembler::default();
+        let full = "(Global) Администратор: Привет всем на сервере!".as_bytes();
+        let mid = 19; // intentionally split inside multi-byte UTF-8 sequence
+        let part2 = full[mid..].to_vec();
+        let part1 = full[..mid].to_vec();
+
+        assert!(reassembler.push(7, Some((2, 1)), part2).is_none());
+        let assembled = reassembler.push(7, Some((2, 0)), part1).unwrap();
+        assert_eq!(assembled, "(Global) Администратор: Привет всем на сервере!");
+    }
+
+    #[test]
+    fn split_say_command_keeps_chunks_under_120_bytes_utf8() {
+        let cmd = "say -1 Уважаемые игроки! Напоминаем правила сервера: соблюдайте дисциплину, не стреляйте на базе и уважайте других участников игры.";
+        let chunks = split_battleye_say_command(cmd, 120);
+        assert!(chunks.len() >= 2);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("say -1 "));
+            assert!(chunk.len() <= 120, "Chunk exceeded 120 bytes: {}", chunk.len());
+        }
+    }
+}

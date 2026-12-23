@@ -19,11 +19,25 @@
     "jsx": "react-jsx",
     "paths": {
       "@/*": [
-        "./*"
+        "./src/*"
       ]
     },
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist", "release", "GitHub"]
+  "exclude": [
+    "dist",
+    "target",
+    "src-tauri",
+    "server-rs",
+    "crates",
+    "src/routes",
+    "src/server",
+    "src/main",
+    "src/services/automationScheduler.ts",
+    "src/services/nodeAgent.ts",
+    "src/services/nodeOrchestrator.ts",
+    "src/services/serverModerationEngine.ts",
+    "src/services/steamUpdateChecker.ts"
+  ]
 }

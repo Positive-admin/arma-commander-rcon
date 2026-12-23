@@ -1,0 +1,40 @@
+[package]
+name = "arma-commander-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Arma Commander 2.0 — Ultra-lightweight Native Rust 24/7 Control Server (Library + Windows Service)"
+
+[lib]
+name = "arma_commander_server_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arma-commander-server"
+path = "src/main.rs"
+
+[dependencies]
+arma-bec-core = { path = "../crates/arma-bec-core" }
+arma-rcon-core = { path = "../crates/arma-rcon-core" }
+axum = { version = "0.8", features = ["json", "macros", "ws"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+scrypt = { version = "0.11", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "mysql", "chrono", "json"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
