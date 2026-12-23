@@ -1,6 +1,6 @@
 use crate::db::{load_servers_from_sql, upsert_live_player_dossier, FullServerRecord};
 use crate::state::{AppState, LiveRconSessionSnapshot};
-use arma_bec_core::{LivePlayerState, ModerationAction};
+use arma_moderation_core::{LivePlayerState, ModerationAction};
 use arma_rcon_core::{
     is_reforger_or_system_noise_message, is_reforger_server_descriptor, parse_incoming_chat_line,
     parse_players_output, query_a2s_info, query_a2s_players, split_battleye_say_command,
@@ -37,7 +37,7 @@ async fn dispatch_moderation_actions(
 }
 
 /// Ensures a persistent full-duplex UDP BattlEye RCON session is open for `srv`
-/// (strictly keyed by `srv.id`), with live `0x02` chat & player event capture + real-time BEC moderation.
+/// (strictly keyed by `srv.id`), with live `0x02` chat & player event capture + real-time BattlEye moderation.
 pub async fn ensure_persistent_session(
     state: &AppState,
     srv: &FullServerRecord,
@@ -267,9 +267,9 @@ pub async fn ensure_persistent_session(
                     )
                     .await;
 
-                    // 4. Real-time BEC chat moderation (bad words, flood, chat commands)
+                    // 4. Real-time BattlEye chat moderation (bad words, flood, chat commands)
                     if channel != "system" && !sender_name.starts_with('[') {
-                        let profile_opt = st.bec_profiles.read().await.get(&srv_clone.id).cloned();
+                        let profile_opt = st.moderation_profiles.read().await.get(&srv_clone.id).cloned();
                         if let Some(profile) = profile_opt {
                             if profile.enabled {
                                 let lp = LivePlayerState {
@@ -281,7 +281,7 @@ pub async fn ensure_persistent_session(
                                 };
                                 let mut actions = Vec::new();
                                 {
-                                    let mut eng = st.bec_engine.write().await;
+                                    let mut eng = st.moderation_engine.write().await;
                                     actions.extend(eng.evaluate_chat(
                                         &srv_clone.id,
                                         &profile,
@@ -303,7 +303,7 @@ pub async fn ensure_persistent_session(
                                 }
                                 if !actions.is_empty() {
                                     dispatch_moderation_actions(&sess_for_task, actions).await;
-                                    st.broadcast_event("bec:audit_entry", json!({ "serverId": srv_clone.id }), json!({})).await;
+                                    st.broadcast_event("moderation:audit_entry", json!({ "serverId": srv_clone.id }), json!({})).await;
                                 }
                             }
                         }
@@ -363,7 +363,7 @@ pub async fn execute_rcon_on_server(
 
 /// Inspects a single configured Arma server via Steam A2S + persistent BattlEye UDP RCON,
 /// enforcing Arma Reforger "status and players only" mode, strict `serverId` isolation,
-/// live dossier upsert, telemetry recording, and BEC enforcement.
+/// live dossier upsert, telemetry recording, and BattlEye enforcement.
 pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Value {
     if !srv.enabled {
         state.persistent_rcon.write().await.remove(&srv.id);
@@ -450,14 +450,14 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                     }));
                 }
 
-                // BEC periodic enforcement (nickValidation, whitelist, reservedSlots, lobbyIdle)
+                // BattlEye periodic enforcement (nickValidation, whitelist, reservedSlots, lobbyIdle)
                 if !is_reforger && !live_states.is_empty() {
-                    let profile_opt = state.bec_profiles.read().await.get(&srv.id).cloned();
+                    let profile_opt = state.moderation_profiles.read().await.get(&srv.id).cloned();
                     if let Some(profile) = profile_opt {
                         if profile.enabled {
                             let mut actions = Vec::new();
                             {
-                                let mut eng = state.bec_engine.write().await;
+                                let mut eng = state.moderation_engine.write().await;
                                 for p in &live_states {
                                     if let Some(act) = eng.evaluate_nick(&srv.id, &profile, p) {
                                         actions.push(act);
@@ -604,7 +604,7 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
 
 pub fn spawn_background_poller(state: AppState) {
     tokio::spawn(async move {
-        info!("Background 24/7 persistent RCON/A2S/BEC poller started (interval: 15s)");
+        info!("Background 24/7 persistent RCON/A2S/Moderation poller started (interval: 15s)");
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
         let mut tick_count: u64 = 0;
         loop {

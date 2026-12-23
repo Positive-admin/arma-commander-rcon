@@ -1,9 +1,9 @@
 [package]
-name = "arma-bec-core"
+name = "arma-moderation-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure Rust BEC-compatible server moderation engine for Arma Commander 2.0"
+description = "Pure Rust BattlEye-compatible server moderation engine for Arma Commander 2.0"
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }

@@ -12,7 +12,7 @@ Write-Host "`n[1/5] Checking TypeScript..." -ForegroundColor Yellow
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "`n[2/5] Running Rust unit tests..." -ForegroundColor Yellow
-cargo test -j 2 -p arma-rcon-core -p arma-bec-core -p arma-commander-server
+cargo test -j 2 -p arma-rcon-core -p arma-moderation-core -p arma-commander-server
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "`n[3/5] Building Native Rust 24/7 Server + Windows Service binary..." -ForegroundColor Yellow

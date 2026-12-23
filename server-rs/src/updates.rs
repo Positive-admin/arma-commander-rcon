@@ -36,6 +36,7 @@ pub fn is_safe_update_asset_filename(name: &str) -> bool {
         || lower.ends_with(".blockmap")
         || lower.ends_with(".yml")
         || lower.ends_with(".msi")
+        || lower.ends_with(".apk")
         || lower.ends_with(".zip");
     if !valid_ext {
         return false;

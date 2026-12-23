@@ -1,4 +1,4 @@
-use arma_bec_core::{BecProfile, BecRuntimeEngine};
+use arma_moderation_core::{ModerationProfile, ModerationRuntimeEngine};
 use arma_rcon_core::PersistentBattlEyeSession;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -255,8 +255,8 @@ pub struct AppState {
     pub db_pool: Arc<RwLock<Option<MySqlPool>>>,
     pub last_mysql_error: Arc<RwLock<Option<String>>>,
     pub cached_admins: Arc<RwLock<Vec<AdminAccountRecord>>>,
-    pub bec_profiles: Arc<RwLock<HashMap<String, BecProfile>>>,
-    pub bec_engine: Arc<RwLock<BecRuntimeEngine>>,
+    pub moderation_profiles: Arc<RwLock<HashMap<String, ModerationProfile>>>,
+    pub moderation_engine: Arc<RwLock<ModerationRuntimeEngine>>,
     pub persistent_rcon: Arc<RwLock<HashMap<String, Arc<PersistentBattlEyeSession>>>>,
     pub live_sessions: Arc<RwLock<HashMap<String, LiveRconSessionSnapshot>>>,
     pub recent_events: Arc<RwLock<VecDeque<RealtimeEventEnvelope>>>,

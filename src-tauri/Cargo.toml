@@ -3,7 +3,7 @@ name = "arma-commander-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Arma Commander 2.0 — Native Tauri 2 + Rust Desktop Client"
+description = "Arma Commander — Native Tauri 2 + Rust Client (Windows Desktop & Android)"
 
 [lib]
 name = "arma_commander_client_lib"
@@ -20,10 +20,13 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+tauri = { version = "2", features = ["image-png", "image-ico"] }
 tauri-plugin-opener = "2"
-tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

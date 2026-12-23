@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/arma-rcon-core",
-    "crates/arma-bec-core",
+    "crates/arma-moderation-core",
     "server-rs",
     "src-tauri",
     "src-tauri-server",

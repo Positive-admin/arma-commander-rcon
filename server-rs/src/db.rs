@@ -212,7 +212,7 @@ pub async fn ensure_mariadb_schema(pool: &MySqlPool) -> Result<(), String> {
             `last_executed` VARCHAR(64) NULL,
             `execution_count` INT DEFAULT 0,
             `created_by` VARCHAR(128) DEFAULT '',
-            `bec_meta_json` TEXT NULL
+            `schedule_meta_json` TEXT NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         "CREATE TABLE IF NOT EXISTS `arma_server_telemetry` (
             `id` VARCHAR(96) PRIMARY KEY,
@@ -832,7 +832,7 @@ async fn load_tasks_json(pool: &MySqlPool) -> Result<Vec<Value>, String> {
     let rows = sqlx::query(
         "SELECT `id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`,
                 `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `last_executed`,
-                `execution_count`, `created_by`, `bec_meta_json`
+                `execution_count`, `created_by`
          FROM `scheduled_rcon_tasks` ORDER BY `id` ASC",
     )
     .fetch_all(pool)

@@ -382,15 +382,15 @@ export interface ScheduledTask {
   enabled: boolean;
   lastExecuted?: string;
   executionCount?: number;
-  /** BEC Scheduler.xml: дни недели (1=Пн .. 7=Вс); если пусто/undefined — каждый день */
+  /** Планировщик расписания: дни недели (1=Пн .. 7=Вс); если пусто/undefined — каждый день */
   daysOfWeek?: number[];
-  /** BEC Scheduler.xml: задержка после старта сервера (в минутах) */
+  /** Планировщик расписания: задержка после старта сервера (в минутах) */
   delayFromStartMinutes?: number;
-  /** BEC Scheduler.xml: максимум повторов (loop); 0 или undefined — бесконечно */
+  /** Планировщик расписания: максимум повторов (loop); 0 или undefined — бесконечно */
   maxLoops?: number;
-  /** Исполнитель: серверный движок BEC (24/7) или клиент-лидер */
-  executionMode?: 'server_bec' | 'client_leader';
-  /** Внешняя команда/скрипт на привязанной ноде (BEC cmdtype=1) */
+  /** Исполнитель: серверный движок BattlEye (24/7) или клиент-лидер */
+  executionMode?: 'server_engine' | 'client_leader';
+  /** Внешняя команда/скрипт на привязанной ноде (Внешняя команда) */
   nodeScriptCmd?: string;
 }
 

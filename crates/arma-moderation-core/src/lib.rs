@@ -151,7 +151,7 @@ impl Default for WhitelistConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct BecProfile {
+pub struct ModerationProfile {
     pub enabled: bool,
     #[serde(default)]
     pub admin_guids: Vec<String>,
@@ -187,7 +187,7 @@ pub enum ModerationAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BecAuditEntry {
+pub struct ModerationAuditEntry {
     pub id: String,
     pub timestamp: String,
     pub server_id: String,
@@ -207,15 +207,15 @@ pub struct LivePlayerState {
     pub joined_at_ms: u64,
 }
 
-pub struct BecRuntimeEngine {
+pub struct ModerationRuntimeEngine {
     warnings: HashMap<String, u32>,
     chat_timestamps: HashMap<String, VecDeque<u64>>,
     lobby_since: HashMap<String, u64>,
     lobby_warned: HashSet<String>,
-    audit_logs: VecDeque<BecAuditEntry>,
+    audit_logs: VecDeque<ModerationAuditEntry>,
 }
 
-impl Default for BecRuntimeEngine {
+impl Default for ModerationRuntimeEngine {
     fn default() -> Self {
         Self {
             warnings: HashMap::new(),
@@ -227,8 +227,8 @@ impl Default for BecRuntimeEngine {
     }
 }
 
-impl BecRuntimeEngine {
-    fn is_admin(profile: &BecProfile, guid: &str) -> bool {
+impl ModerationRuntimeEngine {
+    fn is_admin(profile: &ModerationProfile, guid: &str) -> bool {
         let g = guid.trim().to_ascii_lowercase();
         !g.is_empty()
             && profile
@@ -249,8 +249,8 @@ impl BecRuntimeEngine {
         if self.audit_logs.len() >= 500 {
             self.audit_logs.pop_back();
         }
-        self.audit_logs.push_front(BecAuditEntry {
-            id: format!("bec-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)),
+        self.audit_logs.push_front(ModerationAuditEntry {
+            id: format!("mod-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)),
             timestamp: Utc::now().to_rfc3339(),
             server_id: server_id.to_string(),
             rule: rule.to_string(),
@@ -261,7 +261,7 @@ impl BecRuntimeEngine {
         });
     }
 
-    pub fn audit_logs(&self) -> Vec<BecAuditEntry> {
+    pub fn audit_logs(&self) -> Vec<ModerationAuditEntry> {
         self.audit_logs.iter().cloned().collect()
     }
 
@@ -272,7 +272,7 @@ impl BecRuntimeEngine {
     pub fn evaluate_nick(
         &mut self,
         server_id: &str,
-        profile: &BecProfile,
+        profile: &ModerationProfile,
         player: &LivePlayerState,
     ) -> Option<ModerationAction> {
         if !profile.enabled || !profile.nick_validation.enabled || Self::is_admin(profile, &player.guid)
@@ -314,7 +314,7 @@ impl BecRuntimeEngine {
     pub fn evaluate_whitelist(
         &mut self,
         server_id: &str,
-        profile: &BecProfile,
+        profile: &ModerationProfile,
         player: &LivePlayerState,
     ) -> Option<ModerationAction> {
         if !profile.enabled || !profile.whitelist.enabled || Self::is_admin(profile, &player.guid) {
@@ -347,7 +347,7 @@ impl BecRuntimeEngine {
     pub fn evaluate_chat_command(
         &mut self,
         server_id: &str,
-        profile: &BecProfile,
+        profile: &ModerationProfile,
         player: &LivePlayerState,
         message: &str,
         online_count: usize,
@@ -400,7 +400,7 @@ impl BecRuntimeEngine {
     pub fn evaluate_chat(
         &mut self,
         server_id: &str,
-        profile: &BecProfile,
+        profile: &ModerationProfile,
         player: &LivePlayerState,
         message: &str,
         now_ms: u64,
@@ -513,7 +513,7 @@ impl BecRuntimeEngine {
     pub fn evaluate_reserved_slots(
         &mut self,
         server_id: &str,
-        profile: &BecProfile,
+        profile: &ModerationProfile,
         players: &[LivePlayerState],
     ) -> Vec<ModerationAction> {
         if !profile.enabled || !profile.reserved_slots.enabled {
@@ -564,7 +564,7 @@ impl BecRuntimeEngine {
     pub fn evaluate_lobby_idle(
         &mut self,
         server_id: &str,
-        profile: &BecProfile,
+        profile: &ModerationProfile,
         players: &[LivePlayerState],
         now_ms: u64,
     ) -> Vec<ModerationAction> {
@@ -638,8 +638,8 @@ mod tests {
 
     #[test]
     fn bad_words_warns_then_kicks_and_protects_admin() {
-        let mut engine = BecRuntimeEngine::default();
-        let mut profile = BecProfile::default();
+        let mut engine = ModerationRuntimeEngine::default();
+        let mut profile = ModerationProfile::default();
         profile.enabled = true;
         profile.admin_guids = vec!["admin-guid".into()];
         profile.bad_words.enabled = true;
@@ -659,8 +659,8 @@ mod tests {
 
     #[test]
     fn reserved_slots_kicks_newest_non_vip() {
-        let mut engine = BecRuntimeEngine::default();
-        let mut profile = BecProfile::default();
+        let mut engine = ModerationRuntimeEngine::default();
+        let mut profile = ModerationProfile::default();
         profile.enabled = true;
         profile.reserved_slots.enabled = true;
         profile.reserved_slots.public_cap = 2;

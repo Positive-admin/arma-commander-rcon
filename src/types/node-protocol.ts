@@ -431,7 +431,7 @@ export function createDefaultArmaRawCfgOverrides(
 }
 
 /**
- * Расписание авторестартов, RCON-предупреждений, Pre/Post скриптов и BEC
+ * Расписание авторестартов, RCON-предупреждений, Pre/Post скриптов и BattlEye
  */
 export interface ArmaSchedulerConfig {
   enabled: boolean;
@@ -442,8 +442,8 @@ export interface ArmaSchedulerConfig {
   warnMessageTemplate: string;
   preStartScript: string;
   postStopScript: string;
-  becEnabled: boolean;
-  becPath: string;
+  autoModEnabled: boolean;
+  autoModPath: string;
 }
 
 export function createDefaultArmaSchedulerConfig(
@@ -459,8 +459,8 @@ export function createDefaultArmaSchedulerConfig(
       '[SERVER] Плановая перезагрузка сервера через {minutes} мин. Просьба занять безопасные позиции.',
     preStartScript: '',
     postStopScript: '',
-    becEnabled: false,
-    becPath: '',
+    autoModEnabled: false,
+    autoModPath: '',
     ...overrides,
   };
 }

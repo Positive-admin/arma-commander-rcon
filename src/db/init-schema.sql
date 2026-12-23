@@ -228,7 +228,7 @@ CREATE TABLE IF NOT EXISTS `scheduled_rcon_tasks` (
   `last_executed` VARCHAR(64) NULL,
   `execution_count` INT DEFAULT 0,
   `created_by` VARCHAR(128) DEFAULT '',
-  `bec_meta_json` TEXT NULL
+  `schedule_meta_json` TEXT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 10. Телеметрия серверов (онлайн, FPS, пинг, карты) для графиков аналитики
@@ -273,7 +273,7 @@ CREATE TABLE IF NOT EXISTS `ai_bot_state_store` (
   `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 13. Ключ-значение настроек модерации (BEC-движок, анти-мат, анти-реклама, RSS)
+-- 13. Ключ-значение настроек модерации (BattlEye-движок, анти-мат, анти-реклама, RSS)
 CREATE TABLE IF NOT EXISTS `arma_kv_settings` (
   `setting_key` VARCHAR(128) NOT NULL PRIMARY KEY,
   `setting_value` LONGTEXT NOT NULL,

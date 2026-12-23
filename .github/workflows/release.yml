@@ -1,4 +1,4 @@
-name: Release — Native Rust + Tauri 2 Client & Server 24/7
+name: Release — Windows Client, Server 24/7 & Android APK (Rust + Tauri 2)
 
 on:
   push:
@@ -15,8 +15,11 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build-windows:
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.prep.outputs.tag }}
+      version: ${{ steps.prep.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,12 +38,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Verify Privacy, Changelog & Tests
+      - name: Verify Privacy, Changelog, TypeScript & Rust Tests
         run: |
           npm run privacy:check
           node scripts/sync-version-changelog.cjs --check
           npx tsc --noEmit
-          cargo test -p arma-rcon-core -p arma-bec-core -p arma-commander-server
+          cargo test -p arma-rcon-core -p arma-moderation-core -p arma-commander-server
 
       - name: Build Native Rust Windows Service Binary (arma-commander-server.exe)
         shell: pwsh
@@ -60,7 +63,7 @@ jobs:
           ..\node_modules\.bin\tauri.cmd build
           Pop-Location
 
-      - name: Prepare Release Assets & Generate latest.yml + server.yml
+      - name: Prepare Windows Assets & Generate latest.yml + server.yml
         id: prep
         shell: pwsh
         run: |
@@ -70,13 +73,13 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
-          New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
+          New-Item -ItemType Directory -Force -Path "release-win" | Out-Null
           $clientSetup = Get-ChildItem "target\release\bundle\nsis\Arma Commander_*.exe" | Where-Object { $_.Name -notlike "*Server*" } | Select-Object -First 1
           $serverSetup = Get-ChildItem "target\release\bundle\nsis\Arma Commander Server_*.exe" | Select-Object -First 1
 
-          Copy-Item $clientSetup.FullName "release-out\Arma-Commander-Setup-$ver.exe" -Force
-          Copy-Item $serverSetup.FullName "release-out\Arma-Commander-Server-Setup-$ver.exe" -Force
-          Copy-Item "target\release\arma-commander-server.exe" "release-out\arma-commander-server-$ver.exe" -Force
+          Copy-Item $clientSetup.FullName "release-win\Arma-Commander-Setup-$ver.exe" -Force
+          Copy-Item $serverSetup.FullName "release-win\Arma-Commander-Server-Setup-$ver.exe" -Force
+          Copy-Item "target\release\arma-commander-server.exe" "release-win\arma-commander-server-$ver.exe" -Force
 
           function Write-YamlManifest($filePath, $fileName, $outYaml, $version) {
             $bytes = [System.IO.File]::ReadAllBytes($filePath)
@@ -97,19 +100,123 @@ jobs:
             [System.IO.File]::WriteAllText($outYaml, $yaml, [System.Text.UTF8Encoding]::new($false))
           }
 
-          Write-YamlManifest "release-out\Arma-Commander-Setup-$ver.exe" "Arma-Commander-Setup-$ver.exe" "release-out\latest.yml" $ver
-          Write-YamlManifest "release-out\Arma-Commander-Server-Setup-$ver.exe" "Arma-Commander-Server-Setup-$ver.exe" "release-out\server.yml" $ver
-          Get-ChildItem "release-out" | Select-Object Name, @{Name='SizeMB';Expression={[math]::Round($_.Length/1MB,2)}}
+          Write-YamlManifest "release-win\Arma-Commander-Setup-$ver.exe" "Arma-Commander-Setup-$ver.exe" "release-win\latest.yml" $ver
+          Write-YamlManifest "release-win\Arma-Commander-Server-Setup-$ver.exe" "Arma-Commander-Server-Setup-$ver.exe" "release-win\server.yml" $ver
 
-      - name: Publish Unified GitHub Release
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-win/*
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configure Android NDK environment
+        run: |
+          NDK_DIR=$(ls -d "$ANDROID_HOME/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            yes | sdkmanager "ndk;27.0.12077973"
+            NDK_DIR="$ANDROID_HOME/ndk/27.0.12077973"
+          fi
+          echo "NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "Using NDK: $NDK_DIR"
+
+      - name: Setup Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Rust Cargo Cache (Android)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Initialize Tauri 2 Android project & enable HTTP cleartext traffic
+        run: |
+          npx tauri android init --ci
+          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ] && ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
+          fi
+          cat "$MANIFEST"
+
+      - name: Build Android APK (aarch64)
+        run: npx tauri android build --apk --target aarch64
+
+      - name: Align & Sign Android APK for Direct Phone Installation
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          mkdir -p release-android
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Found built APK: $RAW_APK"
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          KEYSTORE="arma-release.keystore"
+          keytool -genkey -v -keystore "$KEYSTORE" -alias armacommander \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass armacommander -keypass armacommander \
+            -dname "CN=ArmaCommander, OU=Admin, O=ArmaCommander, L=World, ST=World, C=US"
+
+          "$BUILD_TOOLS/zipalign" -v -p 4 "$RAW_APK" "release-android/aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias armacommander \
+            --ks-pass pass:armacommander \
+            --key-pass pass:armacommander \
+            --out "release-android/Arma-Commander-Android-$VER.apk" \
+            "release-android/aligned.apk"
+          rm -f "release-android/aligned.apk" "$KEYSTORE"
+          ls -lh release-android/
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-assets
+          path: release-android/*.apk
+
+  publish-release:
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Publish Unified GitHub Release (Windows + Android)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
         run: |
-          $tag = "${{ steps.prep.outputs.tag }}"
-          $exists = gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag release-out/* --clobber
-          } else {
-            gh release create $tag release-out/* --title "Arma Commander $tag" --notes-file CHANGELOG.md
-          }
+          TAG="${{ needs.build-windows.outputs.tag }}"
+          ls -lh all-assets/
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-assets/* --clobber
+          else
+            gh release create "$TAG" all-assets/* --title "Arma Commander $TAG" --notes-file CHANGELOG.md
+          fi

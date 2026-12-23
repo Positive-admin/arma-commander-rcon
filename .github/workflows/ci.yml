@@ -36,5 +36,5 @@ jobs:
       - name: Frontend Production Build
         run: npm run build
 
-      - name: Rust Unit Tests (RCON, BEC, Server)
-        run: cargo test -p arma-rcon-core -p arma-bec-core -p arma-commander-server
+      - name: Rust Unit Tests (RCON, BattlEye Moderation, Server)
+        run: cargo test -p arma-rcon-core -p arma-moderation-core -p arma-commander-server

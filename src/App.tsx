@@ -12,6 +12,7 @@ import { ServerModerationWorkspace } from './components/ServerModerationWorkspac
 import { LaunchSettingsForm } from './components/LaunchSettingsForm';
 import { AdminAuditLogPanel } from './components/AdminAuditLogPanel';
 import { ChatVisibilityFilterModal } from './components/ChatVisibilityFilterModal';
+import { MobileCommanderShell } from './components/MobileCommanderShell';
 import {
   findStrictTargetServerForEvent,
   findStrictRconSessionForServer,
@@ -25,7 +26,7 @@ import {
   pickNewerPersonalPrefs,
 } from './services/adminPersonalSettings';
 import { useModUpdateNotifications } from './hooks/useModUpdateNotifications';
-import { createDefaultBecProfile, type BecRssConfig } from './types/serverModeration';
+import { createDefaultModerationProfile, type ModerationRssConfig } from './types/serverModeration';
 import {
   formatMoscowChatMessageTime,
   formatMoscowDate,
@@ -2198,6 +2199,23 @@ export default function App() {
 
   // Selected Server State
   const [selectedServerId, setSelectedServerId] = useState<string>('server-altis-1');
+
+  // Responsive Android / Smartphone UI shell state (never affects desktop Windows > 768px)
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const isAndroid = /android/i.test(navigator.userAgent || '') || Boolean((window as any).electronAPI?.isMobile);
+    return isAndroid || window.innerWidth <= 768;
+  });
+  const [forceDesktopOnMobile, setForceDesktopOnMobile] = useState<boolean>(false);
+
+  useEffect(() => {
+    const onResize = () => {
+      const isAndroid = /android/i.test(navigator.userAgent || '') || Boolean((window as any).electronAPI?.isMobile);
+      setIsMobileViewport(isAndroid || window.innerWidth <= 768);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   // Persistent System Messages Router (No auto-dismiss; deduplicated, bottom <= 10vh dock + blocking errors)
   const showToast = useCallback((msg: string) => {
@@ -4818,12 +4836,12 @@ export default function App() {
       } else if (event.type === 'forbidden_nicks:mutation' && event.data) {
         injectRealtimeForbiddenNicksEvent(event.data);
       } else if (
-        (event.type === 'bec:config_updated' ||
-          event.type === 'bec:audit_entry' ||
-          event.type === 'bec:audit_cleared') &&
+        (event.type === 'moderation:config_updated' ||
+          event.type === 'moderation:audit_entry' ||
+          event.type === 'moderation:audit_cleared') &&
         typeof window !== 'undefined'
       ) {
-        window.dispatchEvent(new CustomEvent('arma:bec_realtime', { detail: event }));
+        window.dispatchEvent(new CustomEvent('arma:moderation_realtime', { detail: event }));
       } else if (event.type === 'chat_visibility_filter:updated' && event.data) {
         const viewerRole = currentUserRef.current?.role || '';
         injectRealtimeChatVisibilityFilterConfigEvent(event.data, viewerRole);
@@ -8420,26 +8438,26 @@ export default function App() {
   const [taskIntervalMinutes, setTaskIntervalMinutes] = useState(30);
   const [taskExactTime, setTaskExactTime] = useState('12:00');
   const [taskRunImmediately, setTaskRunImmediately] = useState(false);
-  const [taskExecutionMode, setTaskExecutionMode] = useState<'server_bec' | 'client_leader'>('client_leader');
+  const [taskExecutionMode, setTaskExecutionMode] = useState<'server_engine' | 'client_leader'>('client_leader');
   const [taskDaysOfWeek, setTaskDaysOfWeek] = useState<number[]>([1, 2, 3, 4, 5, 6, 7]);
   const [taskDelayFromStartMinutes, setTaskDelayFromStartMinutes] = useState<number>(0);
   const [taskMaxLoops, setTaskMaxLoops] = useState<number>(0);
   const [scheduleServerFilter, setScheduleServerFilter] = useState<'active_only' | 'all'>('active_only');
 
-  // BEC RSS News Feed Announcer State (вкладка «Авто-сообщения»)
-  const [becRssConfig, setBecRssConfig] = useState<BecRssConfig>(() => createDefaultBecProfile().rss);
-  const [isSavingBecRss, setIsSavingBecRss] = useState(false);
-  const [isTestingBecRss, setIsTestingBecRss] = useState(false);
+  // BattlEye RSS News Feed Announcer State (вкладка «Авто-сообщения»)
+  const [moderationRssConfig, setModerationRssConfig] = useState<ModerationRssConfig>(() => createDefaultModerationProfile().rss);
+  const [isSavingModerationRss, setIsSavingModerationRss] = useState(false);
+  const [isTestingModerationRss, setIsTestingModerationRss] = useState(false);
 
-  const loadBecRssConfig = useCallback(async () => {
+  const loadModerationRssConfig = useCallback(async () => {
     try {
-      const resp = await fetch(`${modApiBaseUrl}/api/bec/config`, {
+      const resp = await fetch(`${modApiBaseUrl}/api/moderation/config`, {
         headers: getActiveAdminAuthHeaders(),
       });
       if (!resp.ok) return;
       const json = await resp.json();
       if (json?.success && json?.config?.global?.rss) {
-        setBecRssConfig({ ...createDefaultBecProfile().rss, ...json.config.global.rss });
+        setModerationRssConfig({ ...createDefaultModerationProfile().rss, ...json.config.global.rss });
       }
     } catch {
       // ignore offline
@@ -8448,15 +8466,15 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === 'schedule' && currentUser) {
-      void loadBecRssConfig();
+      void loadModerationRssConfig();
     }
-  }, [activeTab, currentUser, loadBecRssConfig]);
+  }, [activeTab, currentUser, loadModerationRssConfig]);
 
-  const handleSaveBecRss = async (overrideRss?: typeof becRssConfig) => {
-    const payloadRss = overrideRss || becRssConfig;
-    setIsSavingBecRss(true);
+  const handleSaveModerationRss = async (overrideRss?: typeof moderationRssConfig) => {
+    const payloadRss = overrideRss || moderationRssConfig;
+    setIsSavingModerationRss(true);
     try {
-      const resp = await fetch(`${modApiBaseUrl}/api/bec/config`, {
+      const resp = await fetch(`${modApiBaseUrl}/api/moderation/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() },
         body: JSON.stringify({
@@ -8467,7 +8485,7 @@ export default function App() {
       const json = await resp.json();
       if (json?.success) {
         if (json?.config?.global?.rss) {
-          setBecRssConfig({ ...createDefaultBecProfile().rss, ...json.config.global.rss });
+          setModerationRssConfig({ ...createDefaultModerationProfile().rss, ...json.config.global.rss });
         }
         showToast('Настройки RSS-ленты сохранены на управляющем сервере.');
       } else {
@@ -8476,21 +8494,21 @@ export default function App() {
     } catch {
       showToast('Сетевая ошибка сохранения RSS.');
     } finally {
-      setIsSavingBecRss(false);
+      setIsSavingModerationRss(false);
     }
   };
 
-  const handleTestBecRss = async () => {
-    if (!becRssConfig.feedUrl.trim()) {
+  const handleTestModerationRss = async () => {
+    if (!moderationRssConfig.feedUrl.trim()) {
       showToast('Укажите URL RSS/Atom ленты для проверки.');
       return;
     }
-    setIsTestingBecRss(true);
+    setIsTestingModerationRss(true);
     try {
-      const resp = await fetch(`${modApiBaseUrl}/api/bec/test-rss`, {
+      const resp = await fetch(`${modApiBaseUrl}/api/moderation/test-rss`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() },
-        body: JSON.stringify({ feedUrl: becRssConfig.feedUrl.trim() }),
+        body: JSON.stringify({ feedUrl: moderationRssConfig.feedUrl.trim() }),
       });
       const json = await resp.json();
       if (json?.success && Array.isArray(json.items) && json.items.length > 0) {
@@ -8501,7 +8519,7 @@ export default function App() {
     } catch {
       showToast('Ошибка проверки RSS-ленты.');
     } finally {
-      setIsTestingBecRss(false);
+      setIsTestingModerationRss(false);
     }
   };
 
@@ -16308,6 +16326,113 @@ export default function App() {
       {/* Persistent Bottom System Messages Dock (<=10% fullscreen height, X-dismiss) + Blocking Errors Modal */}
       <SystemMessagesDock />
 
+      {/* Android / Smartphone Optimized Mobile Interface (auto-enabled on phones; desktop Windows unchanged) */}
+      {isMobileViewport && !forceDesktopOnMobile && currentUser && (
+        <MobileCommanderShell
+          currentUser={currentUser}
+          servers={accessibleServers}
+          currentServer={currentServer}
+          activePlayers={activePlayers}
+          chatLogs={chatLogs}
+          bans={bans}
+          dossiers={playerDossiers}
+          isRefreshing={false}
+          isMasterAdmin={isMasterAdmin}
+          getServerOnlineCount={getServerOnlineCount}
+          getPlayerBanCount={(p) =>
+            computePlayerEffectiveBanCount(
+              { guid: p.guid, name: p.name, ip: p.ipAddress, steamId: p.steamId },
+              bans,
+              playerDossiers
+            )
+          }
+          onSelectServer={(sid) => setSelectedServerId(sid)}
+          onRefreshAll={() => {
+            void handleRefreshAllServers();
+          }}
+          onOpenPlayerInfo={(player) => setSelectedPlayerPopup(player)}
+          onOpenPlayerDm={(player) => setSelectedPlayerForDirectMsg(player)}
+          onOpenPlayerKick={(player) => setSelectedPlayerForKick(player)}
+          onOpenPlayerBan={(player) =>
+            openBanModalWithCustomDefaults({
+              name: player.name,
+              guid: player.guid,
+              ip: player.ipAddress,
+              steamId: player.steamId || '',
+              slotId: player.slotId,
+            })
+          }
+          onSendChatOrRcon={async (srv, text, isRawCommand) => {
+            const cmd = isRawCommand ? text : `say -1 [${currentUser.nickname}]: ${text}`;
+            const res = await executeRealRconCommand(srv, cmd);
+            if (res.success) {
+              showToast(isRawCommand ? `RCON отправлено: ${text}` : `Сообщение отправлено на ${srv.name}`);
+            } else {
+              showToast(`Ошибка отправки RCON: ${res.error || 'нет ответа'}`);
+            }
+          }}
+          onUnbanRecord={(banRec) => {
+            requestAdminConfirmation({
+              title: 'Снять бан с игрока?',
+              description: `Снять активный бан с «${banRec.playerName}» (${banRec.reason})?`,
+              confirmLabel: 'Разбанить',
+              variant: 'warning',
+              onConfirm: () => {
+                void removeBan(
+                  banRec.id,
+                  servers,
+                  currentUser.nickname,
+                  currentUser.id
+                ).then(() => {
+                  showToast(`Бан игрока ${banRec.playerName} снят`);
+                });
+              },
+            });
+          }}
+          onOpenDossierByGuid={(d) => {
+            setSelectedPlayerPopup({
+              id: d.playerGuid || d.id,
+              slotId: d.slotId || 0,
+              name: d.currentNickname,
+              guid: d.playerGuid,
+              steamId: d.steamId || '',
+              ipAddress: d.lastIp || '',
+              ping: d.ping || 0,
+              side: d.side || 'BLUFOR',
+              kills: d.kills || 0,
+              deaths: d.deaths || 0,
+              score: d.score || 0,
+              joinedAt: d.lastSeen || '',
+              isAlive: false,
+              allNicknames: Array.isArray(d.allNicknames) ? d.allNicknames : [d.currentNickname],
+              allIps: Array.isArray(d.allIps) ? d.allIps : d.lastIp ? [d.lastIp] : [],
+              serverId: d.serverId || currentServer?.id || '',
+            } as Player);
+          }}
+          onJumpToDesktopTab={(tabId) => {
+            setActiveTab(tabId as any);
+            setForceDesktopOnMobile(true);
+          }}
+          onSwitchToDesktopView={() => setForceDesktopOnMobile(true)}
+          onLogout={() => {
+            void handleLogout();
+          }}
+        />
+      )}
+
+      {isMobileViewport && forceDesktopOnMobile && (
+        <div className="pt-safe sticky top-0 z-[48] bg-amber-500 text-slate-950 px-3 py-1.5 flex items-center justify-between text-xs font-bold shadow-lg">
+          <span>Полный ПК-режим на смартфоне</span>
+          <button
+            type="button"
+            onClick={() => setForceDesktopOnMobile(false)}
+            className="px-2.5 py-1 rounded-lg bg-slate-950 text-amber-400 text-[11px] font-extrabold"
+          >
+            ← Мобильный вид
+          </button>
+        </div>
+      )}
+
       {/* Top Header Bar with Full / Compact (Minimized) / Hidden Modes & Flicker-Free Fixed-Width TX Status */}
       <header className="border-b border-slate-800/80 bg-slate-900/95 backdrop-blur-md sticky top-0 z-40">
         {topInfoBarMode === 'full' && (
@@ -22856,12 +22981,12 @@ export default function App() {
 
                             <span
                               className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
-                                task.executionMode === 'server_bec'
+                                task.executionMode === 'server_engine'
                                   ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
                                   : 'bg-slate-800 text-slate-300 border-slate-700'
                               }`}
                             >
-                              {task.executionMode === 'server_bec' ? 'Сервер 24/7' : 'Клиент-лидер'}
+                              {task.executionMode === 'server_engine' ? 'Сервер 24/7' : 'Клиент-лидер'}
                             </span>
 
                             {Array.isArray(task.daysOfWeek) && task.daysOfWeek.length > 0 && task.daysOfWeek.length < 7 && (
@@ -22964,7 +23089,7 @@ export default function App() {
               )}
             </div>
 
-            {/* BEC RSS News Feed Announcer Card */}
+            {/* BattlEye RSS News Feed Announcer Card */}
             <div className="bg-slate-900/90 border border-amber-500/30 rounded-2xl p-5 space-y-4 shadow-lg">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
                 <div className="flex items-center space-x-3">
@@ -22984,32 +23109,32 @@ export default function App() {
                   <label className="inline-flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={becRssConfig.enabled}
+                      checked={moderationRssConfig.enabled}
                       onChange={e => {
-                        const next = { ...becRssConfig, enabled: e.target.checked };
-                        setBecRssConfig(next);
-                        void handleSaveBecRss(next);
+                        const next = { ...moderationRssConfig, enabled: e.target.checked };
+                        setModerationRssConfig(next);
+                        void handleSaveModerationRss(next);
                       }}
                     />
                     <span className="font-semibold">Включить RSS</span>
                   </label>
                   <button
                     type="button"
-                    disabled={isTestingBecRss}
-                    onClick={() => void handleTestBecRss()}
+                    disabled={isTestingModerationRss}
+                    onClick={() => void handleTestModerationRss()}
                     className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isTestingBecRss ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`w-3.5 h-3.5 ${isTestingModerationRss ? 'animate-spin' : ''}`} />
                     <span>Проверить ленту</span>
                   </button>
                   <button
                     type="button"
-                    disabled={isSavingBecRss}
-                    onClick={() => void handleSaveBecRss()}
+                    disabled={isSavingModerationRss}
+                    onClick={() => void handleSaveModerationRss()}
                     className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-bold cursor-pointer disabled:opacity-50"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    <span>{isSavingBecRss ? 'Сохранение...' : 'Сохранить RSS'}</span>
+                    <span>{isSavingModerationRss ? 'Сохранение...' : 'Сохранить RSS'}</span>
                   </button>
                 </div>
               </div>
@@ -23019,8 +23144,8 @@ export default function App() {
                   <label className="block text-[11px] text-slate-400 mb-1">URL RSS / Atom ленты</label>
                   <input
                     type="url"
-                    value={becRssConfig.feedUrl}
-                    onChange={e => setBecRssConfig(prev => ({ ...prev, feedUrl: e.target.value }))}
+                    value={moderationRssConfig.feedUrl}
+                    onChange={e => setModerationRssConfig(prev => ({ ...prev, feedUrl: e.target.value }))}
                     placeholder="https://example.com/news.rss"
                     className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white font-mono focus:outline-none focus:border-amber-500"
                   />
@@ -23029,8 +23154,8 @@ export default function App() {
                   <label className="block text-[11px] text-slate-400 mb-1">Префикс в чате</label>
                   <input
                     type="text"
-                    value={becRssConfig.prefix}
-                    onChange={e => setBecRssConfig(prev => ({ ...prev, prefix: e.target.value }))}
+                    value={moderationRssConfig.prefix}
+                    onChange={e => setModerationRssConfig(prev => ({ ...prev, prefix: e.target.value }))}
                     placeholder="[НОВОСТИ]"
                     className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-white focus:outline-none focus:border-amber-500"
                   />
@@ -23041,9 +23166,9 @@ export default function App() {
                     type="number"
                     min={1}
                     max={1440}
-                    value={becRssConfig.intervalMinutes}
+                    value={moderationRssConfig.intervalMinutes}
                     onChange={e =>
-                      setBecRssConfig(prev => ({
+                      setModerationRssConfig(prev => ({
                         ...prev,
                         intervalMinutes: Math.max(1, Number(e.target.value) || 15),
                       }))
@@ -32514,7 +32639,7 @@ function createWindow() {
                 </div>
               )}
 
-              {/* BEC Extended Scheduler Options */}
+              {/* BattlEye Extended Scheduler Options */}
               <div className="space-y-3 bg-slate-950/80 border border-amber-500/30 rounded-2xl p-3.5">
                 <div className="text-[11px] font-bold text-amber-300 uppercase tracking-wider">
                   Параметры планировщика сервера
@@ -32525,11 +32650,11 @@ function createWindow() {
                     <label className="block text-[11px] text-slate-400 mb-1">Исполнитель задачи</label>
                     <select
                       value={taskExecutionMode}
-                      onChange={e => setTaskExecutionMode(e.target.value as 'server_bec' | 'client_leader')}
+                      onChange={e => setTaskExecutionMode(e.target.value as 'server_engine' | 'client_leader')}
                       className="w-full bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-2 text-white text-xs"
                     >
                       <option value="client_leader">Сервер / RCON Бот (Ведущий + резерв 5 мин)</option>
-                      <option value="server_bec">Совместимый режим (Сервер 24/7 + Бот-ведущий)</option>
+                      <option value="server_engine">Совместимый режим (Сервер 24/7 + Бот-ведущий)</option>
                     </select>
                   </div>
                   <div>

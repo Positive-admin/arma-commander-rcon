@@ -6,7 +6,7 @@ mod scheduler;
 mod state;
 mod updates;
 
-use arma_bec_core::{BecProfile, BecRuntimeEngine};
+use arma_moderation_core::{ModerationProfile, ModerationRuntimeEngine};
 use auth::{
     extract_token_from_headers, hash_password_scrypt, issue_session_token, require_admin,
     verify_password_against_stored, verify_session_token,
@@ -248,14 +248,14 @@ async fn update_server_config_handler(
             if let Ok(admins) = load_admins_from_sql(&pool).await {
                 *state.cached_admins.write().await = admins;
             }
-            if let Some(bec_val) = load_kv_json(&pool, "bec_moderation_config").await {
-                let raw_p = bec_val
+            if let Some(mod_val) = load_kv_json(&pool, "battleye_moderation_config").await {
+                let raw_p = mod_val
                     .get("profiles")
-                    .or_else(|| bec_val.pointer("/config/profiles"))
+                    .or_else(|| mod_val.pointer("/config/profiles"))
                     .cloned()
-                    .unwrap_or(bec_val);
-                if let Ok(parsed) = serde_json::from_value::<HashMap<String, BecProfile>>(raw_p) {
-                    *state.bec_profiles.write().await = parsed;
+                    .unwrap_or(mod_val);
+                if let Ok(parsed) = serde_json::from_value::<HashMap<String, ModerationProfile>>(raw_p) {
+                    *state.moderation_profiles.write().await = parsed;
                 }
             }
             *state.db_pool.write().await = Some(pool);
@@ -1169,15 +1169,15 @@ async fn rcon_broadcast_event_handler(
 }
 
 // ============================================================================
-// BEC MODERATION, AUDIT LOGS & CHAT VISIBILITY FILTER
+// BattlEye MODERATION, AUDIT LOGS & CHAT VISIBILITY FILTER
 // ============================================================================
 
-async fn get_bec_config_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn get_moderation_config_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err((c, m)) = require_admin(&state, &headers, None).await {
         return (c, Json(json!({ "success": false, "error": m }))).into_response();
     }
-    let profiles = state.bec_profiles.read().await.clone();
-    let audit_logs = state.bec_engine.read().await.audit_logs();
+    let profiles = state.moderation_profiles.read().await.clone();
+    let audit_logs = state.moderation_engine.read().await.audit_logs();
     Json(json!({
         "success": true,
         "config": { "profiles": profiles },
@@ -1187,7 +1187,7 @@ async fn get_bec_config_handler(State(state): State<AppState>, headers: HeaderMa
     .into_response()
 }
 
-async fn update_bec_config_handler(
+async fn update_moderation_config_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -1198,30 +1198,30 @@ async fn update_bec_config_handler(
     let raw_profiles = body.get("profiles").cloned().unwrap_or_else(|| {
         body.pointer("/config/profiles").cloned().unwrap_or(body.clone())
     });
-    if let Ok(parsed) = serde_json::from_value::<HashMap<String, BecProfile>>(raw_profiles.clone()) {
-        *state.bec_profiles.write().await = parsed;
+    if let Ok(parsed) = serde_json::from_value::<HashMap<String, ModerationProfile>>(raw_profiles.clone()) {
+        *state.moderation_profiles.write().await = parsed;
     }
     if let Some(pool) = state.db_pool.read().await.clone() {
-        let _ = save_kv_json(&pool, "bec_moderation_config", &body).await;
+        let _ = save_kv_json(&pool, "battleye_moderation_config", &body).await;
     }
     state
-        .broadcast_event("bec:config_updated", json!({ "config": body }), json!({}))
+        .broadcast_event("moderation:config_updated", json!({ "config": body }), json!({}))
         .await;
     Json(json!({ "success": true })).into_response()
 }
 
-async fn clear_bec_audit_logs_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn clear_moderation_audit_logs_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err((c, m)) = require_admin(&state, &headers, None).await {
         return (c, Json(json!({ "success": false, "error": m }))).into_response();
     }
-    state.bec_engine.write().await.clear_audit_logs();
+    state.moderation_engine.write().await.clear_audit_logs();
     state
-        .broadcast_event("bec:audit_cleared", json!({}), json!({}))
+        .broadcast_event("moderation:audit_cleared", json!({}), json!({}))
         .await;
     Json(json!({ "success": true })).into_response()
 }
 
-async fn bec_test_rss_handler(
+async fn moderation_test_rss_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -1421,7 +1421,7 @@ pub async fn run_server_with_shutdown(
 
     let mut initial_pool = None;
     let mut initial_admins = Vec::new();
-    let mut initial_bec_profiles: HashMap<String, BecProfile> = HashMap::new();
+    let mut initial_moderation_profiles: HashMap<String, ModerationProfile> = HashMap::new();
     let mut initial_err = None;
 
     if let Ok(dsn) = std::env::var("DATABASE_URL") {
@@ -1434,14 +1434,14 @@ pub async fn run_server_with_shutdown(
                 Ok(pool) => {
                     let _ = db::ensure_mariadb_schema(&pool).await;
                     initial_admins = load_admins_from_sql(&pool).await.unwrap_or_default();
-                    if let Some(bec_val) = load_kv_json(&pool, "bec_moderation_config").await {
-                        let raw_p = bec_val
+                    if let Some(mod_val) = load_kv_json(&pool, "battleye_moderation_config").await {
+                        let raw_p = mod_val
                             .get("profiles")
-                            .or_else(|| bec_val.pointer("/config/profiles"))
+                            .or_else(|| mod_val.pointer("/config/profiles"))
                             .cloned()
-                            .unwrap_or(bec_val);
+                            .unwrap_or(mod_val);
                         if let Ok(parsed) = serde_json::from_value(raw_p) {
-                            initial_bec_profiles = parsed;
+                            initial_moderation_profiles = parsed;
                         }
                     }
                     initial_pool = Some(pool);
@@ -1459,14 +1459,14 @@ pub async fn run_server_with_shutdown(
         match connect_mysql_pool(&sql_cfg).await {
             Ok(pool) => {
                 initial_admins = load_admins_from_sql(&pool).await.unwrap_or_default();
-                if let Some(bec_val) = load_kv_json(&pool, "bec_moderation_config").await {
-                    let raw_p = bec_val
+                if let Some(mod_val) = load_kv_json(&pool, "battleye_moderation_config").await {
+                    let raw_p = mod_val
                         .get("profiles")
-                        .or_else(|| bec_val.pointer("/config/profiles"))
+                        .or_else(|| mod_val.pointer("/config/profiles"))
                         .cloned()
-                        .unwrap_or(bec_val);
+                        .unwrap_or(mod_val);
                     if let Ok(parsed) = serde_json::from_value(raw_p) {
-                        initial_bec_profiles = parsed;
+                        initial_moderation_profiles = parsed;
                     }
                 }
                 initial_pool = Some(pool);
@@ -1500,8 +1500,8 @@ pub async fn run_server_with_shutdown(
         db_pool: Arc::new(RwLock::new(initial_pool)),
         last_mysql_error: Arc::new(RwLock::new(initial_err)),
         cached_admins: Arc::new(RwLock::new(initial_admins)),
-        bec_profiles: Arc::new(RwLock::new(initial_bec_profiles)),
-        bec_engine: Arc::new(RwLock::new(BecRuntimeEngine::default())),
+        moderation_profiles: Arc::new(RwLock::new(initial_moderation_profiles)),
+        moderation_engine: Arc::new(RwLock::new(ModerationRuntimeEngine::default())),
         persistent_rcon: Arc::new(RwLock::new(HashMap::new())),
         live_sessions: Arc::new(RwLock::new(HashMap::new())),
         recent_events: Arc::new(RwLock::new(VecDeque::with_capacity(200))),
@@ -1520,7 +1520,7 @@ pub async fn run_server_with_shutdown(
         sse_tx,
     };
 
-    // Start 24/7 persistent RCON/A2S/BEC poller + server-side scheduled tasks runner
+    // Start 24/7 persistent RCON/A2S/Moderation poller + server-side scheduled tasks runner
     rcon_manager::spawn_background_poller(state.clone());
     scheduler::spawn_scheduled_tasks_runner(state.clone());
 
@@ -1576,9 +1576,9 @@ pub async fn run_server_with_shutdown(
         .route("/api/rcon/command", post(rcon_command_handler))
         .route("/api/rcon/peek-events", get(rcon_peek_events_handler).post(rcon_peek_events_handler))
         .route("/api/rcon/broadcast-event", post(rcon_broadcast_event_handler))
-        .route("/api/bec/config", get(get_bec_config_handler).post(update_bec_config_handler))
-        .route("/api/bec/audit-logs/clear", post(clear_bec_audit_logs_handler))
-        .route("/api/bec/test-rss", post(bec_test_rss_handler))
+        .route("/api/moderation/config", get(get_moderation_config_handler).post(update_moderation_config_handler))
+        .route("/api/moderation/audit-logs/clear", post(clear_moderation_audit_logs_handler))
+        .route("/api/moderation/test-rss", post(moderation_test_rss_handler))
         .route(
             "/api/chat-visibility-filter",
             get(get_chat_visibility_filter_handler).put(save_chat_visibility_filter_handler),

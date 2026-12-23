@@ -14,7 +14,7 @@ name = "arma-commander-server"
 path = "src/main.rs"
 
 [dependencies]
-arma-bec-core = { path = "../crates/arma-bec-core" }
+arma-moderation-core = { path = "../crates/arma-moderation-core" }
 arma-rcon-core = { path = "../crates/arma-rcon-core" }
 axum = { version = "0.8", features = ["json", "macros", "ws"] }
 base64 = "0.22"

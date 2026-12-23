@@ -23,19 +23,19 @@ import type { AdminAccount, ArmaServer } from '../types/arma';
 import { formatMoscowDateTime } from '../utils/moscowTime';
 import { getActiveAdminAuthHeaders } from '../services/clientServerConfig';
 import {
-  createDefaultBecConfig,
-  createDefaultBecProfile,
-  type BecAdminLevel,
-  type BecAuditEntry,
-  type BecBadWordRule,
-  type BecChatCommandRule,
-  type BecCommandActionType,
-  type BecConfig,
-  type BecMatchType,
-  type BecProfileConfig,
+  createDefaultModerationConfig,
+  createDefaultModerationProfile,
+  type ModerationAdminLevel,
+  type ModerationAuditEntry,
+  type ModerationBadWordRule,
+  type ModerationChatCommandRule,
+  type ModerationCommandActionType,
+  type ModerationConfig,
+  type ModerationMatchType,
+  type ModerationProfileConfig,
 } from '../types/serverModeration';
 
-export interface BecModerationWorkspaceProps {
+export interface ModerationModerationWorkspaceProps {
   apiBaseUrl: string;
   servers: ArmaServer[];
   currentServer?: ArmaServer;
@@ -46,7 +46,7 @@ export interface BecModerationWorkspaceProps {
   children: React.ReactNode;
 }
 
-type BecSubTabId =
+type ModerationSubTabId =
   | 'nicks'
   | 'chat_flood'
   | 'access_slots'
@@ -61,7 +61,7 @@ const ADMIN_LEVEL_LABELS: Record<number, string> = {
   99: '99 — Все игроки',
 };
 
-export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = ({
+export const ServerModerationWorkspace: React.FC<ModerationModerationWorkspaceProps> = ({
   apiBaseUrl,
   servers,
   currentServer,
@@ -69,25 +69,25 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
   onShowToast,
   children,
 }) => {
-  const [subTab, setSubTab] = useState<BecSubTabId>('nicks');
-  const STORAGE_KEY = 'arma_bec_config_draft_v1';
+  const [subTab, setSubTab] = useState<ModerationSubTabId>('nicks');
+  const STORAGE_KEY = 'arma_moderation_config_draft_v1';
 
-  const [config, setConfig] = useState<BecConfig>(() => {
+  const [config, setConfig] = useState<ModerationConfig>(() => {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.removeItem(STORAGE_KEY);
       }
     } catch {}
-    return createDefaultBecConfig();
+    return createDefaultModerationConfig();
   });
-  const [auditLogs, setAuditLogs] = useState<BecAuditEntry[]>([]);
+  const [auditLogs, setAuditLogs] = useState<ModerationAuditEntry[]>([]);
   const [selectedScope, setSelectedScope] = useState<'global' | string>('global');
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
   // BadWords input states
   const [newWordPattern, setNewWordPattern] = useState('');
-  const [newWordMatchType, setNewWordMatchType] = useState<BecMatchType>('contains');
+  const [newWordMatchType, setNewWordMatchType] = useState<ModerationMatchType>('contains');
   const [newWordNote, setNewWordNote] = useState('');
   const [bulkBadWordsText, setBulkBadWordsText] = useState('');
   const [showBulkBadWords, setShowBulkBadWords] = useState(false);
@@ -101,9 +101,9 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
   // Custom Command & Admin GUID override inputs
   const [newCmdName, setNewCmdName] = useState('');
   const [newCmdDesc, setNewCmdDesc] = useState('');
-  const [newCmdAction, setNewCmdAction] = useState<BecCommandActionType>('reply_text');
+  const [newCmdAction, setNewCmdAction] = useState<ModerationCommandActionType>('reply_text');
   const [newCmdTemplate, setNewCmdTemplate] = useState('');
-  const [newCmdLevel, setNewCmdLevel] = useState<BecAdminLevel>(99);
+  const [newCmdLevel, setNewCmdLevel] = useState<ModerationAdminLevel>(99);
   const [testCmdInput, setTestCmdInput] = useState('!uptime');
   const [testCmdResult, setTestCmdResult] = useState<string | null>(null);
 
@@ -121,7 +121,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
   const isDirtyRef = useRef(false);
   const saveSeqRef = useRef(0);
   const lastLocalSaveTsRef = useRef(0);
-  const latestConfigRef = useRef<BecConfig>(config);
+  const latestConfigRef = useRef<ModerationConfig>(config);
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -131,39 +131,39 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
   // Real-time synchronization across ALL connected admin clients when any admin updates moderation settings or audit logs
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const onBecRealtime = (ev: Event) => {
+    const onModerationRealtime = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
       if (!detail || typeof detail !== 'object') return;
-      if (detail.type === 'bec:config_updated' && detail.data?.config) {
+      if (detail.type === 'moderation:config_updated' && detail.data?.config) {
         // Never overwrite active unsaved local edits or echo from our own save within the last 1.2s
         if (isDirtyRef.current || Date.now() - lastLocalSaveTsRef.current < 1200) return;
-        const merged = createDefaultBecConfig(detail.data.config);
+        const merged = createDefaultModerationConfig(detail.data.config);
         setConfig(merged);
         latestConfigRef.current = merged;
-      } else if (detail.type === 'bec:audit_entry' && detail.data) {
-        const entry = detail.data as BecAuditEntry;
+      } else if (detail.type === 'moderation:audit_entry' && detail.data) {
+        const entry = detail.data as ModerationAuditEntry;
         setAuditLogs((prev) => {
           if (prev.some((x) => x.id === entry.id)) return prev;
           return [entry, ...prev].slice(0, 300);
         });
-      } else if (detail.type === 'bec:audit_cleared') {
+      } else if (detail.type === 'moderation:audit_cleared') {
         setAuditLogs([]);
       }
     };
-    window.addEventListener('arma:bec_realtime', onBecRealtime);
-    return () => window.removeEventListener('arma:bec_realtime', onBecRealtime);
+    window.addEventListener('arma:moderation_realtime', onModerationRealtime);
+    return () => window.removeEventListener('arma:moderation_realtime', onModerationRealtime);
   }, []);
 
-  const fetchBecData = useCallback(async (force = false) => {
+  const fetchModerationData = useCallback(async (force = false) => {
     setIsLoading(true);
     try {
-      const resp = await fetch(`${apiBaseUrl}/api/bec/config`, {
+      const resp = await fetch(`${apiBaseUrl}/api/moderation/config`, {
         headers: getActiveAdminAuthHeaders(),
       });
       if (!resp.ok) return;
       const json = await resp.json();
       if (json?.success && json?.config && (force || !isDirtyRef.current)) {
-        const merged = createDefaultBecConfig(json.config);
+        const merged = createDefaultModerationConfig(json.config);
         setConfig(merged);
         latestConfigRef.current = merged;
         if (force) isDirtyRef.current = false;
@@ -179,16 +179,16 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
   }, [apiBaseUrl]);
 
   useEffect(() => {
-    void fetchBecData(true);
-  }, [fetchBecData]);
+    void fetchModerationData(true);
+  }, [fetchModerationData]);
 
   // Активный профиль (глобальный или оверрайд для конкретного сервера)
   const buildMergedProfile = useCallback(
-    (cfg: BecConfig, scope: string): BecProfileConfig => {
+    (cfg: ModerationConfig, scope: string): ModerationProfileConfig => {
       if (scope === 'global') return cfg.global;
       const ov = cfg.perServerOverrides?.[scope];
       if (!ov) return cfg.global;
-      return createDefaultBecProfile({
+      return createDefaultModerationProfile({
         ...cfg.global,
         ...ov,
         nickValidation: { ...cfg.global.nickValidation, ...(ov.nickValidation || {}) },
@@ -209,18 +209,18 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
     []
   );
 
-  const activeProfile: BecProfileConfig = useMemo(
+  const activeProfile: ModerationProfileConfig = useMemo(
     () => buildMergedProfile(config, selectedScope),
     [config, selectedScope, buildMergedProfile]
   );
 
-  const persistBecConfigToServer = useCallback(
-    async (payloadCfg: BecConfig, silent = false) => {
+  const persistModerationConfigToServer = useCallback(
+    async (payloadCfg: ModerationConfig, silent = false) => {
       const seq = ++saveSeqRef.current;
       lastLocalSaveTsRef.current = Date.now();
       if (!silent) setIsSaving(true);
       try {
-        const resp = await fetch(`${apiBaseUrl}/api/bec/config`, {
+        const resp = await fetch(`${apiBaseUrl}/api/moderation/config`, {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -237,7 +237,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
             isDirtyRef.current = false;
             lastLocalSaveTsRef.current = Date.now();
             if (json.config) {
-              const merged = createDefaultBecConfig(json.config);
+              const merged = createDefaultModerationConfig(json.config);
               setConfig(merged);
               latestConfigRef.current = merged;
             }
@@ -272,7 +272,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
         autoSaveTimerRef.current = null;
         if (isDirtyRef.current) {
           try {
-            void fetch(`${apiBaseUrl}/api/bec/config`, {
+            void fetch(`${apiBaseUrl}/api/moderation/config`, {
               method: 'PUT',
               keepalive: true,
               headers: {
@@ -290,7 +290,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
     };
   }, [apiBaseUrl, currentUser]);
 
-  const updateActiveProfile = (updater: (prev: BecProfileConfig) => BecProfileConfig) => {
+  const updateActiveProfile = (updater: (prev: ModerationProfileConfig) => ModerationProfileConfig) => {
     isDirtyRef.current = true;
     setConfig((prev) => {
       const next = selectedScope === 'global'
@@ -315,35 +315,35 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
       }
       autoSaveTimerRef.current = setTimeout(() => {
         autoSaveTimerRef.current = null;
-        void persistBecConfigToServer(latestConfigRef.current, true);
+        void persistModerationConfigToServer(latestConfigRef.current, true);
       }, 350);
       return next;
     });
   };
 
-  const handleSaveBecConfig = async (overrideCfg?: BecConfig) => {
+  const handleSaveModerationConfig = async (overrideCfg?: ModerationConfig) => {
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
     }
     const payloadCfg = overrideCfg || latestConfigRef.current;
-    await persistBecConfigToServer(payloadCfg, false);
+    await persistModerationConfigToServer(payloadCfg, false);
   };
 
   const handleClearServerOverride = async () => {
     if (selectedScope === 'global') return;
     const nextOverrides = { ...(config.perServerOverrides || {}) };
     delete nextOverrides[selectedScope];
-    const nextCfg: BecConfig = { ...config, perServerOverrides: nextOverrides };
+    const nextCfg: ModerationConfig = { ...config, perServerOverrides: nextOverrides };
     isDirtyRef.current = false;
     setConfig(nextCfg);
-    await handleSaveBecConfig(nextCfg);
+    await handleSaveModerationConfig(nextCfg);
   };
 
   const handleAddBadWord = () => {
     const pat = newWordPattern.trim();
     if (!pat) return;
-    const rule: BecBadWordRule = {
+    const rule: ModerationBadWordRule = {
       id: `bw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       pattern: pat,
       matchType: newWordMatchType,
@@ -367,7 +367,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
     const existingSet = new Set(
       activeProfile.badWords.rules.map((r) => r.pattern.toLowerCase())
     );
-    const added: BecBadWordRule[] = [];
+    const added: ModerationBadWordRule[] = [];
     for (const word of lines) {
       if (existingSet.has(word.toLowerCase())) continue;
       existingSet.add(word.toLowerCase());
@@ -450,7 +450,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
     const rawCmd = newCmdName.trim();
     if (!rawCmd) return;
     const normalized = rawCmd.startsWith('!') ? rawCmd : `!${rawCmd}`;
-    const cmd: BecChatCommandRule = {
+    const cmd: ModerationChatCommandRule = {
       id: `cmd-${Date.now()}`,
       command: normalized.toLowerCase(),
       aliases: [],
@@ -475,7 +475,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
     if (!testCmdInput.trim()) return;
     setTestCmdResult(null);
     try {
-      const resp = await fetch(`${apiBaseUrl}/api/bec/execute-command-test`, {
+      const resp = await fetch(`${apiBaseUrl}/api/moderation/execute-command-test`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -491,7 +491,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
       const json = await resp.json();
       setTestCmdResult(json?.message || 'Выполнено.');
       if (Array.isArray(json?.auditLogs)) {
-        await fetchBecData();
+        await fetchModerationData();
       }
     } catch (err: any) {
       setTestCmdResult(err instanceof Error ? err.message : 'Ошибка теста команды.');
@@ -503,7 +503,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
     try {
       const targetSrvId =
         selectedScope !== 'global' ? selectedScope : currentServer?.id || '';
-      const resp = await fetch(`${apiBaseUrl}/api/bec/export-native`, {
+      const resp = await fetch(`${apiBaseUrl}/api/moderation/export-native`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -551,7 +551,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
 
   return (
     <div className="space-y-5">
-      {/* Верхняя панель статуса серверного движка BEC */}
+      {/* Верхняя панель статуса серверного движка BattlEye */}
       <div className="bg-slate-900/95 border border-amber-500/30 rounded-2xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4 shadow-lg">
         <div className="flex items-start space-x-3">
           <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center shrink-0">
@@ -619,7 +619,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
           <button
             type="button"
             disabled={isLoading}
-            onClick={() => void fetchBecData()}
+            onClick={() => void fetchModerationData()}
             className="p-2 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-300 cursor-pointer"
             title="Обновить состояние модерации с сервера"
           >
@@ -629,7 +629,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
           <button
             type="button"
             disabled={isSaving}
-            onClick={() => void handleSaveBecConfig()}
+            onClick={() => void handleSaveModerationConfig()}
             className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs cursor-pointer shadow-lg shadow-amber-500/20 disabled:opacity-50"
           >
             {isSaving ? (
@@ -642,7 +642,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
         </div>
       </div>
 
-      {/* Внутренние подвкладки BEC */}
+      {/* Внутренние подвкладки BattlEye */}
       <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
         {(
           [
@@ -1080,7 +1080,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
                 />
                 <select
                   value={newWordMatchType}
-                  onChange={(e) => setNewWordMatchType(e.target.value as BecMatchType)}
+                  onChange={(e) => setNewWordMatchType(e.target.value as ModerationMatchType)}
                   className="md:col-span-2 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
                 >
                   <option value="contains">Содержит</option>
@@ -1785,7 +1785,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
                               ...p,
                               commands: p.commands.map((x) =>
                                 x.id === cmd.id
-                                  ? { ...x, minLevel: Number(e.target.value) as BecAdminLevel }
+                                  ? { ...x, minLevel: Number(e.target.value) as ModerationAdminLevel }
                                   : x
                               ),
                             }))
@@ -1834,7 +1834,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
               />
               <select
                 value={newCmdAction}
-                onChange={(e) => setNewCmdAction(e.target.value as BecCommandActionType)}
+                onChange={(e) => setNewCmdAction(e.target.value as ModerationCommandActionType)}
                 className="md:col-span-2 px-2 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
               >
                 <option value="reply_text">Ответ в чат</option>
@@ -1853,7 +1853,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
               />
               <select
                 value={newCmdLevel}
-                onChange={(e) => setNewCmdLevel(Number(e.target.value) as BecAdminLevel)}
+                onChange={(e) => setNewCmdLevel(Number(e.target.value) as ModerationAdminLevel)}
                 className="md:col-span-2 px-2 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
               >
                 {Object.entries(ADMIN_LEVEL_LABELS).map(([lvl, label]) => (
@@ -1961,7 +1961,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
         </div>
       )}
 
-      {/* ПОДВКЛАДКА 5: ЖУРНАЛ BEC, ЛОГИ КАНАЛОВ И ЭКСПОРТ XML/CFG */}
+      {/* ПОДВКЛАДКА 5: ЖУРНАЛ BattlEye, ЛОГИ КАНАЛОВ И ЭКСПОРТ XML/CFG */}
       {subTab === 'audit_export' && (
         <div className="space-y-5">
           {/* Экспорт нативных файлов Config.cfg / Admins.xml / Commands.xml / Scheduler.xml */}
@@ -2046,7 +2046,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
             )}
           </div>
 
-          {/* Живой журнал событий модерации BEC */}
+          {/* Живой журнал событий модерации BattlEye */}
           <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center space-x-2">
@@ -2084,7 +2084,7 @@ export const ServerModerationWorkspace: React.FC<BecModerationWorkspaceProps> = 
                 <button
                   type="button"
                   onClick={async () => {
-                    const resp = await fetch(`${apiBaseUrl}/api/bec/audit-logs/clear`, {
+                    const resp = await fetch(`${apiBaseUrl}/api/moderation/audit-logs/clear`, {
                       method: 'POST',
                       headers: getActiveAdminAuthHeaders(),
                     });

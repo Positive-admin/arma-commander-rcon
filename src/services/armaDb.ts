@@ -308,7 +308,7 @@ const OPERATIONAL_STORAGE_KEYS_TO_PURGE = [
   'arma_commander_cluster_pool_v1',
   'arma_commander_auto_failback_v1',
   'arma_active_admin_auth_v1',
-  'arma_bec_config_draft_v1',
+  'arma_moderation_config_draft_v1',
 ];
 
 export function purgeOperationalClientStorage(): void {

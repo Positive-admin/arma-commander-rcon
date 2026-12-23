@@ -5,10 +5,15 @@ use autostart::LaunchSettingsState;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Manager, State};
 use updater::{UpdateCheckResult, UpdateManifest};
+
+#[cfg(desktop)]
+use tauri::menu::{Menu, MenuItem};
+#[cfg(desktop)]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(desktop)]
+use tauri::WindowEvent;
 
 struct AppRuntimeState {
     minimize_to_tray: Mutex<bool>,
@@ -42,7 +47,7 @@ impl Default for AppRuntimeState {
 fn config_dir(app: &AppHandle) -> PathBuf {
     app.path()
         .app_config_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("arma-commander-2"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("arma-commander"))
 }
 
 #[tauri::command]
@@ -52,13 +57,25 @@ fn arma_get_app_version(app: AppHandle) -> String {
 
 #[tauri::command]
 fn arma_get_app_mode() -> serde_json::Value {
+    let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
+    let platform = if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(windows) {
+        "win32"
+    } else {
+        std::env::consts::OS
+    };
     serde_json::json!({
         "mode": "client",
         "serverPort": serde_json::Value::Null,
         "bindError": "",
         "directSqlAllowed": false,
         "directRconAllowed": false,
-        "runtime": "tauri-rust-v2"
+        "isMobile": is_mobile,
+        "platform": platform,
+        "runtime": if is_mobile { "tauri-rust-android" } else { "tauri-rust-desktop" }
     })
 }
 
@@ -86,9 +103,11 @@ fn arma_set_minimize_to_tray(
 
 #[tauri::command]
 fn arma_hide_to_tray_now(app: AppHandle) -> serde_json::Value {
+    #[cfg(desktop)]
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
+    let _ = app;
     serde_json::json!({ "success": true })
 }
 
@@ -163,13 +182,14 @@ fn arma_update_user_role(state: State<'_, AppRuntimeState>, new_role: String) ->
 
 #[tauri::command]
 fn arma_get_updater_capabilities() -> serde_json::Value {
+    let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
     serde_json::json!({
-        "supported": true,
+        "supported": !is_mobile,
         "differential": false,
-        "nativeRustUpdater": true,
+        "nativeRustUpdater": !is_mobile,
         "supportsSelfHostedFeed": true,
-        "channel": "latest",
-        "reason": ""
+        "channel": if is_mobile { "android" } else { "latest" },
+        "reason": if is_mobile { "Скачайте свежий APK со страницы релиза или /api/updates" } else { "" }
     })
 }
 
@@ -234,18 +254,26 @@ fn arma_install_update(
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
 ) -> Result<serde_json::Value, String> {
-    let installer = state
-        .downloaded_installer
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .ok_or_else(|| "Файл обновления ещё не загружен".to_string())?;
+    #[cfg(desktop)]
+    {
+        let installer = state
+            .downloaded_installer
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| "Файл обновления ещё не загружен".to_string())?;
 
-    std::process::Command::new(&installer)
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
-    app.exit(0);
-    Ok(serde_json::json!({ "success": true }))
+        std::process::Command::new(&installer)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+        app.exit(0);
+        return Ok(serde_json::json!({ "success": true }));
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state);
+        Err("На Android откройте скачанный .apk файл для установки".into())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -269,9 +297,9 @@ struct NativeHttpResponse {
     body_base64: Option<String>,
 }
 
-/// Native Rust HTTP bridge for Tauri 2 WebView2.
-/// Bypasses browser `Origin: http://tauri.localhost` CORS rejections so Arma Commander 2.0
-/// connects seamlessly to ANY Control Server version (v1.0.0, v1.0.1, v1.0.2, v2.0.0).
+/// Native Rust HTTP bridge for Tauri 2 WebView (Windows & Android).
+/// Bypasses CORS and Android WebView cleartext/mixed-content blocks so the client connects
+/// directly to any Control Server (`http://<ip>:3000` or `https://...`).
 #[tauri::command]
 async fn arma_native_http_fetch(
     state: State<'_, AppRuntimeState>,
@@ -324,14 +352,17 @@ async fn arma_native_http_fetch(
     let mut is_text_like = false;
     for (k, v) in resp.headers() {
         let lower = k.as_str().to_ascii_lowercase();
-        // reqwest already transparently decompresses gzip/deflate; strip encoding & length headers
         if lower == "content-encoding" || lower == "content-length" || lower == "transfer-encoding" {
             continue;
         }
         if let Ok(val_str) = v.to_str() {
             if lower == "content-type" {
                 let ct = val_str.to_ascii_lowercase();
-                if ct.contains("json") || ct.contains("text/") || ct.contains("javascript") || ct.contains("xml") {
+                if ct.contains("json")
+                    || ct.contains("text/")
+                    || ct.contains("javascript")
+                    || ct.contains("xml")
+                {
                     is_text_like = true;
                 }
             }
@@ -385,7 +416,15 @@ fn arma_open_external_url(app: AppHandle, url: String) -> serde_json::Value {
 
 #[tauri::command]
 fn arma_restart_app(app: AppHandle) -> serde_json::Value {
-    app.restart();
+    #[cfg(desktop)]
+    {
+        app.restart();
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        serde_json::json!({ "success": true })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -428,94 +467,109 @@ fn arma_rcon_peek_events() -> serde_json::Value {
     })
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(desktop)]
     let start_minimized_arg = std::env::args().any(|a| a.eq_ignore_ascii_case("--minimized"));
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
+
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.set_focus();
             }
-        }))
-        .manage(AppRuntimeState::default())
-        .setup(move |app| {
-            let handle = app.handle().clone();
-            let saved = autostart::get_launch_settings(&config_dir(&handle));
-            if let Ok(mut guard) = app.state::<AppRuntimeState>().minimize_to_tray.lock() {
-                *guard = saved.minimize_to_tray;
-            }
+        }));
+    }
 
-            // Build native system tray
-            let show_item = MenuItem::with_id(app, "show", "Открыть Arma Commander", true, None::<&str>)?;
-            let hide_item = MenuItem::with_id(app, "hide", "Свернуть в трей", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Выйти полностью", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &hide_item, &quit_item])?;
+    builder = builder.manage(AppRuntimeState::default());
 
-            let _tray = TrayIconBuilder::with_id("main-tray")
-                .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("Arma Commander")
-                .menu(&menu)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
-                    }
-                    "hide" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.hide();
-                        }
-                    }
-                    "quit" => {
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                        }
-                    }
-                })
-                .build(app)?;
-
-            if start_minimized_arg {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
+    #[cfg(desktop)]
+    {
+        builder = builder
+            .setup(move |app| {
+                let handle = app.handle().clone();
+                let saved = autostart::get_launch_settings(&config_dir(&handle));
+                if let Ok(mut guard) = app.state::<AppRuntimeState>().minimize_to_tray.lock() {
+                    *guard = saved.minimize_to_tray;
                 }
-            }
 
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                let hide_instead = app
-                    .state::<AppRuntimeState>()
-                    .minimize_to_tray
-                    .lock()
-                    .map(|g| *g)
-                    .unwrap_or(false);
-                if hide_instead {
-                    api.prevent_close();
-                    let _ = window.hide();
+                let show_item =
+                    MenuItem::with_id(app, "show", "Открыть Arma Commander", true, None::<&str>)?;
+                let hide_item =
+                    MenuItem::with_id(app, "hide", "Свернуть в трей", true, None::<&str>)?;
+                let quit_item =
+                    MenuItem::with_id(app, "quit", "Выйти полностью", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &hide_item, &quit_item])?;
+
+                let _tray = TrayIconBuilder::with_id("main-tray")
+                    .icon(app.default_window_icon().unwrap().clone())
+                    .tooltip("Arma Commander")
+                    .menu(&menu)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.unminimize();
+                                let _ = win.set_focus();
+                            }
+                        }
+                        "hide" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.hide();
+                            }
+                        }
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.unminimize();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    })
+                    .build(app)?;
+
+                if start_minimized_arg {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
                 }
-            }
-        })
+
+                Ok(())
+            })
+            .on_window_event(|window, event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let app = window.app_handle();
+                    let hide_instead = app
+                        .state::<AppRuntimeState>()
+                        .minimize_to_tray
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(false);
+                    if hide_instead {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            });
+    }
+
+    builder
         .invoke_handler(tauri::generate_handler![
             arma_get_app_version,
             arma_get_app_mode,
@@ -542,5 +596,5 @@ pub fn run() {
             arma_rcon_peek_events,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Arma Commander 2.0");
+        .expect("error while running Arma Commander");
 }

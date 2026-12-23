@@ -28,16 +28,10 @@
   "exclude": [
     "dist",
     "target",
+    "GitHub",
     "src-tauri",
+    "src-tauri-server",
     "server-rs",
-    "crates",
-    "src/routes",
-    "src/server",
-    "src/main",
-    "src/services/automationScheduler.ts",
-    "src/services/nodeAgent.ts",
-    "src/services/nodeOrchestrator.ts",
-    "src/services/serverModerationEngine.ts",
-    "src/services/steamUpdateChecker.ts"
+    "crates"
   ]
 }

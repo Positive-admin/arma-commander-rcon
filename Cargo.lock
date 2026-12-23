@@ -54,14 +54,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "arma-bec-core"
-version = "1.0.0"
-dependencies = [
- "chrono",
- "serde",
-]
-
-[[package]]
 name = "arma-commander-client"
 version = "1.0.0"
 dependencies = [
@@ -85,7 +77,7 @@ dependencies = [
 name = "arma-commander-server"
 version = "1.0.0"
 dependencies = [
- "arma-bec-core",
+ "arma-moderation-core",
  "arma-rcon-core",
  "axum",
  "base64 0.22.1",
@@ -127,6 +119,14 @@ dependencies = [
  "tokio",
  "windows-sys 0.59.0",
  "winreg 0.55.0",
+]
+
+[[package]]
+name = "arma-moderation-core"
+version = "1.0.0"
+dependencies = [
+ "chrono",
+ "serde",
 ]
 
 [[package]]

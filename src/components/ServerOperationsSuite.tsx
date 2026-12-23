@@ -44,9 +44,9 @@ import {
   type FasterServerPreset,
 } from '../types/node-protocol';
 import {
-  createDefaultBecProfile,
+  createDefaultModerationProfile,
   type BeFilterLogFileInfo,
-  type BecTs3Config,
+  type ModerationTs3Config,
 } from '../types/serverModeration';
 import {
   exportArmaLauncherPresetHtml,
@@ -288,7 +288,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
   const [isInspectingWorkshop, setIsInspectingWorkshop] = useState(false);
   const [purgingModId, setPurgingModId] = useState<string | null>(null);
 
-  // === 2.1. BATTLEYE FILTER LOGS (BEC FILTERS VIEWER) ===
+  // === 2.1. BATTLEYE FILTER LOGS (BattlEye FILTERS VIEWER) ===
   const [beFilterFiles, setBeFilterFiles] = useState<BeFilterLogFileInfo[]>([]);
   const [selectedBeFilterPath, setSelectedBeFilterPath] = useState('');
   const [beFilterContent, setBeFilterContent] = useState('');
@@ -297,12 +297,12 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
   const [isLoadingBeFilterFile, setIsLoadingBeFilterFile] = useState(false);
   const [beFilterError, setBeFilterError] = useState<string | null>(null);
 
-  // === 4. AUTOMATION, DIAGNOSTICS, DISCORD & BEC TS3 STATE ===
+  // === 4. AUTOMATION, DIAGNOSTICS, DISCORD & BattlEye TS3 STATE ===
   const [diagnostics, setDiagnostics] = useState<NodeDiagnosticsData | null>(null);
   const [isCheckingDiagnostics, setIsCheckingDiagnostics] = useState(false);
   const [isConfiguringFirewall, setIsConfiguringFirewall] = useState(false);
   const [isTestingDiscord, setIsTestingDiscord] = useState(false);
-  const [ts3Config, setTs3Config] = useState<BecTs3Config>(() => createDefaultBecProfile().ts3);
+  const [ts3Config, setTs3Config] = useState<ModerationTs3Config>(() => createDefaultModerationProfile().ts3);
   const [isSavingTs3, setIsSavingTs3] = useState(false);
   const [isTestingTs3, setIsTestingTs3] = useState(false);
   const [automationFeedback, setAutomationFeedback] = useState<{
@@ -352,13 +352,13 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
 
   const loadTs3Config = useCallback(async () => {
     try {
-      const resp = await fetch(`${apiBaseUrl}/api/bec/config`, {
+      const resp = await fetch(`${apiBaseUrl}/api/moderation/config`, {
         headers: getActiveAdminAuthHeaders(),
       });
       if (!resp.ok) return;
       const json = await resp.json();
       if (json?.success && json?.config?.global?.ts3) {
-        setTs3Config({ ...createDefaultBecProfile().ts3, ...json.config.global.ts3 });
+        setTs3Config({ ...createDefaultModerationProfile().ts3, ...json.config.global.ts3 });
       }
     } catch {
       // ignore offline
@@ -624,7 +624,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
     setBeFilterError(null);
     try {
       const resp = await fetch(
-        `${apiBaseUrl}/api/bec/scan-be-filters/${encodeURIComponent(serverId)}`,
+        `${apiBaseUrl}/api/moderation/scan-be-filters/${encodeURIComponent(serverId)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() },
@@ -656,7 +656,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
     setBeFilterError(null);
     try {
       const resp = await fetch(
-        `${apiBaseUrl}/api/bec/scan-be-filters/${encodeURIComponent(serverId)}`,
+        `${apiBaseUrl}/api/moderation/scan-be-filters/${encodeURIComponent(serverId)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() },
@@ -1112,7 +1112,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
     setIsSavingTs3(true);
     setAutomationFeedback(null);
     try {
-      const resp = await fetch(`${apiBaseUrl}/api/bec/config`, {
+      const resp = await fetch(`${apiBaseUrl}/api/moderation/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() },
         body: JSON.stringify({
@@ -1145,7 +1145,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
     setIsTestingTs3(true);
     setAutomationFeedback(null);
     try {
-      const resp = await fetch(`${apiBaseUrl}/api/bec/test-ts3`, {
+      const resp = await fetch(`${apiBaseUrl}/api/moderation/test-ts3`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() },
         body: JSON.stringify({ ts3: ts3Config }),
@@ -1664,7 +1664,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
           )}
         </div>
 
-        {/* Фильтры и баны BattlEye (scripts.log, remoteexec.log, bans.txt и др. из BEC) */}
+        {/* Фильтры и баны BattlEye (scripts.log, remoteexec.log, bans.txt и др. из BattlEye) */}
         <div className="rounded-xl bg-slate-950 border border-amber-500/30 p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1749,7 +1749,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
   }
 
   // =========================================================================
-  // RENDER MODE 4: AUTOMATION (SCHEDULER, SCRIPTS, BEC, DISCORD, OS DIAGNOSTICS)
+  // RENDER MODE 4: AUTOMATION (SCHEDULER, SCRIPTS, BattlEye, DISCORD, OS DIAGNOSTICS)
   // =========================================================================
   if (mode === 'automation') {
     const updateSched = (patch: Partial<ArmaSchedulerConfig>) => {
@@ -1794,7 +1794,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
           </div>
         )}
 
-        {/* 1. Планировщик рестартов + RCON предупреждения + Хуки + BEC */}
+        {/* 1. Планировщик рестартов + RCON предупреждения + Хуки + BattlEye */}
         <div className="rounded-xl bg-slate-950 border border-amber-500/30 p-3.5 space-y-3">
           <div className="flex items-center justify-between">
             <div className="text-xs font-bold text-white flex items-center space-x-2">
@@ -1926,15 +1926,15 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
             <label className="inline-flex items-center space-x-2 text-xs text-slate-200 cursor-pointer">
               <input
                 type="checkbox"
-                checked={scheduler.becEnabled}
-                onChange={(e) => updateSched({ becEnabled: e.target.checked })}
+                checked={scheduler.autoModEnabled}
+                onChange={(e) => updateSched({ autoModEnabled: e.target.checked })}
               />
               <span>Запускать внешний модуль модерации вместе с сервером</span>
             </label>
             <input
               type="text"
-              value={scheduler.becPath}
-              onChange={(e) => updateSched({ becPath: e.target.value })}
+              value={scheduler.autoModPath}
+              onChange={(e) => updateSched({ autoModPath: e.target.value })}
               placeholder="C:\Arma\ServerModeration\watchdog.exe"
               className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white font-mono"
             />
@@ -2017,7 +2017,7 @@ export const ServerOperationsSuite: React.FC<FasterOperationsSuiteProps> = ({
           </div>
         </div>
 
-        {/* 2.5. TeamSpeak 3 ServerQuery (BEC Ts3) */}
+        {/* 2.5. TeamSpeak 3 ServerQuery (BattlEye Ts3) */}
         <div className="rounded-xl bg-slate-950 border border-cyan-500/30 p-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center space-x-2">

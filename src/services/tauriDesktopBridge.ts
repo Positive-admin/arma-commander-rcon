@@ -206,13 +206,17 @@ export function installTauriDesktopBridge(): void {
   const appVersion =
     typeof __APP_VERSION__ !== 'undefined' ? String(__APP_VERSION__) : '2.0.0';
 
+  const isAndroidUa =
+    typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent || '');
+
   win.electronAPI = {
     isElectron: true,
     isTauriBridge: true,
-    runtime: 'tauri-2-rust',
-    platform: 'win32',
+    isMobile: isAndroidUa,
+    runtime: isAndroidUa ? 'tauri-2-android' : 'tauri-2-rust',
+    platform: isAndroidUa ? 'android' : 'win32',
     version: appVersion,
-    electronVersion: 'Tauri 2 (WebView2 + Rust)',
+    electronVersion: isAndroidUa ? 'Tauri 2 (Android WebView + Rust)' : 'Tauri 2 (WebView2 + Rust)',
 
     getAppVersion: () => invoke<string>('arma_get_app_version'),
     getAppMode: () => invoke('arma_get_app_mode'),

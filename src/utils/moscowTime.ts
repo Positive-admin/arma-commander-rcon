@@ -12,8 +12,8 @@ export interface MoscowDateParts {
   hhmmss: string;
   dateKey: string;
   minuteKey: string;
-  /** 1 = Пн .. 7 = Вс (стандарт BEC Scheduler.xml) */
-  becDay: number;
+  /** 1 = Пн .. 7 = Вс (стандарт Планировщик расписания) */
+  isoWeekday: number;
   totalMinutes: number;
   ms: number;
 }
@@ -61,7 +61,7 @@ const mskPartsFormatter = (() => {
   }
 })();
 
-const WEEKDAY_TO_BEC: Record<string, number> = {
+const WEEKDAY_TO_ISO: Record<string, number> = {
   Mon: 1,
   Tue: 2,
   Wed: 3,
@@ -89,7 +89,7 @@ export function getMoscowParts(input?: Date | number | string | null): MoscowDat
       if (hours === 24) hours = 0;
       const minutes = Number(map.minute);
       const seconds = Number(map.second);
-      const becDay = WEEKDAY_TO_BEC[map.weekday] || (() => {
+      const isoWeekday = WEEKDAY_TO_ISO[map.weekday] || (() => {
         const shifted = new Date(ms + MSK_OFFSET_MS);
         const wd = shifted.getUTCDay();
         return wd === 0 ? 7 : wd;
@@ -117,7 +117,7 @@ export function getMoscowParts(input?: Date | number | string | null): MoscowDat
           hhmmss,
           dateKey,
           minuteKey: `${dateKey}_${hhmm}`,
-          becDay,
+          isoWeekday,
           totalMinutes: hours * 60 + minutes,
           ms,
         };
@@ -135,7 +135,7 @@ export function getMoscowParts(input?: Date | number | string | null): MoscowDat
   const minutes = shifted.getUTCMinutes();
   const seconds = shifted.getUTCSeconds();
   const wd = shifted.getUTCDay();
-  const becDay = wd === 0 ? 7 : wd;
+  const isoWeekday = wd === 0 ? 7 : wd;
   const hhmm = `${pad2(hours)}:${pad2(minutes)}`;
   const hhmmss = `${hhmm}:${pad2(seconds)}`;
   const dateKey = `${year}-${pad2(month)}-${pad2(day)}`;
@@ -151,7 +151,7 @@ export function getMoscowParts(input?: Date | number | string | null): MoscowDat
     hhmmss,
     dateKey,
     minuteKey: `${dateKey}_${hhmm}`,
-    becDay,
+    isoWeekday,
     totalMinutes: hours * 60 + minutes,
     ms,
   };

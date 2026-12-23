@@ -1,13 +1,13 @@
 /**
- * Полная типизация встроенного серверного движка BattlEye Extended Controls (BEC).
+ * Полная типизация встроенного серверного движка BattlEye Extended Controls (BattlEye).
  * Конфигурация синхронизируется с Управляющим Сервером, MariaDB и клиентами администраторов.
  */
 
-export type BecAdminLevel = 0 | 1 | 2 | 3 | 99; // 0=Master, 1=Senior, 2=Admin, 3=Moderator, 99=All Players
+export type ModerationAdminLevel = 0 | 1 | 2 | 3 | 99; // 0=Master, 1=Senior, 2=Admin, 3=Moderator, 99=All Players
 
-export type BecMatchType = 'contains' | 'exact' | 'regex';
+export type ModerationMatchType = 'contains' | 'exact' | 'regex';
 
-export interface BecNickValidationConfig {
+export interface ModerationNickValidationConfig {
   enabled: boolean;
   minLength: number;
   maxLength: number;
@@ -19,15 +19,15 @@ export interface BecNickValidationConfig {
   announceInGlobalChat: boolean;
 }
 
-export interface BecBadWordRule {
+export interface ModerationBadWordRule {
   id: string;
   pattern: string;
-  matchType: BecMatchType;
+  matchType: ModerationMatchType;
   enabled: boolean;
   note?: string;
 }
 
-export interface BecBadWordsConfig {
+export interface ModerationBadWordsConfig {
   enabled: boolean;
   asciiChatOnly: boolean;
   /** Разрешённые не-ASCII символы (например, кириллица и пунктуация для русскоязычных серверов) */
@@ -40,10 +40,10 @@ export interface BecBadWordsConfig {
   banMinutes: number;
   protectAdmins: boolean;
   announceInGlobalChat: boolean;
-  rules: BecBadWordRule[];
+  rules: ModerationBadWordRule[];
 }
 
-export interface BecFloodControlConfig {
+export interface ModerationFloodControlConfig {
   enabled: boolean;
   maxMessages: number;
   windowSeconds: number;
@@ -54,35 +54,35 @@ export interface BecFloodControlConfig {
   protectAdmins: boolean;
 }
 
-export interface BecWhitelistEntry {
+export interface ModerationWhitelistEntry {
   guid: string;
   note: string;
   addedAt: string;
   addedBy: string;
 }
 
-export interface BecWhitelistConfig {
+export interface ModerationWhitelistConfig {
   enabled: boolean;
   autoAllowAdmins: boolean;
   kickMessage: string;
-  entries: BecWhitelistEntry[];
+  entries: ModerationWhitelistEntry[];
 }
 
-export interface BecVipSlotEntry {
+export interface ModerationVipSlotEntry {
   guid: string;
   note: string;
   addedAt: string;
 }
 
-export interface BecReservedSlotsConfig {
+export interface ModerationReservedSlotsConfig {
   enabled: boolean;
   reservedCount: number;
   kickMessage: string;
   autoExemptAdmins: boolean;
-  vipEntries: BecVipSlotEntry[];
+  vipEntries: ModerationVipSlotEntry[];
 }
 
-export interface BecLobbyIdleConfig {
+export interface ModerationLobbyIdleConfig {
   enabled: boolean;
   maxIdleSeconds: number;
   kickMessage: string;
@@ -90,7 +90,7 @@ export interface BecLobbyIdleConfig {
   exemptVip: boolean;
 }
 
-export type BecCommandActionType =
+export type ModerationCommandActionType =
   | 'builtin_help'
   | 'builtin_uptime'
   | 'builtin_admins'
@@ -106,20 +106,20 @@ export type BecCommandActionType =
   | 'rcon_template'
   | 'reply_text';
 
-export interface BecChatCommandRule {
+export interface ModerationChatCommandRule {
   id: string;
   command: string; // напр. '!help'
   aliases: string[];
   description: string;
-  actionType: BecCommandActionType;
+  actionType: ModerationCommandActionType;
   rconTemplate?: string;
   responseTemplate?: string;
-  minLevel: BecAdminLevel;
+  minLevel: ModerationAdminLevel;
   enabled: boolean;
   announceGlobal?: boolean;
 }
 
-export interface BecAdminGuidOverride {
+export interface ModerationAdminGuidOverride {
   id: string;
   guid: string;
   name: string;
@@ -127,7 +127,7 @@ export interface BecAdminGuidOverride {
   note?: string;
 }
 
-export interface BecTs3Config {
+export interface ModerationTs3Config {
   enabled: boolean;
   host: string;
   queryPort: number;
@@ -143,7 +143,7 @@ export interface BecTs3Config {
   notifyModeration: boolean;
 }
 
-export interface BecRssConfig {
+export interface ModerationRssConfig {
   enabled: boolean;
   feedUrl: string;
   intervalMinutes: number;
@@ -153,34 +153,34 @@ export interface BecRssConfig {
   lastCheckedAt?: string;
 }
 
-export interface BecLoggingConfig {
+export interface ModerationLoggingConfig {
   chatChannelFiles: boolean;
   beFilterFileNames: string[];
 }
 
-export interface BecProfileConfig {
+export interface ModerationProfileConfig {
   enabled: boolean;
-  nickValidation: BecNickValidationConfig;
-  badWords: BecBadWordsConfig;
-  floodControl: BecFloodControlConfig;
-  whitelist: BecWhitelistConfig;
-  reservedSlots: BecReservedSlotsConfig;
-  lobbyIdle: BecLobbyIdleConfig;
-  commands: BecChatCommandRule[];
-  adminOverrides: BecAdminGuidOverride[];
-  ts3: BecTs3Config;
-  rss: BecRssConfig;
-  logging: BecLoggingConfig;
+  nickValidation: ModerationNickValidationConfig;
+  badWords: ModerationBadWordsConfig;
+  floodControl: ModerationFloodControlConfig;
+  whitelist: ModerationWhitelistConfig;
+  reservedSlots: ModerationReservedSlotsConfig;
+  lobbyIdle: ModerationLobbyIdleConfig;
+  commands: ModerationChatCommandRule[];
+  adminOverrides: ModerationAdminGuidOverride[];
+  ts3: ModerationTs3Config;
+  rss: ModerationRssConfig;
+  logging: ModerationLoggingConfig;
 }
 
-export interface BecConfig {
-  global: BecProfileConfig;
-  perServerOverrides: Record<string, Partial<BecProfileConfig>>;
+export interface ModerationConfig {
+  global: ModerationProfileConfig;
+  perServerOverrides: Record<string, Partial<ModerationProfileConfig>>;
   updatedAt?: string;
   updatedBy?: string;
 }
 
-export interface BecAuditEntry {
+export interface ModerationAuditEntry {
   id: string;
   timestamp: number;
   createdAt: string;
@@ -211,7 +211,7 @@ export interface BeFilterLogFileInfo {
   updatedAt: string;
 }
 
-export const DEFAULT_BEC_FILTER_LOG_FILES = [
+export const DEFAULT_BATTLEYE_FILTER_LOG_FILES = [
   'scripts.log',
   'remoteexec.log',
   'createvehicle.log',
@@ -227,7 +227,7 @@ export const DEFAULT_BEC_FILTER_LOG_FILES = [
   'bans.txt',
 ];
 
-export const DEFAULT_BEC_COMMANDS: BecChatCommandRule[] = [
+export const DEFAULT_MODERATION_COMMANDS: ModerationChatCommandRule[] = [
   {
     id: 'cmd-help',
     command: '!help',
@@ -352,10 +352,10 @@ export const DEFAULT_BEC_COMMANDS: BecChatCommandRule[] = [
   },
 ];
 
-export function createDefaultBecProfile(
-  overrides: Partial<BecProfileConfig> = {}
-): BecProfileConfig {
-  const base: BecProfileConfig = {
+export function createDefaultModerationProfile(
+  overrides: Partial<ModerationProfileConfig> = {}
+): ModerationProfileConfig {
+  const base: ModerationProfileConfig = {
     enabled: true,
     nickValidation: {
       enabled: true,
@@ -419,7 +419,7 @@ export function createDefaultBecProfile(
       exemptAdmins: true,
       exemptVip: true,
     },
-    commands: DEFAULT_BEC_COMMANDS.map((c) => ({ ...c, aliases: [...c.aliases] })),
+    commands: DEFAULT_MODERATION_COMMANDS.map((c) => ({ ...c, aliases: [...c.aliases] })),
     adminOverrides: [],
     ts3: {
       enabled: false,
@@ -445,7 +445,7 @@ export function createDefaultBecProfile(
     },
     logging: {
       chatChannelFiles: false,
-      beFilterFileNames: [...DEFAULT_BEC_FILTER_LOG_FILES],
+      beFilterFileNames: [...DEFAULT_BATTLEYE_FILTER_LOG_FILES],
     },
   };
 
@@ -506,19 +506,19 @@ export function createDefaultBecProfile(
   };
 }
 
-export function createDefaultBecConfig(
-  overrides: Partial<BecConfig> = {}
-): BecConfig {
-  const normalizedOverrides: Record<string, BecProfileConfig> = {};
+export function createDefaultModerationConfig(
+  overrides: Partial<ModerationConfig> = {}
+): ModerationConfig {
+  const normalizedOverrides: Record<string, ModerationProfileConfig> = {};
   if (overrides?.perServerOverrides && typeof overrides.perServerOverrides === 'object') {
     for (const [srvId, prof] of Object.entries(overrides.perServerOverrides)) {
       if (prof && typeof prof === 'object') {
-        normalizedOverrides[srvId] = createDefaultBecProfile(prof);
+        normalizedOverrides[srvId] = createDefaultModerationProfile(prof);
       }
     }
   }
   return {
-    global: createDefaultBecProfile(overrides?.global),
+    global: createDefaultModerationProfile(overrides?.global),
     perServerOverrides: normalizedOverrides,
     updatedAt: overrides?.updatedAt || new Date().toISOString(),
     updatedBy: overrides?.updatedBy || 'System',

@@ -36,7 +36,7 @@ interface SqliteTableSchema {
 
 // ============================================================================
 // PURE TYPESCRIPT SQLITE 3 BINARY READER (B-TREE + OVERFLOW + FALLBACK SCAN)
-// Supports DaRT (players.db / dart.db), BEC, Arma 2/3/Reforger & DayZ .db files
+// Supports DaRT (players.db / dart.db), BattlEye, Arma 2/3/Reforger & DayZ .db files
 // ============================================================================
 
 function readVarint(buf: Uint8Array, offset: number): { value: number; byteLength: number } {
@@ -571,7 +571,7 @@ function deterministicGuidFromIdentity(nickname: string, ip: string, steamId: st
 }
 
 // ============================================================================
-// ROW-TO-DOSSIER MAPPER (Handles DaRT, BEC, Arma Commander, DayZ, Custom SQL)
+// ROW-TO-DOSSIER MAPPER (Handles DaRT, BattlEye, Arma Commander, DayZ, Custom SQL)
 // ============================================================================
 
 function mapRowObjectToDossier(
