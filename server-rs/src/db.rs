@@ -1115,31 +1115,47 @@ pub async fn mutate_mariadb(
             };
             let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100).clamp(1, 500);
             let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
-            if q.is_empty() {
-                load_dossiers_json(&pool, limit)
-                    .await
-                    .map(|items| json!({ "success": true, "dossiers": items, "total": items.len(), "totalMatching": items.len() }))
-            } else {
+            let server_id = str_field("serverId").trim().to_string();
+            let mut where_sql = String::from(" WHERE 1=1");
+            let mut binds: Vec<String> = Vec::new();
+            if !server_id.is_empty() && !server_id.eq_ignore_ascii_case("all") {
+                where_sql.push_str(" AND (`server_id` = ? OR `servers_played_json` LIKE ?)");
+                binds.push(server_id.clone());
+                binds.push(format!("%{server_id}%"));
+            }
+            if !q.is_empty() {
                 let pattern = format!("%{q}%");
-                let rows_res = sqlx::query(
-                    "SELECT `player_guid`, `steam_id`, `current_nickname`, `last_ip`, `country`,
-                            CAST(`first_seen` AS CHAR) AS first_seen_s,
-                            CAST(`last_seen` AS CHAR) AS last_seen_s,
-                            `total_bans`, `total_sessions`, `total_play_minutes`, `all_nicknames_json`, `all_ips_json`
-                     FROM `arma_player_dossiers`
-                     WHERE `current_nickname` LIKE ? OR `player_guid` LIKE ? OR `last_ip` LIKE ? OR `all_nicknames_json` LIKE ?
-                     ORDER BY `last_seen` DESC LIMIT ? OFFSET ?",
-                )
-                .bind(&pattern)
-                .bind(&pattern)
-                .bind(&pattern)
-                .bind(&pattern)
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(&pool)
+                where_sql.push_str(" AND (`current_nickname` LIKE ? OR `player_guid` LIKE ? OR `last_ip` LIKE ? OR `all_nicknames_json` LIKE ? OR `all_ips_json` LIKE ?)");
+                for _ in 0..5 {
+                    binds.push(pattern.clone());
+                }
+            }
+
+            let count_sql = format!("SELECT COUNT(*) FROM `arma_player_dossiers`{where_sql}");
+            let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
+            for b in &binds {
+                cq = cq.bind(b);
+            }
+            let total_matching: i64 = cq.fetch_one(&pool).await.unwrap_or(0);
+
+            let rows_sql = format!(
+                "SELECT `player_guid`, `steam_id`, `current_nickname`, `last_ip`, `country`,
+                        CAST(`first_seen` AS CHAR) AS first_seen_s,
+                        CAST(`last_seen` AS CHAR) AS last_seen_s,
+                        `total_bans`, `total_sessions`, `total_play_minutes`, `is_online`,
+                        `server_id`, `server_name`, `all_nicknames_json`, `all_ips_json`, `servers_played_json`
+                 FROM `arma_player_dossiers`{where_sql}
+                 ORDER BY `last_seen` DESC LIMIT ? OFFSET ?"
+            );
+            let mut rq = sqlx::query(&rows_sql);
+            for b in &binds {
+                rq = rq.bind(b);
+            }
+            rq = rq.bind(limit).bind(offset);
+
+            rq.fetch_all(&pool)
                 .await
-                .map_err(|e| e.to_string());
-                rows_res.map(|rows| {
+                .map(|rows| {
                     let items: Vec<Value> = rows
                         .iter()
                         .map(|r| {
@@ -1152,6 +1168,12 @@ pub async fn mutate_mariadb(
                                 .unwrap_or_else(|| json!([]));
                             let ips: Value = r
                                 .try_get::<Option<String>, _>("all_ips_json")
+                                .ok()
+                                .flatten()
+                                .and_then(|s| serde_json::from_str(&s).ok())
+                                .unwrap_or_else(|| json!([]));
+                            let srvs: Value = r
+                                .try_get::<Option<String>, _>("servers_played_json")
                                 .ok()
                                 .flatten()
                                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -1169,14 +1191,19 @@ pub async fn mutate_mariadb(
                                 "totalBans": r.try_get::<i32, _>("total_bans").unwrap_or(0),
                                 "totalSessions": r.try_get::<i32, _>("total_sessions").unwrap_or(1),
                                 "totalPlayMinutes": r.try_get::<i32, _>("total_play_minutes").unwrap_or(0),
+                                "isOnlineNow": r.try_get::<i8, _>("is_online").unwrap_or(0) != 0,
+                                "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_default(),
+                                "serverName": r.try_get::<Option<String>, _>("server_name").ok().flatten().unwrap_or_default(),
                                 "allNicknames": nicks,
                                 "allIps": ips,
+                                "serversPlayed": srvs,
                             })
                         })
                         .collect();
-                    json!({ "success": true, "dossiers": items, "total": items.len(), "totalMatching": items.len() })
+                    let total_eff = total_matching.max(items.len() as i64);
+                    json!({ "success": true, "dossiers": items, "total": total_eff, "totalMatching": total_eff })
                 })
-            }
+                .map_err(|e| e.to_string())
         }
         "addBan" | "updateBan" => {
             let id = {
@@ -1250,6 +1277,10 @@ pub async fn mutate_mariadb(
                 let s = str_field("id");
                 if s.is_empty() { format!("cmt-{}", Utc::now().timestamp_millis()) } else { s }
             };
+            let comment_text = {
+                let c = str_field("comment");
+                if c.is_empty() { str_field("text") } else { c }
+            };
             sqlx::query(
                 "INSERT INTO `player_comments` (`id`, `player_guid`, `steam_id`, `player_name`, `comment`, `admin_id`, `admin_name`, `category`, `server_id`)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1259,7 +1290,7 @@ pub async fn mutate_mariadb(
             .bind(str_field("playerGuid"))
             .bind(str_field("steamId"))
             .bind(str_field("playerName"))
-            .bind(str_field("comment"))
+            .bind(&comment_text)
             .bind(&viewer.id)
             .bind(&viewer.nickname)
             .bind(payload.get("category").and_then(|v| v.as_str()).unwrap_or("info"))
@@ -1704,26 +1735,68 @@ pub async fn mutate_mariadb(
             let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
             let search = str_field("search").trim().to_string();
             let active_only = payload.get("activeOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+            let status_filter = str_field("statusFilter").trim().to_ascii_lowercase();
+            let server_id = str_field("serverId").trim().to_string();
+            let category = str_field("category").trim().to_ascii_lowercase();
 
-            let mut sql = String::from(
+            let mut where_sql = String::from(" WHERE 1=1");
+            let mut binds: Vec<String> = Vec::new();
+            if active_only || status_filter == "active" {
+                where_sql.push_str(" AND `active` = 1");
+            } else if status_filter == "lifted" || status_filter == "unbanned" || status_filter == "inactive" {
+                where_sql.push_str(" AND `active` = 0");
+            }
+            if !server_id.is_empty() && !server_id.eq_ignore_ascii_case("all") {
+                where_sql.push_str(" AND (`server_id` = ? OR `server_id` = 'all')");
+                binds.push(server_id);
+            }
+            if !search.is_empty() {
+                let pat = format!("%{search}%");
+                match category.as_str() {
+                    "nickname" => {
+                        where_sql.push_str(" AND `player_name` LIKE ?");
+                        binds.push(pat);
+                    }
+                    "guid" => {
+                        where_sql.push_str(" AND (`target_guid` LIKE ? OR `player_guid` LIKE ?)");
+                        binds.push(pat.clone());
+                        binds.push(pat);
+                    }
+                    "ip" => {
+                        where_sql.push_str(" AND `target_ip` LIKE ?");
+                        binds.push(pat);
+                    }
+                    "reason" => {
+                        where_sql.push_str(" AND `reason` LIKE ?");
+                        binds.push(pat);
+                    }
+                    _ => {
+                        where_sql.push_str(" AND (`player_name` LIKE ? OR `target_guid` LIKE ? OR `player_guid` LIKE ? OR `target_ip` LIKE ? OR `reason` LIKE ?)");
+                        for _ in 0..5 {
+                            binds.push(pat.clone());
+                        }
+                    }
+                }
+            }
+
+            let count_sql = format!("SELECT COUNT(*) FROM `player_bans`{where_sql}");
+            let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
+            for b in &binds {
+                cq = cq.bind(b);
+            }
+            let total_count: i64 = cq.fetch_one(&pool).await.unwrap_or(0);
+
+            let sql = format!(
                 "SELECT `id`, `player_name`, `player_guid`, `ban_type`, `target_guid`, `target_ip`, `steam_id`,
                         `reason`, `duration`, `admin_id`, `banned_by`, CAST(`banned_at` AS CHAR) AS banned_at_s,
                         `expires_at`, `server_id`, `active`, `unban_type`, `unban_reason`, `unbanned_by`,
                         `unbanned_by_admin_id`, `unbanned_at`
-                 FROM `player_bans` WHERE 1=1",
+                 FROM `player_bans`{where_sql}
+                 ORDER BY `banned_at` DESC LIMIT ? OFFSET ?"
             );
-            if active_only {
-                sql.push_str(" AND `active` = 1");
-            }
-            if !search.is_empty() {
-                sql.push_str(" AND (`player_name` LIKE ? OR `target_guid` LIKE ? OR `target_ip` LIKE ? OR `reason` LIKE ?)");
-            }
-            sql.push_str(" ORDER BY `banned_at` DESC LIMIT ? OFFSET ?");
-
             let mut q = sqlx::query(&sql);
-            let pat = format!("%{search}%");
-            if !search.is_empty() {
-                q = q.bind(&pat).bind(&pat).bind(&pat).bind(&pat);
+            for b in &binds {
+                q = q.bind(b);
             }
             q = q.bind(limit + 1).bind(offset);
 
@@ -1759,7 +1832,15 @@ pub async fn mutate_mariadb(
                             })
                         })
                         .collect();
-                    json!({ "success": true, "items": items, "bans": items, "hasMore": has_more })
+                    let next_offset = offset + items.len() as i64;
+                    json!({
+                        "success": true,
+                        "items": items,
+                        "bans": items,
+                        "hasMore": has_more,
+                        "totalCount": total_count.max(items.len() as i64),
+                        "nextOffset": next_offset,
+                    })
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1767,23 +1848,40 @@ pub async fn mutate_mariadb(
             let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100).clamp(1, 500);
             let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
             let search = str_field("search").trim().to_string();
+            let category = str_field("category").trim().to_ascii_lowercase();
 
-            let mut sql = String::from(
+            let mut where_sql = String::from(" WHERE 1=1");
+            let mut binds: Vec<String> = Vec::new();
+            if !category.is_empty() && category != "all" {
+                where_sql.push_str(" AND LOWER(`category`) = ?");
+                binds.push(category);
+            }
+            if !search.is_empty() {
+                let pat = format!("%{search}%");
+                where_sql.push_str(" AND (`player_name` LIKE ? OR `player_guid` LIKE ? OR `comment` LIKE ? OR `admin_name` LIKE ?)");
+                for _ in 0..4 {
+                    binds.push(pat.clone());
+                }
+            }
+
+            let count_sql = format!("SELECT COUNT(*) FROM `player_comments`{where_sql}");
+            let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
+            for b in &binds {
+                cq = cq.bind(b);
+            }
+            let total_count: i64 = cq.fetch_one(&pool).await.unwrap_or(0);
+
+            let sql = format!(
                 "SELECT `id`, `player_guid`, `steam_id`, `player_name`, `comment`, `admin_id`,
                         `admin_name`, `admin_email`, `category`, `server_id`,
                         CAST(`created_at` AS CHAR) AS created_at_s,
                         CAST(`updated_at` AS CHAR) AS updated_at_s
-                 FROM `player_comments` WHERE 1=1",
+                 FROM `player_comments`{where_sql}
+                 ORDER BY `created_at` DESC LIMIT ? OFFSET ?"
             );
-            if !search.is_empty() {
-                sql.push_str(" AND (`player_name` LIKE ? OR `player_guid` LIKE ? OR `comment` LIKE ? OR `admin_name` LIKE ?)");
-            }
-            sql.push_str(" ORDER BY `created_at` DESC LIMIT ? OFFSET ?");
-
             let mut q = sqlx::query(&sql);
-            let pat = format!("%{search}%");
-            if !search.is_empty() {
-                q = q.bind(&pat).bind(&pat).bind(&pat).bind(&pat);
+            for b in &binds {
+                q = q.bind(b);
             }
             q = q.bind(limit + 1).bind(offset);
 
@@ -1811,7 +1909,15 @@ pub async fn mutate_mariadb(
                             })
                         })
                         .collect();
-                    json!({ "success": true, "items": items, "comments": items, "hasMore": has_more })
+                    let next_offset = offset + items.len() as i64;
+                    json!({
+                        "success": true,
+                        "items": items,
+                        "comments": items,
+                        "hasMore": has_more,
+                        "totalCount": total_count.max(items.len() as i64),
+                        "nextOffset": next_offset,
+                    })
                 })
                 .map_err(|e| e.to_string())
         }
@@ -1962,8 +2068,144 @@ pub async fn mutate_mariadb(
             .map(|_| json!({ "success": true }))
             .map_err(|e| e.to_string())
         }
-        "claimTaskExecution" | "syncLivePlayers" | "batchImportDossiers" => {
-            Ok(json!({ "success": true, "action": action }))
+        "claimTaskExecution" => {
+            let task_id = str_field("taskId");
+            if !task_id.is_empty() {
+                let now_iso = Utc::now().to_rfc3339();
+                let _ = sqlx::query(
+                    "UPDATE `scheduled_rcon_tasks` SET `last_executed` = ?, `execution_count` = COALESCE(`execution_count`, 0) + 1 WHERE `id` = ?",
+                )
+                .bind(&now_iso)
+                .bind(&task_id)
+                .execute(&pool)
+                .await;
+            }
+            Ok(json!({ "success": true, "claimed": true }))
+        }
+        "syncLivePlayers" => {
+            if let Some(offline_arr) = payload.get("offlineGuids").and_then(|v| v.as_array()) {
+                for g in offline_arr {
+                    if let Some(guid) = g.as_str() {
+                        if !guid.trim().is_empty() {
+                            let _ = sqlx::query(
+                                "UPDATE `arma_player_dossiers` SET `is_online` = 0, `last_seen` = CURRENT_TIMESTAMP WHERE `player_guid` = ?",
+                            )
+                            .bind(guid.trim())
+                            .execute(&pool)
+                            .await;
+                        }
+                    }
+                }
+            }
+            Ok(json!({ "success": true }))
+        }
+        "batchImportDossiers" => {
+            let mut imported_dossiers: u64 = 0;
+            let mut imported_comments: u64 = 0;
+            if let Some(arr) = payload.get("dossiers").and_then(|v| v.as_array()) {
+                for d in arr {
+                    let guid = d
+                        .get("playerGuid")
+                        .or_else(|| d.get("guid"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if guid.is_empty() {
+                        continue;
+                    }
+                    let nick = d.get("currentNickname").and_then(|v| v.as_str()).unwrap_or("Unknown");
+                    let ip = d.get("lastIp").and_then(|v| v.as_str()).unwrap_or("");
+                    let steam = d.get("steamId").and_then(|v| v.as_str()).unwrap_or("");
+                    let country = d.get("country").and_then(|v| v.as_str()).unwrap_or("");
+                    let nicks_json = d.get("allNicknames").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                    let ips_json = d.get("allIps").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                    let srvs_json = d.get("serversPlayed").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                    let total_bans = d.get("totalBans").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    if sqlx::query(
+                        "INSERT INTO `arma_player_dossiers`
+                         (`id`, `player_guid`, `steam_id`, `current_nickname`, `last_ip`, `country`, `all_nicknames_json`, `all_ips_json`, `servers_played_json`, `total_bans`)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON DUPLICATE KEY UPDATE
+                           `current_nickname` = IF(VALUES(`current_nickname`) <> '', VALUES(`current_nickname`), `current_nickname`),
+                           `last_ip` = IF(VALUES(`last_ip`) <> '', VALUES(`last_ip`), `last_ip`),
+                           `all_nicknames_json` = VALUES(`all_nicknames_json`),
+                           `all_ips_json` = VALUES(`all_ips_json`),
+                           `servers_played_json` = VALUES(`servers_played_json`),
+                           `total_bans` = GREATEST(`total_bans`, VALUES(`total_bans`))",
+                    )
+                    .bind(guid)
+                    .bind(guid)
+                    .bind(steam)
+                    .bind(nick)
+                    .bind(ip)
+                    .bind(country)
+                    .bind(&nicks_json)
+                    .bind(&ips_json)
+                    .bind(&srvs_json)
+                    .bind(total_bans)
+                    .execute(&pool)
+                    .await
+                    .is_ok()
+                    {
+                        imported_dossiers += 1;
+                    }
+                }
+            }
+            if let Some(arr) = payload.get("comments").and_then(|v| v.as_array()) {
+                for c in arr {
+                    let cid = c.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let pguid = c.get("playerGuid").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let txt = c.get("comment").or_else(|| c.get("text")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if cid.is_empty() || pguid.is_empty() || txt.is_empty() {
+                        continue;
+                    }
+                    if sqlx::query(
+                        "INSERT IGNORE INTO `player_comments` (`id`, `player_guid`, `steam_id`, `player_name`, `comment`, `admin_id`, `admin_name`, `category`, `server_id`)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(cid)
+                    .bind(pguid)
+                    .bind(c.get("steamId").and_then(|v| v.as_str()).unwrap_or(""))
+                    .bind(c.get("playerName").and_then(|v| v.as_str()).unwrap_or("Unknown"))
+                    .bind(txt)
+                    .bind(c.get("adminId").and_then(|v| v.as_str()).unwrap_or(&viewer.id))
+                    .bind(c.get("adminName").and_then(|v| v.as_str()).unwrap_or(&viewer.nickname))
+                    .bind(c.get("category").and_then(|v| v.as_str()).unwrap_or("info"))
+                    .bind(c.get("serverId").and_then(|v| v.as_str()).unwrap_or(""))
+                    .execute(&pool)
+                    .await
+                    .is_ok()
+                    {
+                        imported_comments += 1;
+                    }
+                }
+            }
+            Ok(json!({
+                "success": true,
+                "importedDossiers": imported_dossiers,
+                "importedComments": imported_comments,
+            }))
+        }
+        "mergeDossiers" => {
+            let source_guid = str_field("sourceGuid").trim().to_string();
+            let target_guid = str_field("targetGuid").trim().to_string();
+            if !source_guid.is_empty() && !target_guid.is_empty() && source_guid != target_guid {
+                let _ = sqlx::query("UPDATE `player_comments` SET `player_guid` = ? WHERE `player_guid` = ?")
+                    .bind(&target_guid)
+                    .bind(&source_guid)
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("UPDATE `player_bans` SET `player_guid` = ? WHERE `player_guid` = ?")
+                    .bind(&target_guid)
+                    .bind(&source_guid)
+                    .execute(&pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM `arma_player_dossiers` WHERE `player_guid` = ?")
+                    .bind(&source_guid)
+                    .execute(&pool)
+                    .await;
+            }
+            Ok(json!({ "success": true, "targetGuid": target_guid }))
         }
         "deleteSingleBanFromHistory" => {
             let ban_id = str_field("banId");

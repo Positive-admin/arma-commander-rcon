@@ -84,6 +84,16 @@ export const TeamOpsWorkspace: React.FC<{
     void refreshAll();
   }, [isMasterAdmin]);
 
+  // Live refresh when any admin updates reports/pinboard or a player sends !report
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onTeamRealtime = () => {
+      void refreshAll();
+    };
+    window.addEventListener('arma:team_ops_realtime', onTeamRealtime);
+    return () => window.removeEventListener('arma:team_ops_realtime', onTeamRealtime);
+  }, [isMasterAdmin]);
+
   // 7x24 MSK Online Heatmap computed from telemetryHistory
   const heatmapData = useMemo(() => {
     const sums: number[][] = Array.from({ length: 7 }, () => Array(24).fill(0));

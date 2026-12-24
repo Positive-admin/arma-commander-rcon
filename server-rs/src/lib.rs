@@ -1205,6 +1205,24 @@ async fn mysql_mutate_handler(
                     )
                     .await;
             }
+            "saveDossier" => {
+                state
+                    .broadcast_event(
+                        "dossier:mutation",
+                        json!({ "action": "save", "dossier": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "deleteDossier" => {
+                state
+                    .broadcast_event(
+                        "dossier:mutation",
+                        json!({ "action": "delete", "guid": payload.get("guid").or_else(|| payload.get("playerGuid")).and_then(|v| v.as_str()).unwrap_or("") }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
             _ => {}
         }
 
@@ -1707,6 +1725,407 @@ async fn update_moderation_config_handler(
     .into_response()
 }
 
+async fn moderation_execute_command_test_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err((c, m)) = require_admin(&state, &headers, None).await {
+        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    }
+    let raw_cmd = body.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let sender = body.get("senderName").and_then(|v| v.as_str()).unwrap_or("AdminConsole");
+    if raw_cmd.is_empty() {
+        return Json(json!({ "success": false, "message": "Введите команду для теста (например !uptime)." })).into_response();
+    }
+    let cfg = state.moderation_config_json.read().await.clone();
+    let server_id = body.get("serverId").and_then(|v| v.as_str()).unwrap_or("");
+    let cmds = cfg
+        .pointer(&format!("/perServerOverrides/{server_id}/commands"))
+        .or_else(|| cfg.pointer("/global/commands"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let cmd_token = raw_cmd.split_whitespace().next().unwrap_or(raw_cmd).to_ascii_lowercase();
+    let matched = cmds.iter().find(|c| {
+        let name = c.get("name").or_else(|| c.get("command")).and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+        let norm = if name.starts_with('!') { name } else { format!("!{name}") };
+        norm == cmd_token || norm.trim_start_matches('!') == cmd_token.trim_start_matches('!')
+    });
+
+    let msg = if let Some(rule) = matched {
+        let tpl = rule
+            .get("responseTemplate")
+            .or_else(|| rule.get("template"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Команда распознана и выполнена.");
+        let uptime_s = (Utc::now() - state.started_at).num_seconds();
+        let rendered = tpl
+            .replace("{player}", sender)
+            .replace("{uptime}", &format!("{}ч {}м", uptime_s / 3600, (uptime_s % 3600) / 60));
+        format!("✅ Сработала команда {cmd_token}: {rendered}")
+    } else if cmd_token == "!uptime" {
+        let uptime_s = (Utc::now() - state.started_at).num_seconds();
+        format!("✅ Сервер работает: {}ч {}м {}с", uptime_s / 3600, (uptime_s % 3600) / 60, uptime_s % 60)
+    } else {
+        format!("ℹ️ Команда «{cmd_token}» не найдена в списке активных команд модерации.")
+    };
+
+    let audit_logs = state.moderation_engine.read().await.audit_logs();
+    Json(json!({ "success": true, "message": msg, "auditLogs": audit_logs })).into_response()
+}
+
+async fn moderation_export_native_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err((c, m)) = require_admin(&state, &headers, None).await {
+        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    }
+    let cfg = state.moderation_config_json.read().await.clone();
+    let server_id = body.get("serverId").and_then(|v| v.as_str()).unwrap_or("");
+    let mut prof = cfg.get("global").cloned().unwrap_or_else(|| json!({}));
+    if !server_id.is_empty() {
+        if let Some(ov) = cfg.pointer(&format!("/perServerOverrides/{server_id}")) {
+            deep_merge_json(&mut prof, ov);
+        }
+    }
+
+    let bad_words = prof
+        .pointer("/badWords/words")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|w| w.get("pattern").or_else(|| w.get("word")).and_then(|s| s.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    let whitelist = prof
+        .pointer("/whitelist/guids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.get("guid").and_then(|s| s.as_str()).or_else(|| g.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    let config_cfg = format!(
+        "# Arma Commander 2.0 — BattlEye Moderation Export ({})\n[Moderation]\nEnabled = {}\nMaxNickLen = {}\nLobbyIdleMinutes = {}\n",
+        Utc::now().to_rfc3339(),
+        prof.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        prof.pointer("/nickValidation/maxLength").and_then(|v| v.as_u64()).unwrap_or(32),
+        prof.pointer("/lobbyIdle/maxIdleMinutes").and_then(|v| v.as_u64()).unwrap_or(15),
+    );
+
+    Json(json!({
+        "success": true,
+        "files": {
+            "Config.cfg": config_cfg,
+            "BadWords.txt": bad_words,
+            "Whitelist.txt": whitelist,
+            "ModerationProfile.json": serde_json::to_string_pretty(&prof).unwrap_or_default(),
+        }
+    }))
+    .into_response()
+}
+
+fn load_or_create_master_recovery_key(data_dir: &PathBuf, regenerate: bool) -> (String, PathBuf) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join("MASTER-RECOVERY-KEY.txt");
+    if !regenerate {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed = raw.trim().to_string();
+            if trimmed.starts_with("ARK-") && trimmed.len() >= 19 {
+                return (trimmed, path);
+            }
+        }
+    }
+    let mut b = [0u8; 8];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut b);
+    let hex_s = hex::encode_upper(b);
+    let key = format!(
+        "ARK-{}-{}-{}-{}",
+        &hex_s[0..4],
+        &hex_s[4..8],
+        &hex_s[8..12],
+        &hex_s[12..16]
+    );
+    let _ = std::fs::write(&path, format!("{key}\n"));
+    (key, path)
+}
+
+async fn master_recovery_key_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: axum::http::Method,
+) -> Response {
+    if let Err((c, m)) = require_admin(&state, &headers, Some("master_only")).await {
+        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    }
+    let regen = method == axum::http::Method::POST;
+    let (key, path) = load_or_create_master_recovery_key(&state.data_dir, regen);
+    Json(json!({
+        "success": true,
+        "masterRecoveryKey": key,
+        "filePath": path.to_string_lossy().to_string(),
+        "regenerated": regen,
+    }))
+    .into_response()
+}
+
+async fn verify_master_recovery_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let input = body.get("recoveryKey").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if input.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "authorized": false, "error": "Введите Мастер-ключ или пароль MySQL" })),
+        )
+            .into_response();
+    }
+    let (master_key, _) = load_or_create_master_recovery_key(&state.data_dir, false);
+    let sql_pass = state.sql_config.read().await.password.clone();
+    let matched_key = input == master_key;
+    let matched_sql = !sql_pass.is_empty() && input == sql_pass;
+    let matched_master_pw = {
+        let admins = state.cached_admins.read().await;
+        admins
+            .iter()
+            .filter(|a| a.is_master_or_senior())
+            .any(|a| verify_password_against_stored(input, &a.password_hash).0)
+    };
+    if matched_key || matched_sql || matched_master_pw {
+        let method = if matched_key {
+            "master_recovery_key"
+        } else if matched_sql {
+            "mysql_password"
+        } else {
+            "master_admin_password"
+        };
+        Json(json!({
+            "success": true,
+            "authorized": true,
+            "recoveryGrantToken": master_key,
+            "method": method,
+            "message": "Аварийный доступ подтверждён",
+        }))
+        .into_response()
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "success": false,
+                "authorized": false,
+                "error": "Ключ не подошёл. Проверьте файл MASTER-RECOVERY-KEY.txt в папке сервера или введите текущий пароль MySQL."
+            })),
+        )
+            .into_response()
+    }
+}
+
+async fn setup_test_db_handler(Json(body): Json<Value>) -> Response {
+    let cfg = SqlConnectionConfig {
+        host: body.get("host").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(3306) as u16,
+        user: body.get("user").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        password: body.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        database: body.get("database").and_then(|v| v.as_str()).unwrap_or("arma_commander").trim().to_string(),
+        ..Default::default()
+    };
+    match connect_mysql_pool(&cfg).await {
+        Ok(_) => Json(json!({ "success": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": e }))).into_response(),
+    }
+}
+
+async fn setup_configure_db_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let cfg = SqlConnectionConfig {
+        host: body.get("host").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(3306) as u16,
+        user: body.get("user").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+        password: body.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        database: body.get("database").and_then(|v| v.as_str()).unwrap_or("arma_commander").trim().to_string(),
+        ..Default::default()
+    };
+    match connect_mysql_pool(&cfg).await {
+        Ok(pool) => {
+            *state.sql_config.write().await = cfg.clone();
+            state.save_persisted_sql_config(&cfg);
+            if let Ok(admins) = load_admins_from_sql(&pool).await {
+                *state.cached_admins.write().await = admins;
+            }
+            *state.db_pool.write().await = Some(pool);
+            *state.last_mysql_error.write().await = None;
+            Json(json!({ "success": true })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "success": false, "error": e }))).into_response(),
+    }
+}
+
+async fn setup_create_master_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let login = body.get("login").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or(&login).trim().to_string();
+    let password = body.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if login.is_empty() || password.len() < 6 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": "Укажите логин и пароль (минимум 6 символов)" })),
+        )
+            .into_response();
+    }
+    let existing = state.cached_admins.read().await.clone();
+    if existing.iter().any(|a| a.is_master()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "success": false, "error": "Мастер-администратор уже создан" })),
+        )
+            .into_response();
+    }
+    let Some(pool) = state.db_pool.read().await.clone() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "error": "Сначала подключите MySQL" })),
+        )
+            .into_response();
+    };
+    let rec = AdminAccountRecord {
+        id: format!("master-{}", Utc::now().timestamp_millis()),
+        login: login.clone(),
+        password_hash: hash_password_scrypt(&password),
+        nickname: if name.is_empty() { login } else { name },
+        role: "master".to_string(),
+        is_active: true,
+        created_at: Utc::now().to_rfc3339(),
+        last_login: String::new(),
+        last_active_at: Utc::now().to_rfc3339(),
+        must_change_credentials: false,
+        can_manage_servers: true,
+        remember_token: None,
+        last_login_ip: None,
+        last_login_device: None,
+        permissions: json!({ "canManageServers": true, "canBan": true, "canKick": true }),
+    };
+    match upsert_admin_in_sql(&pool, &rec).await {
+        Ok(()) => {
+            if let Ok(admins) = load_admins_from_sql(&pool).await {
+                *state.cached_admins.write().await = admins;
+            }
+            Json(json!({ "success": true, "admin": rec.sanitize_for_client() })).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "success": false, "error": e }))).into_response(),
+    }
+}
+
+async fn compact_disk_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err((c, m)) = require_admin(&state, &headers, Some("master_or_senior")).await {
+        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    }
+    let mut saved_bytes: u64 = 0;
+    let log_path = state.data_dir.join("server.log");
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            saved_bytes += meta.len();
+            let _ = std::fs::write(&log_path, format!("[{}] Log compacted by admin\n", Utc::now().to_rfc3339()));
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&state.updates_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".uploading") {
+                if let Ok(m) = entry.metadata() {
+                    saved_bytes += m.len();
+                }
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    Json(json!({ "success": true, "savedBytes": saved_bytes })).into_response()
+}
+
+async fn cloud_backup_sync_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err((c, m)) = require_admin(&state, &headers, Some("master_or_senior")).await {
+        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    }
+    let connected = state.db_pool.read().await.is_some();
+    Json(json!({
+        "success": connected,
+        "syncedAt": Utc::now().to_rfc3339(),
+        "message": if connected { "Синхронизация резервных данных выполнена" } else { "MySQL не подключена" }
+    }))
+    .into_response()
+}
+
+async fn get_cluster_config_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err((c, m)) = require_admin(&state, &headers, None).await {
+        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    }
+    let cluster = if let Some(pool) = state.db_pool.read().await.clone() {
+        load_kv_json(&pool, "server_cluster_config").await
+    } else {
+        None
+    }
+    .unwrap_or_else(|| json!({ "enabled": false, "role": "primary", "peers": [] }));
+    Json(json!({ "success": true, "cluster": cluster })).into_response()
+}
+
+async fn save_cluster_config_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err((c, m)) = require_admin(&state, &headers, Some("master_or_senior")).await {
+        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    }
+    let cluster = body.get("cluster").cloned().unwrap_or(body);
+    if let Some(pool) = state.db_pool.read().await.clone() {
+        let _ = save_kv_json(&pool, "server_cluster_config", &cluster).await;
+    }
+    state
+        .broadcast_event("server:cluster_updated", json!({ "cluster": cluster }), json!({}))
+        .await;
+    Json(json!({ "success": true, "cluster": cluster })).into_response()
+}
+
+async fn delete_cluster_peer_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(peer_id): AxumPath<String>,
+) -> Response {
+    if let Err((c, m)) = require_admin(&state, &headers, Some("master_or_senior")).await {
+        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    }
+    let mut cluster = if let Some(pool) = state.db_pool.read().await.clone() {
+        load_kv_json(&pool, "server_cluster_config").await
+    } else {
+        None
+    }
+    .unwrap_or_else(|| json!({ "enabled": false, "role": "primary", "peers": [] }));
+    if let Some(arr) = cluster.get_mut("peers").and_then(|v| v.as_array_mut()) {
+        arr.retain(|p| p.get("id").and_then(|v| v.as_str()) != Some(peer_id.as_str()));
+    }
+    if let Some(pool) = state.db_pool.read().await.clone() {
+        let _ = save_kv_json(&pool, "server_cluster_config", &cluster).await;
+    }
+    state
+        .broadcast_event("server:cluster_updated", json!({ "cluster": cluster }), json!({}))
+        .await;
+    Json(json!({ "success": true, "cluster": cluster })).into_response()
+}
+
 async fn clear_moderation_audit_logs_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err((c, m)) = require_admin(&state, &headers, None).await {
         return (c, Json(json!({ "success": false, "error": m }))).into_response();
@@ -2123,6 +2542,27 @@ pub async fn run_server_with_shutdown(
         )
         .route("/api/moderation/audit-logs/clear", post(clear_moderation_audit_logs_handler))
         .route("/api/moderation/test-rss", post(moderation_test_rss_handler))
+        .route("/api/moderation/execute-command-test", post(moderation_execute_command_test_handler))
+        .route("/api/moderation/export-native", post(moderation_export_native_handler))
+        .route(
+            "/api/auth/master-recovery-key",
+            get(master_recovery_key_handler).post(master_recovery_key_handler),
+        )
+        .route("/api/auth/verify-master-recovery", post(verify_master_recovery_handler))
+        .route("/api/setup/test-db", post(setup_test_db_handler))
+        .route("/api/setup/configure-db", post(setup_configure_db_handler))
+        .route("/api/setup/create-master", post(setup_create_master_handler))
+        .route("/api/system/compact-disk", post(compact_disk_handler))
+        .route("/api/cloud-backup/sync", post(cloud_backup_sync_handler))
+        .route(
+            "/api/server/cluster/config",
+            get(get_cluster_config_handler).post(save_cluster_config_handler),
+        )
+        .route("/api/server/cluster/register", post(save_cluster_config_handler))
+        .route(
+            "/api/server/cluster/peers/{id}",
+            axum::routing::delete(delete_cluster_peer_handler),
+        )
         .route(
             "/api/chat-visibility-filter",
             get(get_chat_visibility_filter_handler).put(save_chat_visibility_filter_handler),

@@ -5004,6 +5004,33 @@ export default function App() {
         window.dispatchEvent(new CustomEvent('arma:webhooks_realtime', { detail: event.data }));
       } else if (event.type === 'team:templates_updated' && event.data?.templates) {
         setTeamQuickTemplates(event.data.templates);
+      } else if (
+        (event.type === 'player:report' ||
+          event.type === 'team:reports_updated' ||
+          event.type === 'team:pinboard_updated') &&
+        typeof window !== 'undefined'
+      ) {
+        if (event.type === 'player:report' && event.data) {
+          const rPlayer = event.data.playerName || 'Игрок';
+          const rSrv = event.data.serverName || 'сервере';
+          const rMsg = event.data.message || '';
+          showToast(`🚨 Жалоба от ${rPlayer} (${rSrv}): ${rMsg}`);
+        }
+        window.dispatchEvent(new CustomEvent('arma:team_ops_realtime', { detail: event }));
+      } else if (event.type === 'server:fps_watchdog' && event.data) {
+        showToast(
+          `⚠️ Просадка FPS (Watchdog): ${event.data.serverName || 'Сервер'} — ${event.data.fps ?? '?'} FPS`
+        );
+      } else if (event.type === 'task:executed' && event.data) {
+        if (event.data.taskId) {
+          injectRealtimeTaskEvent({
+            action: 'save',
+            task: {
+              id: event.data.taskId,
+              lastExecuted: event.data.executedAt || new Date().toISOString(),
+            },
+          });
+        }
       } else if (event.type === 'chat_visibility_filter:updated' && event.data) {
         const viewerRole = currentUserRef.current?.role || '';
         injectRealtimeChatVisibilityFilterConfigEvent(event.data, viewerRole);
