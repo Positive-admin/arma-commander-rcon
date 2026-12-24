@@ -938,11 +938,10 @@ const VirtualizedChatFeed: React.FC<
     []
   );
 
+  const lastScrollTopRef = useRef<number>(0);
+
   const handleRowsRendered = useCallback(
     (visibleRows: { startIndex: number; stopIndex: number }) => {
-      const prev = prevRangeRef.current;
-      const movedDown = visibleRows.stopIndex > prev.stopIndex;
-      const movedUp = visibleRows.startIndex < prev.startIndex;
       prevRangeRef.current = visibleRows;
 
       if (onVisibleRangeChange) {
@@ -951,33 +950,30 @@ const VirtualizedChatFeed: React.FC<
       if (onTopVisibilityChange) {
         onTopVisibilityChange(visibleRows.startIndex <= 1 && !hasMoreTop);
       }
-      if (
-        hasMoreTop &&
-        onLoadTop &&
-        visibleRows.startIndex <= 15 &&
-        (movedUp || prev.startIndex > 15 || messages.length <= 40)
-      ) {
-        onLoadTop();
-      }
-      if (
-        hasMore &&
-        visibleRows.stopIndex >= Math.max(0, messages.length - 30) &&
-        (movedDown || visibleRows.stopIndex >= Math.max(0, messages.length - 18))
-      ) {
-        onLoadMore();
-      }
     },
-    [hasMore, hasMoreTop, messages.length, onLoadMore, onLoadTop, onTopVisibilityChange, onVisibleRangeChange]
+    [hasMoreTop, onTopVisibilityChange, onVisibleRangeChange]
   );
 
   const handleListScroll = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
       const el = e.currentTarget;
       if (!el) return;
-      if (hasMoreTop && onLoadTop && el.scrollTop <= 260) {
+      const curTop = el.scrollTop;
+      const prevTop = lastScrollTopRef.current;
+      lastScrollTopRef.current = curTop;
+
+      const scrollingUp = curTop < prevTop;
+      const scrollingDown = curTop > prevTop;
+
+      if (hasMoreTop && onLoadTop && scrollingUp && curTop <= 180) {
         onLoadTop();
       }
-      if (hasMore && el.scrollTop + el.clientHeight >= el.scrollHeight - 420) {
+      if (
+        hasMore &&
+        scrollingDown &&
+        curTop > 100 &&
+        curTop + el.clientHeight >= el.scrollHeight - 280
+      ) {
         onLoadMore();
       }
     },
@@ -9703,10 +9699,10 @@ export default function App() {
 
   const formatIsoDateOnly = (date: Date): string => getMoscowDateKey(date);
 
-  // --- Chat Date Range Filter & Automatic Background Sliding-Window DB Pagination (LRU-Bounded) ---
-  const CHAT_BATCH_SIZE = 150;
-  const CHAT_RAM_WINDOW_LIMIT = 600;
-  const CHAT_BG_WARM_TARGET = 350;
+  // --- Chat Date Range Filter & Sliding-Window DB Pagination (LRU-Bounded) ---
+  const CHAT_BATCH_SIZE = 200;
+  const CHAT_RAM_WINDOW_LIMIT = 2500;
+  const CHAT_BG_WARM_TARGET = 200;
   const [chatDatePreset, setChatDatePreset] = useState<'all' | 'today' | 'yesterday' | '3days' | '7days' | 'custom'>('all');
   const [chatStartDate, setChatStartDate] = useState<string>('');
   const [chatEndDate, setChatEndDate] = useState<string>('');
@@ -12028,7 +12024,7 @@ export default function App() {
           totalCount: -1,
         };
 
-        const maxHops = 5;
+        const maxHops = 3;
         for (let hop = 0; hop < maxHops; hop++) {
           const res = await fetchChatWindowChunkFromMariaDB({
             ...sqlParams,
@@ -12443,7 +12439,7 @@ export default function App() {
         newestDbTimestamp: null,
         totalCount: -1,
       };
-      const maxInternalHops = 15;
+      const maxInternalHops = 3;
       for (let hop = 0; hop < maxInternalHops; hop++) {
         const res = await fetchChatWindowChunkFromMariaDB({
           ...sqlParams,
@@ -12557,7 +12553,8 @@ export default function App() {
         let finalWindow = mergedDesc;
         let trimmedFromTop = 0;
 
-        if (mergedDesc.length > CHAT_RAM_WINDOW_LIMIT) {
+        // NEVER evict newest messages from the top unless the user has scrolled far down (> 400 rows)
+        if (mergedDesc.length > CHAT_RAM_WINDOW_LIMIT && chatVisibleRangeRef.current.startIndex > 400) {
           trimmedFromTop = mergedDesc.length - CHAT_RAM_WINDOW_LIMIT;
           finalWindow = mergedDesc.slice(trimmedFromTop);
           if (trimmedFromTop > 0) {
@@ -12632,20 +12629,11 @@ export default function App() {
       } catch {
         // ignore transient error
       } finally {
-        lastWindowFetchAtRef.current = Date.now();
-        isWindowFetchInFlightRef.current = false;
-        setIsLoadingOlderChats(false);
-        const queued = pendingEdgeLoadRef.current;
-        pendingEdgeLoadRef.current = null;
-        if (queued === 'older' && consecutiveEmptyChunkFetchRef.current === 0) {
-          requestAnimationFrame(() => {
-            setTimeout(() => {
-              const el = chatListRef.current?.element as HTMLDivElement | null | undefined;
-              if (el && el.scrollTop + el.clientHeight >= el.scrollHeight - 420) {
-                void handleLoadOlderWindowChunk(true);
-              }
-            }, 90);
-          });
+        if (reqSeq === chatWindowRequestSeqRef.current) {
+          lastWindowFetchAtRef.current = Date.now();
+          isWindowFetchInFlightRef.current = false;
+          setIsLoadingOlderChats(false);
+          pendingEdgeLoadRef.current = null;
         }
       }
     },
@@ -12777,20 +12765,11 @@ export default function App() {
       } catch {
         // ignore transient error
       } finally {
-        lastWindowFetchAtRef.current = Date.now();
-        isWindowFetchInFlightRef.current = false;
-        setIsLoadingNewerChats(false);
-        const queued = pendingEdgeLoadRef.current;
-        pendingEdgeLoadRef.current = null;
-        if (queued === 'newer' && consecutiveEmptyChunkFetchRef.current === 0) {
-          requestAnimationFrame(() => {
-            setTimeout(() => {
-              const el = chatListRef.current?.element as HTMLDivElement | null | undefined;
-              if (el && el.scrollTop <= 280) {
-                void handleLoadNewerWindowChunk(true);
-              }
-            }, 90);
-          });
+        if (reqSeq === chatWindowRequestSeqRef.current) {
+          lastWindowFetchAtRef.current = Date.now();
+          isWindowFetchInFlightRef.current = false;
+          setIsLoadingNewerChats(false);
+          pendingEdgeLoadRef.current = null;
         }
       }
     },
@@ -12910,81 +12889,8 @@ export default function App() {
     buildChatSqlQueryParams,
   ]);
 
-  // Proactive background prefetcher: seamlessly pre-loads chat chunks without evicting top & ping-ponging
-  useEffect(() => {
-    if (!currentUser?.id) return;
-    if (isLoadingOlderChats || isLoadingNewerChats || isLoadingChatIntervalFromDb) return;
-    if (isWindowFetchInFlightRef.current) return;
-    if (consecutiveEmptyChunkFetchRef.current >= 3) return;
-    if (chatWindowMode !== 'history_window') return;
-
-    const bottomHasMore =
-      chatSortOrder === 'oldest' ? chatWindowMeta.hasMoreNewer : chatWindowMeta.hasMoreOlder;
-    const topHasMore =
-      chatSortOrder === 'oldest' ? chatWindowMeta.hasMoreOlder : chatWindowMeta.hasMoreNewer;
-
-    const triggerBottomLoad = () => {
-      if (chatSortOrder === 'oldest') {
-        void handleLoadNewerWindowChunk(true);
-      } else {
-        void handleLoadOlderWindowChunk(true);
-      }
-    };
-    const triggerTopLoad = () => {
-      if (chatSortOrder === 'oldest') {
-        void handleLoadOlderWindowChunk(true);
-      } else {
-        void handleLoadNewerWindowChunk(true);
-      }
-    };
-
-    const el = chatListRef.current?.element as HTMLDivElement | null | undefined;
-    const hasNoOverflow = Boolean(
-      bottomHasMore &&
-      !topHasMore &&
-      el &&
-      el.scrollHeight <= el.clientHeight + 24 &&
-      historyWindowRawMessages.length < CHAT_RAM_WINDOW_LIMIT - CHAT_BATCH_SIZE - 50
-    );
-    const needsWarmBuffer =
-      bottomHasMore &&
-      !topHasMore &&
-      historyWindowRawMessages.length < Math.min(CHAT_BG_WARM_TARGET, CHAT_RAM_WINDOW_LIMIT - CHAT_BATCH_SIZE - 50) &&
-      displayedChatLogs.length < CHAT_BG_WARM_TARGET;
-    const { startIndex, stopIndex } = chatVisibleRangeRef.current;
-    const nearBottomBuffer =
-      bottomHasMore &&
-      displayedChatLogs.length > 0 &&
-      stopIndex >= Math.max(0, displayedChatLogs.length - 25);
-    const nearTopBuffer =
-      topHasMore &&
-      !isChatAtTop &&
-      displayedChatLogs.length > 0 &&
-      startIndex <= 10;
-
-    if (needsWarmBuffer || hasNoOverflow || nearBottomBuffer) {
-      const timer = setTimeout(triggerBottomLoad, 160);
-      return () => clearTimeout(timer);
-    }
-    if (nearTopBuffer) {
-      const timer = setTimeout(triggerTopLoad, 160);
-      return () => clearTimeout(timer);
-    }
-  }, [
-    currentUser?.id,
-    chatWindowMode,
-    chatSortOrder,
-    chatWindowMeta.hasMoreOlder,
-    chatWindowMeta.hasMoreNewer,
-    historyWindowRawMessages.length,
-    displayedChatLogs.length,
-    isChatAtTop,
-    isLoadingOlderChats,
-    isLoadingNewerChats,
-    isLoadingChatIntervalFromDb,
-    handleLoadOlderWindowChunk,
-    handleLoadNewerWindowChunk,
-  ]);
+  // Background prefetcher intentionally disabled: user scroll in handleListScroll triggers pagination cleanly
+  // without evicting top messages or causing scroll jump ping-pong loops.
 
   const evictHistoryWindowByLru = useCallback(
     (
@@ -13078,10 +12984,14 @@ export default function App() {
     [displayedChatLogs]
   );
 
-  // Immediately enforce automatic LRU eviction when sliding window exceeds RAM cap
+  // Only enforce automatic LRU eviction when user has scrolled far down (> 400 rows) AND window exceeds RAM cap
   useEffect(() => {
     if (isWindowFetchInFlightRef.current) return;
-    if (chatWindowMode === 'history_window' && historyWindowRawMessages.length > CHAT_RAM_WINDOW_LIMIT) {
+    if (
+      chatWindowMode === 'history_window' &&
+      historyWindowRawMessages.length > CHAT_RAM_WINDOW_LIMIT &&
+      chatVisibleRangeRef.current.startIndex > 400
+    ) {
       evictHistoryWindowByLru(historyWindowRawMessages, chatVisibleRangeRef.current, true);
     }
   }, [chatWindowMode, historyWindowRawMessages, evictHistoryWindowByLru]);

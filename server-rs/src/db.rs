@@ -1488,9 +1488,19 @@ pub async fn mutate_mariadb(
                 }
             }
 
+            let auto_msg_sql = "(LOWER(`channel`) IN ('auto_dispatch', 'auto_message') OR `sender_guid` = 'auto-dispatch' OR LOWER(`sender_name`) LIKE '%auto-dispatch%' OR LOWER(`sender_name`) LIKE '%авто-сообщение%' OR LOWER(`sender_name`) LIKE '%rcon scheduler%' OR LOWER(`message`) LIKE '%доставлено по rcon%')";
+            let sys_msg_sql = "(LOWER(`channel`) IN ('admin', 'system') OR `sender_guid` IN ('rcon-broadcast', 'rcon-system-broadcast') OR LOWER(`sender_name`) LIKE '%[battleye%' OR LOWER(`sender_name`) LIKE '%[система]%' OR `message` LIKE '%[ИГРОК ПОДКЛЮЧИЛСЯ]%' OR `message` LIKE '%[ИГРОК ОТКЛЮЧИЛСЯ]%' OR `message` LIKE '%[ВХОД]%' OR `message` LIKE '%[ВЫХОД]%' OR `message` LIKE '%[ПОПЫТКА ВХОДА ОТКЛОНЕНА]%')";
+            let admin_interactive_sql = "(`sender_guid` IN ('admin-console', 'admin-pm') OR `sender_name` LIKE '[Админ%' OR `sender_name` LIKE '[ЛС%')";
+
             if !channel.is_empty() && !channel.eq_ignore_ascii_case("all") {
                 if channel.eq_ignore_ascii_case("players_only") {
-                    base_where.push_str(" AND LOWER(`channel`) NOT IN ('system', 'auto_message', 'admin_team', 'admin_dm')");
+                    base_where.push_str(" AND LOWER(`channel`) NOT IN ('admin_team', 'admin_dm')");
+                    base_where.push_str(&format!(" AND NOT {auto_msg_sql}"));
+                    base_where.push_str(&format!(" AND (NOT {sys_msg_sql} OR {admin_interactive_sql})"));
+                } else if channel.eq_ignore_ascii_case("auto_dispatch") || channel.eq_ignore_ascii_case("auto_message") {
+                    base_where.push_str(&format!(" AND {auto_msg_sql}"));
+                } else if channel.eq_ignore_ascii_case("admin") || channel.eq_ignore_ascii_case("system") {
+                    base_where.push_str(&format!(" AND ({sys_msg_sql} OR {admin_interactive_sql}) AND NOT {auto_msg_sql}"));
                 } else {
                     base_where.push_str(" AND LOWER(`channel`) = LOWER(?)");
                     base_binds.push(SqlBind::Str(channel.clone()));
@@ -1500,10 +1510,22 @@ pub async fn mutate_mariadb(
             }
 
             if !exclude_channels.is_empty() {
-                let ph = vec!["?"; exclude_channels.len()].join(",");
-                base_where.push_str(&format!(" AND LOWER(`channel`) NOT IN ({ph})"));
+                let mut plain_excludes: Vec<String> = Vec::new();
                 for ec in &exclude_channels {
-                    base_binds.push(SqlBind::Str(ec.clone()));
+                    if ec == "auto_dispatch" || ec == "auto_message" {
+                        base_where.push_str(&format!(" AND NOT {auto_msg_sql}"));
+                    } else if ec == "admin" || ec == "system" {
+                        base_where.push_str(&format!(" AND (NOT {sys_msg_sql} OR {admin_interactive_sql})"));
+                    } else {
+                        plain_excludes.push(ec.clone());
+                    }
+                }
+                if !plain_excludes.is_empty() {
+                    let ph = vec!["?"; plain_excludes.len()].join(",");
+                    base_where.push_str(&format!(" AND LOWER(`channel`) NOT IN ({ph})"));
+                    for ec in plain_excludes {
+                        base_binds.push(SqlBind::Str(ec));
+                    }
                 }
             }
 
