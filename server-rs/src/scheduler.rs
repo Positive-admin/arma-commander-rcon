@@ -158,6 +158,9 @@ pub fn spawn_scheduled_tasks_runner(state: AppState) {
                     )
                     .await;
             }
+
+            // Tick scheduled event countdowns (30 / 15 / 5 / 1 / 0 min auto-announcements)
+            crate::team_ops::tick_countdown_events(&state).await;
         }
     });
 }

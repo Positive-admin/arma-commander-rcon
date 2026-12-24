@@ -4,7 +4,9 @@ mod extras;
 mod rcon_manager;
 mod scheduler;
 mod state;
+mod team_ops;
 mod updates;
+mod webhooks;
 
 use arma_moderation_core::{ModerationProfile, ModerationRuntimeEngine};
 use auth::{
@@ -911,6 +913,48 @@ async fn mysql_mutate_handler(
     let action = body.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
     let res = mutate_mariadb(&state, action, &payload, &admin).await;
+    if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if action == "addBan" {
+            let p_name = payload.get("playerName").and_then(|v| v.as_str()).unwrap_or("Игрок");
+            let p_guid = payload.get("targetGuid").and_then(|v| v.as_str()).unwrap_or("—");
+            let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("Без причины");
+            let dur = payload.get("duration").and_then(|v| v.as_str()).unwrap_or("Навсегда");
+            let srv = payload.get("serverName").and_then(|v| v.as_str()).unwrap_or("Сервер");
+            webhooks::dispatch_webhook_event(
+                state.clone(),
+                webhooks::WebhookEventKind::Ban,
+                format!("🔨 Выдан бан: {p_name}"),
+                format!(
+                    "Сервер: {srv}\nСрок: {dur}\nПричина: {reason}\nGUID: {p_guid}\nВыдал: {}",
+                    admin.nickname
+                ),
+                0xEF4444,
+            );
+        } else if action == "unbanPlayer" {
+            let p_name = payload.get("playerName").and_then(|v| v.as_str()).unwrap_or("Игрок");
+            let reason = payload.get("unbanReason").and_then(|v| v.as_str()).unwrap_or("Снят администратором");
+            webhooks::dispatch_webhook_event(
+                state.clone(),
+                webhooks::WebhookEventKind::Unban,
+                format!("✅ Снят бан: {p_name}"),
+                format!("Причина снятия: {reason}\nСнял: {}", admin.nickname),
+                0x10B981,
+            );
+        } else if action == "addComment" {
+            let p_name = payload.get("playerName").and_then(|v| v.as_str()).unwrap_or("Игрок");
+            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let cat = payload.get("category").and_then(|v| v.as_str()).unwrap_or("info");
+            if !text.trim().is_empty() {
+                webhooks::dispatch_webhook_event(
+                    state.clone(),
+                    webhooks::WebhookEventKind::Comment,
+                    format!("📝 Новая заметка ({cat}): {p_name}"),
+                    format!("Текст: {text}\nАвтор: {}", admin.nickname),
+                    0x38BDF8,
+                );
+            }
+        }
+    }
     Json(res).into_response()
 }
 
@@ -1119,6 +1163,15 @@ async fn rcon_command_handler(
                     &client_ip_from_headers(&headers),
                 )
                 .await;
+            if cmd_str.to_ascii_lowercase().starts_with("kick ") {
+                webhooks::dispatch_webhook_event(
+                    state.clone(),
+                    webhooks::WebhookEventKind::Kick,
+                    format!("👢 Кик игрока на сервере {}", target.name),
+                    format!("Команда: {cmd_str}\nАдминистратор: {}", admin.nickname),
+                    0xF59E0B,
+                );
+            }
             Json(json!({
                 "success": true,
                 "authenticated": true,
@@ -1489,6 +1542,15 @@ pub async fn run_server_with_shutdown(
     let local_ip = extras::detect_local_ipv4();
     let log_dir_final = data_dir.clone();
 
+    let initial_webhook_cfg: webhooks::WebhookConfig = if let Some(ref pool) = initial_pool {
+        load_kv_json(pool, webhooks::KV_KEY_WEBHOOKS)
+            .await
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    } else {
+        webhooks::WebhookConfig::default()
+    };
+
     let state = AppState {
         started_at: Utc::now(),
         listening_port: port,
@@ -1517,6 +1579,10 @@ pub async fn run_server_with_shutdown(
             last_error: String::new(),
             updated_at: Utc::now().to_rfc3339(),
         })),
+        webhook_config: Arc::new(RwLock::new(initial_webhook_cfg)),
+        last_online_state: Arc::new(RwLock::new(HashMap::new())),
+        presence_map: Arc::new(RwLock::new(HashMap::new())),
+        low_fps_tracker: Arc::new(RwLock::new(HashMap::new())),
         sse_tx,
     };
 
@@ -1583,6 +1649,39 @@ pub async fn run_server_with_shutdown(
             "/api/chat-visibility-filter",
             get(get_chat_visibility_filter_handler).put(save_chat_visibility_filter_handler),
         )
+        .route(
+            "/api/webhooks/config",
+            get(webhooks::get_webhooks_config_handler).post(webhooks::save_webhooks_config_handler),
+        )
+        .route("/api/webhooks/test", post(webhooks::test_webhooks_handler))
+        .route(
+            "/api/team/quick-templates",
+            get(webhooks::get_quick_templates_handler).post(webhooks::save_quick_templates_handler),
+        )
+        .route("/api/team/reports", get(team_ops::list_reports_handler))
+        .route("/api/team/reports/{id}/claim", post(team_ops::claim_report_handler))
+        .route("/api/team/reports/{id}/resolve", post(team_ops::resolve_report_handler))
+        .route("/api/team/reports/{id}", axum::routing::delete(team_ops::delete_report_handler))
+        .route(
+            "/api/team/pinboard",
+            get(team_ops::list_pinboard_handler).post(team_ops::add_pinboard_handler),
+        )
+        .route("/api/team/pinboard/{id}", axum::routing::delete(team_ops::delete_pinboard_handler))
+        .route(
+            "/api/team/presence",
+            get(team_ops::get_presence_handler).post(team_ops::update_presence_handler),
+        )
+        .route(
+            "/api/team/warnings",
+            get(team_ops::list_warnings_handler).post(team_ops::add_warning_handler),
+        )
+        .route(
+            "/api/team/events",
+            get(team_ops::list_events_handler).post(team_ops::add_event_handler),
+        )
+        .route("/api/team/events/{id}", axum::routing::delete(team_ops::delete_event_handler))
+        .route("/api/team/admin-kpi", get(team_ops::admin_kpi_handler))
+        .route("/api/rcon/global-ban", post(team_ops::global_ban_handler))
         .route("/api/updates/status", get(updates::updates_status_handler))
         .route("/api/updates/upload", post(updates::upload_update_asset))
         .route(

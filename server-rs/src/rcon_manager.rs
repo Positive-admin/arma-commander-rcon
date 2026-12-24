@@ -302,10 +302,55 @@ pub async fn ensure_persistent_session(
                                     }
                                 }
                                 if !actions.is_empty() {
+                                    let action_summary = format!("Сработала BattlEye модерация ({} действ.) на игроке {}", actions.len(), sender_name);
                                     dispatch_moderation_actions(&sess_for_task, actions).await;
                                     st.broadcast_event("moderation:audit_entry", json!({ "serverId": srv_clone.id }), json!({})).await;
+                                    crate::webhooks::dispatch_webhook_event(
+                                        st.clone(),
+                                        crate::webhooks::WebhookEventKind::Moderation,
+                                        format!("🛡️ BattlEye модерация • {}", srv_clone.name),
+                                        format!("{action_summary}\nСообщение: {message_body}"),
+                                        0xF59E0B,
+                                    );
                                 }
                             }
+                        }
+
+                        // 5. Player report keyword detection (!report / !admin / !жалоба)
+                        let msg_lower = message_body.to_lowercase();
+                        let report_kws = st.webhook_config.read().await.report_keywords.clone();
+                        if report_kws.iter().any(|kw| !kw.trim().is_empty() && msg_lower.contains(&kw.trim().to_lowercase())) {
+                            let ticket = crate::team_ops::create_report_ticket_internal(
+                                &st,
+                                &srv_clone.id,
+                                &srv_clone.name,
+                                &sender_name,
+                                &sender_guid,
+                                sender_slot as i32,
+                                &message_body,
+                            )
+                            .await;
+                            st.broadcast_event(
+                                "player:report",
+                                json!({
+                                    "id": ticket.id,
+                                    "serverId": srv_clone.id,
+                                    "serverName": srv_clone.name,
+                                    "senderName": sender_name,
+                                    "senderGuid": sender_guid,
+                                    "message": message_body,
+                                    "timestampMs": now_ms,
+                                }),
+                                json!({ "serverId": srv_clone.id }),
+                            )
+                            .await;
+                            crate::webhooks::dispatch_webhook_event(
+                                st.clone(),
+                                crate::webhooks::WebhookEventKind::PlayerReport,
+                                format!("🚨 Жалоба игрока на сервере {}", srv_clone.name),
+                                format!("Игрок: {sender_name}\nСообщение: {message_body}"),
+                                0xF97316,
+                            );
                         }
                     }
                 }
@@ -318,6 +363,33 @@ pub async fn ensure_persistent_session(
         srv.name, srv.ip, srv.rcon_port
     );
     Some(session_arc)
+}
+
+/// Formats multi-chunk RCON responses into clean Russian text without duplicating "Delivered".
+fn format_rcon_responses(out: Vec<String>) -> String {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in out {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let normalized = if t.eq_ignore_ascii_case("delivered") {
+                "Доставлено".to_string()
+            } else {
+                t.to_string()
+            };
+            if normalized == "Доставлено" && cleaned.iter().any(|x| x == "Доставлено") {
+                continue;
+            }
+            cleaned.push(normalized);
+        }
+    }
+    if cleaned.is_empty() {
+        "Доставлено".to_string()
+    } else {
+        cleaned.join("\n")
+    }
 }
 
 /// Executes an RCON command on `srv`, reusing its persistent session if open (faster & zero extra login overhead)
@@ -342,7 +414,7 @@ pub async fn execute_rcon_on_server(
                 Err(e) => return Err(e.to_string()),
             }
         }
-        return Ok(out.join("\n"));
+        return Ok(format_rcon_responses(out));
     }
 
     let addr: SocketAddr = format!("{}:{}", srv.ip.trim(), srv.rcon_port)
@@ -358,7 +430,7 @@ pub async fn execute_rcon_on_server(
             Err(e) => return Err(e.to_string()),
         }
     }
-    Ok(out.join("\n"))
+    Ok(format_rcon_responses(out))
 }
 
 /// Inspects a single configured Arma server via Steam A2S + persistent BattlEye UDP RCON,
@@ -563,6 +635,59 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
         .bind(&srv.id)
         .execute(&pool)
         .await;
+    }
+
+    // Detect online/offline transitions for Discord/Telegram server status alerts
+    {
+        let mut status_map = state.last_online_state.write().await;
+        if let Some(prev_online) = status_map.insert(srv.id.clone(), is_online) {
+            if prev_online && !is_online {
+                crate::webhooks::dispatch_webhook_event(
+                    state.clone(),
+                    crate::webhooks::WebhookEventKind::ServerDown,
+                    format!("🔴 Сервер недоступен: {}", srv.name),
+                    format!("Сервер {} ({}:{}) перешёл в статус ОФФЛАЙН.", srv.name, srv.ip, srv.port),
+                    0xEF4444,
+                );
+            } else if !prev_online && is_online {
+                crate::webhooks::dispatch_webhook_event(
+                    state.clone(),
+                    crate::webhooks::WebhookEventKind::ServerUp,
+                    format!("🟢 Сервер восстановлен: {}", srv.name),
+                    format!("Сервер {} ({}:{}) снова ОНЛАЙН. Карта: {}, игроков: {}/{}.", srv.name, srv.ip, srv.port, current_map, players_count, max_players),
+                    0x10B981,
+                );
+            }
+        }
+    }
+
+    // FPS Watchdog: detect sustained low server FPS (< 12 FPS for 3 consecutive polls, 10-min cooldown)
+    if is_online && srv.server_fps > 0 && srv.server_fps < 12 {
+        let mut fps_map = state.low_fps_tracker.write().await;
+        let entry = fps_map.entry(srv.id.clone()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= 3 && now_ms - entry.1 >= 600_000 {
+            entry.1 = now_ms;
+            crate::webhooks::dispatch_webhook_event(
+                state.clone(),
+                crate::webhooks::WebhookEventKind::FpsDrop,
+                format!("⚠️ Просадка FPS (Watchdog): {}", srv.name),
+                format!(
+                    "Сервер {} держит низкий FPS ({} FPS) при {} игроках. Рекомендуется проверка или рестарт.",
+                    srv.name, srv.server_fps, players_count
+                ),
+                0xF59E0B,
+            );
+            state
+                .broadcast_event(
+                    "server:fps_watchdog",
+                    json!({ "serverId": srv.id, "serverName": srv.name, "fps": srv.server_fps }),
+                    json!({ "serverId": srv.id }),
+                )
+                .await;
+        }
+    } else if is_online && srv.server_fps >= 15 {
+        state.low_fps_tracker.write().await.remove(&srv.id);
     }
 
     state

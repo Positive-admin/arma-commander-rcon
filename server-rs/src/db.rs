@@ -1149,6 +1149,7 @@ pub async fn mutate_mariadb(
                     && (channel.eq_ignore_ascii_case("system")
                         || sender.contains("BATTLEYE")
                         || sender.contains("AUTO-DISPATCH")
+                        || sender.contains("АВТО-СООБЩЕНИЕ")
                         || sender.contains("BROADCAST")))
             {
                 Ok(json!({ "success": true, "filtered": true }))
@@ -1203,22 +1204,212 @@ pub async fn mutate_mariadb(
             }
         }
         "fetchChatsByCursor" => {
-            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(200).clamp(1, 600);
-            load_chat_json(&pool, limit)
+            let page_size = payload
+                .get("pageSize")
+                .or_else(|| payload.get("limit"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(100)
+                .clamp(1, 1000);
+            let cursor_ts = payload
+                .get("cursor")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let server_id = str_field("serverId");
+            let channel = str_field("channel");
+            let search = str_field("search").trim().to_string();
+            let exclude_admin = payload
+                .get("excludeAdminHub")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let mut sql = String::from(
+                "SELECT `id`, `server_id`, `server_name`, `channel`, `sender_name`, `sender_guid`, `message`, `timestamp_ms`
+                 FROM `game_chat_logs` WHERE 1=1",
+            );
+            if cursor_ts > 0 {
+                sql.push_str(" AND `timestamp_ms` < ?");
+            }
+            if !server_id.is_empty() && server_id != "all" {
+                sql.push_str(" AND `server_id` = ?");
+            }
+            if !channel.is_empty() && !channel.eq_ignore_ascii_case("all") {
+                sql.push_str(" AND LOWER(`channel`) = LOWER(?)");
+            } else if exclude_admin {
+                sql.push_str(" AND `channel` NOT IN ('admin_team', 'admin_dm')");
+            }
+            if !search.is_empty() {
+                sql.push_str(" AND (`message` LIKE ? OR `sender_name` LIKE ? OR `sender_guid` LIKE ?)");
+            }
+            sql.push_str(" ORDER BY `timestamp_ms` DESC LIMIT ?");
+
+            let mut q = sqlx::query(&sql);
+            if cursor_ts > 0 {
+                q = q.bind(cursor_ts);
+            }
+            if !server_id.is_empty() && server_id != "all" {
+                q = q.bind(&server_id);
+            }
+            if !channel.is_empty() && !channel.eq_ignore_ascii_case("all") {
+                q = q.bind(&channel);
+            }
+            let pattern = format!("%{search}%");
+            if !search.is_empty() {
+                q = q.bind(&pattern).bind(&pattern).bind(&pattern);
+            }
+            q = q.bind(page_size + 1);
+
+            q.fetch_all(&pool)
                 .await
-                .map(|items| json!({ "success": true, "items": items, "chatLogs": items, "hasMore": false }))
+                .map(|rows| {
+                    let has_more = rows.len() as i64 > page_size;
+                    let items: Vec<Value> = rows
+                        .into_iter()
+                        .take(page_size as usize)
+                        .map(|r| {
+                            let ts = r.try_get::<i64, _>("timestamp_ms").unwrap_or(0);
+                            json!({
+                                "id": r.try_get::<String, _>("id").unwrap_or_default(),
+                                "serverId": r.try_get::<String, _>("server_id").unwrap_or_default(),
+                                "serverName": r.try_get::<Option<String>, _>("server_name").ok().flatten().unwrap_or_default(),
+                                "channel": r.try_get::<String, _>("channel").unwrap_or_else(|_| "global".into()),
+                                "senderName": r.try_get::<String, _>("sender_name").unwrap_or_default(),
+                                "senderGuid": r.try_get::<String, _>("sender_guid").unwrap_or_default(),
+                                "message": r.try_get::<String, _>("message").unwrap_or_default(),
+                                "timestamp": ts,
+                                "timestampMs": ts,
+                            })
+                        })
+                        .collect();
+                    let next_cursor = items
+                        .last()
+                        .and_then(|m| m.get("timestampMs").and_then(|v| v.as_i64()))
+                        .unwrap_or(0);
+                    json!({
+                        "success": true,
+                        "items": items,
+                        "chatLogs": items,
+                        "hasMore": has_more,
+                        "hasMoreOlder": has_more,
+                        "nextCursor": next_cursor,
+                    })
+                })
+                .map_err(|e| e.to_string())
         }
         "fetchBansByCursor" => {
-            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(200).clamp(1, 600);
-            load_bans_json(&pool, limit)
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100).clamp(1, 500);
+            let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+            let search = str_field("search").trim().to_string();
+            let active_only = payload.get("activeOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let mut sql = String::from(
+                "SELECT `id`, `player_name`, `player_guid`, `ban_type`, `target_guid`, `target_ip`, `steam_id`,
+                        `reason`, `duration`, `admin_id`, `banned_by`, CAST(`banned_at` AS CHAR) AS banned_at_s,
+                        `expires_at`, `server_id`, `active`, `unban_type`, `unban_reason`, `unbanned_by`,
+                        `unbanned_by_admin_id`, `unbanned_at`
+                 FROM `player_bans` WHERE 1=1",
+            );
+            if active_only {
+                sql.push_str(" AND `active` = 1");
+            }
+            if !search.is_empty() {
+                sql.push_str(" AND (`player_name` LIKE ? OR `target_guid` LIKE ? OR `target_ip` LIKE ? OR `reason` LIKE ?)");
+            }
+            sql.push_str(" ORDER BY `banned_at` DESC LIMIT ? OFFSET ?");
+
+            let mut q = sqlx::query(&sql);
+            let pat = format!("%{search}%");
+            if !search.is_empty() {
+                q = q.bind(&pat).bind(&pat).bind(&pat).bind(&pat);
+            }
+            q = q.bind(limit + 1).bind(offset);
+
+            q.fetch_all(&pool)
                 .await
-                .map(|items| json!({ "success": true, "items": items, "bans": items, "hasMore": false }))
+                .map(|rows| {
+                    let has_more = rows.len() as i64 > limit;
+                    let items: Vec<Value> = rows
+                        .into_iter()
+                        .take(limit as usize)
+                        .map(|r| {
+                            json!({
+                                "id": r.try_get::<String, _>("id").unwrap_or_default(),
+                                "playerName": r.try_get::<String, _>("player_name").unwrap_or_default(),
+                                "playerGuid": r.try_get::<Option<String>, _>("player_guid").ok().flatten().unwrap_or_default(),
+                                "banType": r.try_get::<String, _>("ban_type").unwrap_or_else(|_| "guid".into()),
+                                "targetGuid": r.try_get::<Option<String>, _>("target_guid").ok().flatten().unwrap_or_default(),
+                                "targetIp": r.try_get::<Option<String>, _>("target_ip").ok().flatten().unwrap_or_default(),
+                                "steamId": r.try_get::<Option<String>, _>("steam_id").ok().flatten().unwrap_or_default(),
+                                "reason": r.try_get::<String, _>("reason").unwrap_or_default(),
+                                "duration": r.try_get::<String, _>("duration").unwrap_or_default(),
+                                "adminId": r.try_get::<Option<String>, _>("admin_id").ok().flatten().unwrap_or_default(),
+                                "bannedBy": r.try_get::<String, _>("banned_by").unwrap_or_default(),
+                                "bannedAt": r.try_get::<Option<String>, _>("banned_at_s").ok().flatten().unwrap_or_default(),
+                                "expiresAt": r.try_get::<Option<String>, _>("expires_at").ok().flatten().unwrap_or_else(|| "PERMANENT".into()),
+                                "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_else(|| "all".into()),
+                                "active": r.try_get::<i8, _>("active").unwrap_or(1) != 0,
+                                "unbanType": r.try_get::<Option<String>, _>("unban_type").ok().flatten().unwrap_or_default(),
+                                "unbanReason": r.try_get::<Option<String>, _>("unban_reason").ok().flatten().unwrap_or_default(),
+                                "unbannedBy": r.try_get::<Option<String>, _>("unbanned_by").ok().flatten().unwrap_or_default(),
+                                "unbannedByAdminId": r.try_get::<Option<String>, _>("unbanned_by_admin_id").ok().flatten().unwrap_or_default(),
+                                "unbannedAt": r.try_get::<Option<String>, _>("unbanned_at").ok().flatten().unwrap_or_default(),
+                            })
+                        })
+                        .collect();
+                    json!({ "success": true, "items": items, "bans": items, "hasMore": has_more })
+                })
+                .map_err(|e| e.to_string())
         }
         "fetchCommentsByCursor" => {
-            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(200).clamp(1, 600);
-            load_comments_json(&pool, limit)
+            let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100).clamp(1, 500);
+            let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+            let search = str_field("search").trim().to_string();
+
+            let mut sql = String::from(
+                "SELECT `id`, `player_guid`, `steam_id`, `player_name`, `comment`, `admin_id`,
+                        `admin_name`, `admin_email`, `category`, `server_id`,
+                        CAST(`created_at` AS CHAR) AS created_at_s,
+                        CAST(`updated_at` AS CHAR) AS updated_at_s
+                 FROM `player_comments` WHERE 1=1",
+            );
+            if !search.is_empty() {
+                sql.push_str(" AND (`player_name` LIKE ? OR `player_guid` LIKE ? OR `comment` LIKE ? OR `admin_name` LIKE ?)");
+            }
+            sql.push_str(" ORDER BY `created_at` DESC LIMIT ? OFFSET ?");
+
+            let mut q = sqlx::query(&sql);
+            let pat = format!("%{search}%");
+            if !search.is_empty() {
+                q = q.bind(&pat).bind(&pat).bind(&pat).bind(&pat);
+            }
+            q = q.bind(limit + 1).bind(offset);
+
+            q.fetch_all(&pool)
                 .await
-                .map(|items| json!({ "success": true, "items": items, "comments": items, "hasMore": false }))
+                .map(|rows| {
+                    let has_more = rows.len() as i64 > limit;
+                    let items: Vec<Value> = rows
+                        .into_iter()
+                        .take(limit as usize)
+                        .map(|r| {
+                            json!({
+                                "id": r.try_get::<String, _>("id").unwrap_or_default(),
+                                "playerGuid": r.try_get::<String, _>("player_guid").unwrap_or_default(),
+                                "steamId": r.try_get::<Option<String>, _>("steam_id").ok().flatten().unwrap_or_default(),
+                                "playerName": r.try_get::<String, _>("player_name").unwrap_or_default(),
+                                "comment": r.try_get::<String, _>("comment").unwrap_or_default(),
+                                "adminId": r.try_get::<Option<String>, _>("admin_id").ok().flatten().unwrap_or_default(),
+                                "adminName": r.try_get::<String, _>("admin_name").unwrap_or_default(),
+                                "adminEmail": r.try_get::<Option<String>, _>("admin_email").ok().flatten().unwrap_or_default(),
+                                "category": r.try_get::<Option<String>, _>("category").ok().flatten().unwrap_or_else(|| "info".into()),
+                                "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_default(),
+                                "createdAt": r.try_get::<Option<String>, _>("created_at_s").ok().flatten().unwrap_or_default(),
+                                "updatedAt": r.try_get::<Option<String>, _>("updated_at_s").ok().flatten().unwrap_or_default(),
+                            })
+                        })
+                        .collect();
+                    json!({ "success": true, "items": items, "comments": items, "hasMore": has_more })
+                })
+                .map_err(|e| e.to_string())
         }
         "saveTask" => {
             let id = {

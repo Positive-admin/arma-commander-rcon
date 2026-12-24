@@ -264,6 +264,10 @@ pub struct AppState {
     pub rate_limiter: Arc<RwLock<LoginRateLimiter>>,
     pub geoip_cache: Arc<RwLock<HashMap<String, serde_json::Value>>>,
     pub upnp_state: Arc<RwLock<UpnpState>>,
+    pub webhook_config: Arc<RwLock<crate::webhooks::WebhookConfig>>,
+    pub last_online_state: Arc<RwLock<HashMap<String, bool>>>,
+    pub presence_map: Arc<RwLock<HashMap<String, crate::team_ops::AdminPresenceEntry>>>,
+    pub low_fps_tracker: Arc<RwLock<HashMap<String, (u32, i64)>>>,
     pub sse_tx: broadcast::Sender<String>,
 }
 

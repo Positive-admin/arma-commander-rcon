@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Server,
   Users,
@@ -23,6 +23,19 @@ import {
   UserX,
   Mail,
   Info,
+  ArrowLeft,
+  Filter,
+  Volume2,
+  VolumeX,
+  Bell,
+  Palette,
+  Trash2,
+  ChevronDown,
+  Download,
+  Sparkles,
+  RotateCcw,
+  Lock,
+  Fingerprint,
 } from 'lucide-react';
 import type {
   ArmaServer,
@@ -30,11 +43,88 @@ import type {
   ChatMessage,
   BanRecord,
   PlayerDossier,
+  PlayerComment,
+  ScheduledTask,
   AdminAccount,
+  ServerTelemetryPoint,
 } from '../types/arma';
-import { formatMoscowChatMessageTime } from '../utils/moscowTime';
+import type { UiThemeConfig, UiAnimationsConfig } from '../services/uiThemeService';
+import {
+  UI_THEME_PRESETS,
+  DEFAULT_UI_ANIMATIONS,
+  normalizeUiAnimations,
+} from '../services/uiThemeService';
+import {
+  AnimatedNumber,
+  ServerSparkline,
+  FpsHealthBadge,
+  analyzePlayerRisk,
+  findWatchlistMatch,
+} from './ModernUiWidgets';
+import { WebhookAndTemplatesPanel } from './WebhookAndTemplatesPanel';
+import { TeamOpsWorkspace } from './TeamOpsWorkspace';
+import {
+  DEFAULT_TEAM_QUICK_TEMPLATES,
+  triggerDeviceNotification,
+  isDevicePinEnabled,
+  setDevicePin,
+  clearDevicePin,
+  verifyDevicePin,
+  type TeamQuickTemplates,
+} from '../services/teamTemplatesService';
+import {
+  fetchChatWindowChunkFromMariaDB,
+  fetchBansByCursorFromMariaDB,
+  fetchCommentsByCursorFromMariaDB,
+  searchPlayerDossiersInMySQL,
+  toggleScheduledTask,
+  deletePlayerComment,
+  logChatMessage,
+} from '../services/armaDb';
+import {
+  buildClientServerApiUrl,
+  getActiveAdminAuthHeaders,
+} from '../services/clientServerConfig';
+import { formatMoscowChatMessageTime, getMoscowDateKey, shiftMoscowDateKey } from '../utils/moscowTime';
 
 export type MobileTabId = 'servers' | 'players' | 'chat' | 'bans_dossiers' | 'more';
+export type MobileSubScreen =
+  | null
+  | 'team_ops'
+  | 'moderation'
+  | 'schedule'
+  | 'comments'
+  | 'stats'
+  | 'admin_chat'
+  | 'settings'
+  | 'master';
+
+const CHAT_CHANNELS: { id: string; label: string }[] = [
+  { id: 'ALL', label: 'Все' },
+  { id: 'global', label: 'Общий' },
+  { id: 'side', label: 'Фракция' },
+  { id: 'command', label: 'Командный' },
+  { id: 'group', label: 'Группа' },
+  { id: 'vehicle', label: 'Транспорт' },
+  { id: 'direct', label: 'Прямой' },
+  { id: 'system', label: 'Система' },
+];
+
+const BUTTON_COLORS: { id: string; label: string; hex: string }[] = [
+  { id: 'amber', label: 'Янтарь', hex: '#f59e0b' },
+  { id: 'cyan', label: 'Циан', hex: '#06b6d4' },
+  { id: 'emerald', label: 'Изумруд', hex: '#10b981' },
+  { id: 'purple', label: 'Фиолет', hex: '#a855f7' },
+  { id: 'rose', label: 'Рубин', hex: '#f43f5e' },
+  { id: 'blue', label: 'Синий', hex: '#3b82f6' },
+];
+
+const SOUND_TONES: { id: string; label: string }[] = [
+  { id: 'soft_chime', label: 'Мягкий звон' },
+  { id: 'tactical_ping', label: 'Тактический пинг' },
+  { id: 'radar_blip', label: 'Радар' },
+  { id: 'subtle_click', label: 'Тихий клик' },
+];
 
 export interface MobileCommanderShellProps {
   currentUser: AdminAccount;
@@ -44,8 +134,23 @@ export interface MobileCommanderShellProps {
   chatLogs: ChatMessage[];
   bans: BanRecord[];
   dossiers: PlayerDossier[];
+  comments: PlayerComment[];
+  scheduledTasks: ScheduledTask[];
+  adminAccounts: AdminAccount[];
+  quickTemplates?: TeamQuickTemplates;
+  serverSparklineMap?: Record<string, number[]>;
+  telemetryHistory?: ServerTelemetryPoint[];
   isRefreshing: boolean;
   isMasterAdmin: boolean;
+  appVersion: string;
+  remoteVersion: string;
+  isNewerUpdateAvailable: boolean;
+  uiTheme: UiThemeConfig;
+  buttonColorTheme: string;
+  logFontFamily: 'mono' | 'sans' | 'consolas';
+  adminNotificationSettings: any;
+  onOpenCommandPalette?: () => void;
+  onTemplatesUpdated?: (next: TeamQuickTemplates) => void;
   getServerOnlineCount: (srv: ArmaServer) => number;
   getPlayerBanCount: (player: Player) => number;
   onSelectServer: (serverId: string) => void;
@@ -57,8 +162,15 @@ export interface MobileCommanderShellProps {
   onSendChatOrRcon: (server: ArmaServer, text: string, isRawCommand: boolean) => Promise<void>;
   onUnbanRecord: (ban: BanRecord) => void;
   onOpenDossierByGuid: (dossier: PlayerDossier) => void;
-  onJumpToDesktopTab: (tab: string) => void;
+  onOpenChatVisibilityFilter: () => void;
+  onOpenUpdateModal: () => void;
+  onSelectTheme: (theme: UiThemeConfig) => void;
+  onSelectButtonColor: (color: string) => void;
+  onSelectLogFont: (font: 'mono' | 'sans' | 'consolas') => void;
+  onUpdateNotifications: (patch: any) => void;
+  onTestNotificationSound: () => void;
   onSwitchToDesktopView: () => void;
+  onShowToast: (msg: string) => void;
   onLogout: () => void;
 }
 
@@ -70,8 +182,23 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   chatLogs,
   bans,
   dossiers,
+  comments,
+  scheduledTasks,
+  adminAccounts,
+  quickTemplates = DEFAULT_TEAM_QUICK_TEMPLATES,
+  serverSparklineMap = {},
+  telemetryHistory = [],
   isRefreshing,
   isMasterAdmin,
+  appVersion,
+  remoteVersion,
+  isNewerUpdateAvailable,
+  uiTheme,
+  buttonColorTheme,
+  logFontFamily,
+  adminNotificationSettings,
+  onOpenCommandPalette,
+  onTemplatesUpdated,
   getServerOnlineCount,
   getPlayerBanCount,
   onSelectServer,
@@ -83,24 +210,444 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   onSendChatOrRcon,
   onUnbanRecord,
   onOpenDossierByGuid,
-  onJumpToDesktopTab,
+  onOpenChatVisibilityFilter,
+  onOpenUpdateModal,
+  onSelectTheme,
+  onSelectButtonColor,
+  onSelectLogFont,
+  onUpdateNotifications,
+  onTestNotificationSound,
   onSwitchToDesktopView,
+  onShowToast,
   onLogout,
 }) => {
   const [tab, setTab] = useState<MobileTabId>('servers');
+  const [subScreen, setSubScreen] = useState<MobileSubScreen>(null);
+
+  // Players state
   const [playerQuery, setPlayerQuery] = useState('');
+  const [copiedKey, setCopiedKey] = useState('');
+
+  // Chat DB archive + filters state
   const [chatServerFilter, setChatServerFilter] = useState<string>('active');
+  const [chatChannelFilter, setChatChannelFilter] = useState<string>('ALL');
+  const [chatDatePreset, setChatDatePreset] = useState<'all' | 'today' | 'yesterday' | '3days' | '7days'>('all');
+  const [chatSearchQuery, setChatSearchQuery] = useState('');
+  const [chatFiltersOpen, setChatFiltersOpen] = useState(false);
+  const [dbChats, setDbChats] = useState<ChatMessage[]>([]);
+  const [dbChatLoading, setDbChatLoading] = useState(false);
+  const [dbChatHasMore, setDbChatHasMore] = useState(false);
+  const [dbChatTotal, setDbChatTotal] = useState<number>(0);
+  const [dbChatCursor, setDbChatCursor] = useState<number>(0);
   const [chatInput, setChatInput] = useState('');
   const [chatMode, setChatMode] = useState<'say' | 'rcon'>('say');
   const [isSendingChat, setIsSendingChat] = useState(false);
+
+  // Bans & Dossiers DB archive state
   const [banSubTab, setBanSubTab] = useState<'bans' | 'dossiers'>('bans');
+  const [banActiveOnly, setBanActiveOnly] = useState(true);
   const [banSearch, setBanSearch] = useState('');
-  const [copiedKey, setCopiedKey] = useState<string>('');
+  const [dbBans, setDbBans] = useState<BanRecord[]>([]);
+  const [dbBansLoading, setDbBansLoading] = useState(false);
+  const [dbBansHasMore, setDbBansHasMore] = useState(false);
+  const [dbDossiers, setDbDossiers] = useState<PlayerDossier[]>([]);
+  const [dbDossiersTotal, setDbDossiersTotal] = useState<number>(0);
+  const [dbDossiersLoading, setDbDossiersLoading] = useState(false);
+
+  // Comments DB archive state
+  const [commentSearch, setCommentSearch] = useState('');
+  const [dbComments, setDbComments] = useState<PlayerComment[]>([]);
+  const [dbCommentsLoading, setDbCommentsLoading] = useState(false);
+  const [dbCommentsHasMore, setDbCommentsHasMore] = useState(false);
+
+  // Admin Team Chat state
+  const [adminChatItems, setAdminChatItems] = useState<ChatMessage[]>([]);
+  const [adminChatLoading, setAdminChatLoading] = useState(false);
+  const [adminChatText, setAdminChatText] = useState('');
+
+  // BattlEye Moderation mobile state
+  const [modServerId, setModServerId] = useState<string>('');
+  const [modConfig, setModConfig] = useState<any>(null);
+  const [modAuditLogs, setModAuditLogs] = useState<any[]>([]);
+  const [modLoading, setModLoading] = useState(false);
+  const [modSaving, setModSaving] = useState(false);
+  const [mobileChatAnimNonce, setMobileChatAnimNonce] = useState(0);
+
+  // Pull-to-refresh state
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const pullStartYRef = useRef<number | null>(null);
+  const [pullDistance, setPullDistance] = useState(0);
+
+  // Swipe-to-act on player cards
+  const swipeStartRef = useRef<{ key: string; x: number; y: number } | null>(null);
+  const [swipedPlayerKey, setSwipedPlayerKey] = useState<{ key: string; dir: 'left' | 'right' } | null>(null);
+
+  // Device PIN / Biometric Lock state
+  const [pinEnabled, setPinEnabled] = useState<boolean>(() => isDevicePinEnabled());
+  const [isPinLocked, setIsPinLocked] = useState<boolean>(() => isDevicePinEnabled());
+  const [pinEntry, setPinEntry] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [newPinDraft, setNewPinDraft] = useState('');
+
+  const handlePinDigit = async (digit: string) => {
+    const next = (pinEntry + digit).slice(0, 4);
+    setPinEntry(next);
+    setPinError('');
+    if (next.length === 4) {
+      const ok = await verifyDevicePin(next);
+      if (ok) {
+        setIsPinLocked(false);
+        setPinEntry('');
+        setPinError('');
+      } else {
+        setPinError('Неверный PIN-код');
+        setPinEntry('');
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate([120, 50, 120]);
+        }
+      }
+    }
+  };
+
+  const handlePullTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    const el = mainScrollRef.current;
+    if (el && el.scrollTop <= 0 && e.touches.length === 1) {
+      pullStartYRef.current = e.touches[0].clientY;
+    } else {
+      pullStartYRef.current = null;
+    }
+  };
+
+  const handlePullTouchMove = (e: React.TouchEvent<HTMLElement>) => {
+    if (pullStartYRef.current === null || e.touches.length !== 1) return;
+    const dy = e.touches[0].clientY - pullStartYRef.current;
+    if (dy > 0) {
+      setPullDistance(Math.min(84, Math.round(dy * 0.55)));
+    } else {
+      setPullDistance(0);
+    }
+  };
+
+  const handlePullTouchEnd = () => {
+    if (pullDistance >= 54) {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(25);
+      }
+      onRefreshAll();
+      if (tab === 'chat' && subScreen === null) void loadChatsFromDb(false);
+      if (tab === 'bans_dossiers' && subScreen === null) {
+        if (banSubTab === 'bans') void loadBansFromDb(false);
+        else void loadDossiersFromDb(false);
+      }
+      onShowToast('Данные обновлены');
+    }
+    pullStartYRef.current = null;
+    setPullDistance(0);
+  };
+
+  const uiAnim = useMemo(
+    () => normalizeUiAnimations(uiTheme?.animations),
+    [uiTheme?.animations]
+  );
+
+  const updateMobileUiAnim = useCallback(
+    (patch: Partial<UiAnimationsConfig>) => {
+      const merged = normalizeUiAnimations({ ...uiAnim, ...patch });
+      onSelectTheme({ ...uiTheme, animations: merged });
+    },
+    [uiAnim, uiTheme, onSelectTheme]
+  );
 
   const totalOnline = useMemo(
     () => servers.reduce((acc, s) => acc + (s.enabled === false ? 0 : getServerOnlineCount(s)), 0),
     [servers, getServerOnlineCount]
   );
+
+  // Compute date bounds for chat DB queries
+  const getDateRange = useCallback((preset: typeof chatDatePreset) => {
+    const today = getMoscowDateKey(new Date());
+    if (preset === 'today') return { startDate: today, endDate: today };
+    if (preset === 'yesterday') {
+      const y = shiftMoscowDateKey(-1);
+      return { startDate: y, endDate: y };
+    }
+    if (preset === '3days') return { startDate: shiftMoscowDateKey(-2), endDate: today };
+    if (preset === '7days') return { startDate: shiftMoscowDateKey(-6), endDate: today };
+    return { startDate: '', endDate: '' };
+  }, []);
+
+  // Load real chat archive from MariaDB
+  const loadChatsFromDb = useCallback(
+    async (append: boolean) => {
+      setDbChatLoading(true);
+      try {
+        const targetServerId =
+          chatServerFilter === 'active' ? currentServer?.id || 'all' : chatServerFilter;
+        const targetSrv = servers.find((s) => s.id === targetServerId);
+        const { startDate, endDate } = getDateRange(chatDatePreset);
+        const res = await fetchChatWindowChunkFromMariaDB({
+          cursor: append ? dbChatCursor : 0,
+          pageSize: 80,
+          direction: 'older',
+          serverId: targetServerId,
+          serverName: targetSrv?.name || '',
+          channel: chatChannelFilter === 'ALL' ? 'all' : chatChannelFilter,
+          search: chatSearchQuery.trim(),
+          startDate,
+          endDate,
+          excludeAdminHub: true,
+        });
+        const items = Array.isArray(res?.items) ? res.items : [];
+        if (append) {
+          setDbChats((prev) => {
+            const seen = new Set(prev.map((m) => m.id));
+            return [...prev, ...items.filter((m) => !seen.has(m.id))];
+          });
+        } else {
+          setDbChats(items);
+        }
+        setDbChatHasMore(Boolean(res?.hasMoreOlder));
+        setDbChatTotal(Number(res?.totalCount || items.length));
+        const oldestTs =
+          items.length > 0 ? Number(items[items.length - 1].timestamp || 0) : 0;
+        if (oldestTs > 0) setDbChatCursor(oldestTs);
+      } finally {
+        setDbChatLoading(false);
+      }
+    },
+    [
+      chatServerFilter,
+      currentServer?.id,
+      servers,
+      chatDatePreset,
+      chatChannelFilter,
+      chatSearchQuery,
+      dbChatCursor,
+      getDateRange,
+    ]
+  );
+
+  // Trigger DB chat load whenever Chat tab or filters change
+  useEffect(() => {
+    if (tab !== 'chat' || subScreen !== null) return;
+    const t = setTimeout(() => {
+      void loadChatsFromDb(false);
+    }, 180);
+    return () => clearTimeout(t);
+  }, [tab, subScreen, chatServerFilter, chatChannelFilter, chatDatePreset, chatSearchQuery, currentServer?.id]);
+
+  // Load real bans from MariaDB
+  const loadBansFromDb = useCallback(
+    async (append: boolean) => {
+      setDbBansLoading(true);
+      try {
+        const offset = append ? dbBans.length : 0;
+        const res = await fetchBansByCursorFromMariaDB({
+          limit: 60,
+          offset,
+          search: banSearch.trim(),
+          statusFilter: banActiveOnly ? 'active' : 'all',
+        });
+        const items = Array.isArray(res?.items) ? res.items : [];
+        if (append) {
+          setDbBans((prev) => {
+            const seen = new Set(prev.map((b) => b.id));
+            return [...prev, ...items.filter((b) => !seen.has(b.id))];
+          });
+        } else {
+          setDbBans(items);
+        }
+        setDbBansHasMore(Boolean(res?.hasMore));
+      } finally {
+        setDbBansLoading(false);
+      }
+    },
+    [banSearch, banActiveOnly, dbBans.length]
+  );
+
+  // Load real dossiers from MariaDB
+  const loadDossiersFromDb = useCallback(
+    async (append: boolean) => {
+      setDbDossiersLoading(true);
+      try {
+        const offset = append ? dbDossiers.length : 0;
+        const res = await searchPlayerDossiersInMySQL({
+          query: banSearch.trim(),
+          timeRange: 'all',
+          sortBy: 'lastSeen',
+          limit: 60,
+          offset,
+        });
+        const items = Array.isArray(res?.dossiers) ? res.dossiers : [];
+        if (append) {
+          setDbDossiers((prev) => {
+            const seen = new Set(prev.map((d) => d.playerGuid || d.id));
+            return [...prev, ...items.filter((d) => !seen.has(d.playerGuid || d.id))];
+          });
+        } else {
+          setDbDossiers(items);
+        }
+        setDbDossiersTotal(Number(res?.totalMatching || items.length));
+      } finally {
+        setDbDossiersLoading(false);
+      }
+    },
+    [banSearch, dbDossiers.length]
+  );
+
+  useEffect(() => {
+    if (tab !== 'bans_dossiers' || subScreen !== null) return;
+    const t = setTimeout(() => {
+      if (banSubTab === 'bans') {
+        void loadBansFromDb(false);
+      } else {
+        void loadDossiersFromDb(false);
+      }
+    }, 200);
+    return () => clearTimeout(t);
+  }, [tab, subScreen, banSubTab, banSearch, banActiveOnly]);
+
+  // Load real comments from MariaDB
+  const loadCommentsFromDb = useCallback(
+    async (append: boolean) => {
+      setDbCommentsLoading(true);
+      try {
+        const offset = append ? dbComments.length : 0;
+        const res = await fetchCommentsByCursorFromMariaDB({
+          limit: 60,
+          offset,
+          search: commentSearch.trim(),
+        });
+        const items = Array.isArray(res?.items) ? res.items : [];
+        if (append) {
+          setDbComments((prev) => {
+            const seen = new Set(prev.map((c) => c.id));
+            return [...prev, ...items.filter((c) => !seen.has(c.id))];
+          });
+        } else {
+          setDbComments(items);
+        }
+        setDbCommentsHasMore(Boolean(res?.hasMore));
+      } finally {
+        setDbCommentsLoading(false);
+      }
+    },
+    [commentSearch, dbComments.length]
+  );
+
+  useEffect(() => {
+    if (subScreen !== 'comments') return;
+    const t = setTimeout(() => {
+      void loadCommentsFromDb(false);
+    }, 180);
+    return () => clearTimeout(t);
+  }, [subScreen, commentSearch]);
+
+  // Load Admin Team Chat from MariaDB
+  const loadAdminChatFromDb = useCallback(async () => {
+    setAdminChatLoading(true);
+    try {
+      const res = await fetchChatWindowChunkFromMariaDB({
+        cursor: 0,
+        pageSize: 80,
+        direction: 'older',
+        serverId: 'all',
+        channel: 'admin_team',
+        excludeAdminHub: false,
+      });
+      setAdminChatItems(Array.isArray(res?.items) ? res.items : []);
+    } finally {
+      setAdminChatLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (subScreen === 'admin_chat') {
+      void loadAdminChatFromDb();
+    }
+  }, [subScreen, loadAdminChatFromDb]);
+
+  // Load BattlEye Moderation config from Server
+  const loadModerationConfig = useCallback(async () => {
+    setModLoading(true);
+    try {
+      const headers = getActiveAdminAuthHeaders();
+      const resp = await fetch(buildClientServerApiUrl('/api/moderation/config'), { headers });
+      if (resp.ok) {
+        const data = await resp.json();
+        setModConfig(data?.config || { profiles: data?.profiles || {} });
+        setModAuditLogs(Array.isArray(data?.auditLogs) ? data.auditLogs : []);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setModLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (subScreen === 'moderation') {
+      if (!modServerId && currentServer?.id) setModServerId(currentServer.id);
+      void loadModerationConfig();
+    }
+  }, [subScreen, currentServer?.id, modServerId, loadModerationConfig]);
+
+  const toggleModerationRule = async (
+    srvId: string,
+    section: string | null,
+    nextVal: boolean
+  ) => {
+    if (!modConfig || modSaving) return;
+    const profiles = { ...(modConfig.profiles || {}) };
+    const prevProf = { ...(profiles[srvId] || { enabled: false }) };
+    if (section === null) {
+      prevProf.enabled = nextVal;
+    } else {
+      prevProf[section] = { ...(prevProf[section] || {}), enabled: nextVal };
+    }
+    profiles[srvId] = prevProf;
+    const nextConfig = { ...modConfig, profiles };
+    setModConfig(nextConfig);
+    setModSaving(true);
+    try {
+      const headers = { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() };
+      const resp = await fetch(buildClientServerApiUrl('/api/moderation/config'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(nextConfig),
+      });
+      if (resp.ok) {
+        onShowToast('Настройки BattlEye модерации сохранены и синхронизированы');
+      } else {
+        onShowToast('Ошибка сохранения настроек модерации');
+      }
+    } finally {
+      setModSaving(false);
+    }
+  };
+
+  // Merge DB archive chats + fresh RAM chats (deduplicated)
+  const mergedChats = useMemo(() => {
+    const targetId = chatServerFilter === 'active' ? currentServer?.id : chatServerFilter;
+    const map = new Map<string, ChatMessage>();
+    for (const m of dbChats) {
+      map.set(m.id, m);
+    }
+    // Also merge brand-new incoming RAM messages when no search/old-date filter is active
+    if (!chatSearchQuery.trim() && (chatDatePreset === 'all' || chatDatePreset === 'today')) {
+      for (const m of chatLogs) {
+        if (m.channel === 'admin_team' || m.channel === 'admin_dm') continue;
+        if (targetId && targetId !== 'all' && m.serverId !== targetId) continue;
+        if (chatChannelFilter !== 'ALL' && String(m.channel).toLowerCase() !== chatChannelFilter.toLowerCase()) continue;
+        if (!map.has(m.id)) map.set(m.id, m);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
+  }, [dbChats, chatLogs, chatServerFilter, currentServer?.id, chatSearchQuery, chatDatePreset, chatChannelFilter]);
+
+  const effectiveBans = dbBans.length > 0 || banSearch.trim() ? dbBans : bans.filter((b) => !banActiveOnly || b.active !== false);
+  const effectiveDossiers = dbDossiers.length > 0 || banSearch.trim() ? dbDossiers : dossiers;
+  const effectiveComments = dbComments.length > 0 || commentSearch.trim() ? dbComments : comments;
 
   const filteredPlayers = useMemo(() => {
     const q = playerQuery.trim().toLowerCase();
@@ -112,44 +659,6 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
         (p.ipAddress || '').toLowerCase().includes(q)
     );
   }, [activePlayers, playerQuery]);
-
-  const filteredChats = useMemo(() => {
-    const targetId = chatServerFilter === 'active' ? currentServer?.id : chatServerFilter;
-    const list =
-      targetId && targetId !== 'all'
-        ? chatLogs.filter((c) => c.serverId === targetId)
-        : chatLogs;
-    return list.slice(0, 120);
-  }, [chatLogs, chatServerFilter, currentServer?.id]);
-
-  const filteredBans = useMemo(() => {
-    const q = banSearch.trim().toLowerCase();
-    const activeOnly = bans.filter((b) => b.active !== false);
-    if (!q) return activeOnly.slice(0, 80);
-    return activeOnly
-      .filter(
-        (b) =>
-          (b.playerName || '').toLowerCase().includes(q) ||
-          (b.targetGuid || '').toLowerCase().includes(q) ||
-          (b.targetIp || '').toLowerCase().includes(q) ||
-          (b.reason || '').toLowerCase().includes(q)
-      )
-      .slice(0, 80);
-  }, [bans, banSearch]);
-
-  const filteredDossiers = useMemo(() => {
-    const q = banSearch.trim().toLowerCase();
-    if (!q) return dossiers.slice(0, 80);
-    return dossiers
-      .filter(
-        (d) =>
-          (d.currentNickname || '').toLowerCase().includes(q) ||
-          (d.playerGuid || '').toLowerCase().includes(q) ||
-          (d.lastIp || '').toLowerCase().includes(q) ||
-          (d.allNicknames || []).some((n) => String(n).toLowerCase().includes(q))
-      )
-      .slice(0, 80);
-  }, [dossiers, banSearch]);
 
   const copyText = (key: string, val: string) => {
     try {
@@ -168,30 +677,101 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     try {
       await onSendChatOrRcon(currentServer, chatInput.trim(), chatMode === 'rcon');
       setChatInput('');
+      setTimeout(() => {
+        void loadChatsFromDb(false);
+      }, 600);
     } finally {
       setIsSendingChat(false);
     }
   };
 
+  const handleSendAdminTeamMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = adminChatText.trim();
+    if (!text) return;
+    setAdminChatText('');
+    await logChatMessage({
+      serverId: 'admin-hub',
+      serverName: 'Чат администраторов',
+      channel: 'admin_team',
+      senderName: currentUser.nickname,
+      senderGuid: currentUser.id,
+      message: text,
+      timestamp: Date.now(),
+      createdAt: new Date().toISOString(),
+    });
+    await loadAdminChatFromDb();
+  };
+
+  const fontClass =
+    logFontFamily === 'sans'
+      ? 'font-sans'
+      : logFontFamily === 'consolas'
+      ? 'font-mono tracking-tight'
+      : 'font-mono';
+
+  const activeModSrvId = modServerId || currentServer?.id || servers[0]?.id || '';
+  const activeModProfile = (modConfig?.profiles && modConfig.profiles[activeModSrvId]) || {};
+
   return (
     <div className="fixed inset-0 z-[45] flex flex-col bg-[#020617] text-slate-100 select-none overflow-hidden">
       {/* Sticky Top Header (Safe-Area Aware) */}
       <header className="pt-safe shrink-0 bg-slate-900/95 border-b border-slate-800 px-3 py-2.5 flex items-center justify-between gap-2 backdrop-blur-md">
-        <div className="min-w-0 flex items-center gap-2">
-          <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-          <div className="min-w-0">
-            <div className="text-xs font-extrabold tracking-wide uppercase text-white truncate">
-              ARMA <span className="text-amber-400">COMMANDER</span>
-            </div>
-            <div className="text-[11px] text-slate-400 truncate">
-              {currentServer
-                ? `${currentServer.name} (${getServerOnlineCount(currentServer)}/${currentServer.maxPlayers})`
-                : `Онлайн всего: ${totalOnline}`}
+        {subScreen ? (
+          <button
+            type="button"
+            onClick={() => setSubScreen(null)}
+            className="flex items-center gap-2 text-sm font-bold text-amber-400 active:opacity-80"
+          >
+            <ArrowLeft className="w-5 h-5" />
+            <span>
+              {subScreen === 'team_ops' && 'Жалобы, смена и ивенты'}
+              {subScreen === 'moderation' && 'BattlEye модерация'}
+              {subScreen === 'schedule' && 'Автосообщения'}
+              {subScreen === 'comments' && 'Заметки игроков'}
+              {subScreen === 'stats' && 'Статистика серверов'}
+              {subScreen === 'admin_chat' && 'Чат админов'}
+              {subScreen === 'settings' && 'Внешний вид и звуки'}
+              {subScreen === 'master' && 'Мастер-Админ'}
+            </span>
+          </button>
+        ) : (
+          <div className="min-w-0 flex items-center gap-2">
+            <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+            <div className="min-w-0">
+              <div className="text-xs font-extrabold tracking-wide uppercase text-white truncate">
+                ARMA <span className="text-amber-400">COMMANDER</span>
+              </div>
+              <div className="text-[11px] text-slate-400 truncate">
+                {currentServer
+                  ? `${currentServer.name} (${getServerOnlineCount(currentServer)}/${currentServer.maxPlayers})`
+                  : `Онлайн всего: ${totalOnline}`}
+              </div>
             </div>
           </div>
-        </div>
+        )}
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {isNewerUpdateAvailable && (
+            <button
+              type="button"
+              onClick={onOpenUpdateModal}
+              className="px-2.5 py-1.5 rounded-xl bg-amber-500 text-slate-950 text-[11px] font-extrabold flex items-center gap-1 animate-pulse"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Обновить</span>
+            </button>
+          )}
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              onClick={onOpenCommandPalette}
+              className="p-2 rounded-xl bg-slate-800 active:bg-slate-700 border border-slate-700 text-sky-300"
+              title="Быстрый поиск по серверам, игрокам и БД"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onRefreshAll}
@@ -201,35 +781,974 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           >
             <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
           </button>
-          <button
-            type="button"
-            onClick={onSwitchToDesktopView}
-            className="px-2.5 py-2 rounded-xl bg-slate-800 active:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1"
-            title="Открыть полную версию интерфейса"
-          >
-            <Monitor className="w-3.5 h-3.5 text-sky-400" />
-            <span>ПК</span>
-          </button>
         </div>
       </header>
 
-      {/* Scrollable Main Mobile Viewport */}
-      <main className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-3">
-        {/* TAB 1: SERVERS */}
-        {tab === 'servers' && (
+      {/* Main Mobile Content Area (with Pull-to-Refresh) */}
+      <main
+        ref={mainScrollRef}
+        onTouchStart={handlePullTouchStart}
+        onTouchMove={handlePullTouchMove}
+        onTouchEnd={handlePullTouchEnd}
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-3"
+      >
+        {pullDistance > 8 && (
+          <div
+            className="flex items-center justify-center gap-1.5 text-[11px] font-bold text-amber-300 transition-all"
+            style={{ height: Math.min(40, pullDistance * 0.6) }}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${pullDistance >= 54 ? 'animate-spin' : ''}`} />
+            <span>{pullDistance >= 54 ? 'Отпустите для обновления' : 'Потяните вниз для обновления...'}</span>
+          </div>
+        )}
+        {/* ================= NATIVE MOBILE SUB-SCREENS ================= */}
+        {subScreen === 'team_ops' && (
+          <div className="arma-tab-stage pb-4">
+            <TeamOpsWorkspace
+              servers={servers}
+              telemetryHistory={telemetryHistory}
+              isMasterAdmin={isMasterAdmin}
+              onShowToast={onShowToast}
+              compact={true}
+            />
+          </div>
+        )}
+
+        {subScreen === 'moderation' && (
+          <div className="space-y-3 pb-4">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              {servers.map((srv) => (
+                <button
+                  key={srv.id}
+                  type="button"
+                  onClick={() => setModServerId(srv.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
+                    activeModSrvId === srv.id
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-slate-900 text-slate-300 border-slate-800'
+                  }`}
+                >
+                  {srv.name}
+                </button>
+              ))}
+            </div>
+
+            {modLoading ? (
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                Загрузка правил BattlEye модерации...
+              </div>
+            ) : (
+              <>
+                {[
+                  { key: null, title: 'BattlEye модерация сервера', desc: 'Главный переключатель для выбранного сервера' },
+                  { key: 'nickValidation', title: 'Фильтр никнеймов', desc: 'Проверка длины, символов и запрещённых слов в нике' },
+                  { key: 'badWords', title: 'Мат-фильтр и предупреждения', desc: 'Предупреждения в чате с авто-киком или баном' },
+                  { key: 'floodControl', title: 'Анти-флуд в чате', desc: 'Защита от спама сообщениями в игровом чате' },
+                  { key: 'whitelist', title: 'Белый список (Whitelist)', desc: 'Доступ на сервер только разрешённым GUID' },
+                  { key: 'reservedSlots', title: 'Резерв VIP-слотов', desc: 'Освобождение слота для VIP и администраторов' },
+                  { key: 'lobbyIdle', title: 'Кик за простой в лобби', desc: 'Предупреждение и кик AFK-игроков в лобби' },
+                  { key: 'chatCommands', title: 'Команды в чате (!players, !time)', desc: 'Автоматические ответы на команды игроков' },
+                ].map((item) => {
+                  const enabled =
+                    item.key === null
+                      ? Boolean(activeModProfile.enabled)
+                      : Boolean(activeModProfile[item.key]?.enabled);
+                  return (
+                    <div
+                      key={item.key || 'master'}
+                      className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white">{item.title}</div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">{item.desc}</div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={modSaving}
+                        onClick={() => void toggleModerationRule(activeModSrvId, item.key, !enabled)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-extrabold shrink-0 border transition-colors ${
+                          enabled
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50'
+                            : 'bg-slate-950 text-slate-400 border-slate-700'
+                        }`}
+                      >
+                        {enabled ? 'ВКЛ' : 'ВЫКЛ'}
+                      </button>
+                    </div>
+                  );
+                })}
+
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3 space-y-2">
+                  <div className="text-xs font-bold text-amber-400">
+                    Последние срабатывания ({modAuditLogs.length})
+                  </div>
+                  {modAuditLogs.length === 0 ? (
+                    <div className="text-xs text-slate-500">Срабатываний пока нет.</div>
+                  ) : (
+                    modAuditLogs.slice(0, 20).map((entry: any, idx: number) => (
+                      <div key={entry.id || idx} className="text-[11px] border-t border-slate-800 pt-1.5">
+                        <span className="text-amber-300 font-bold">{entry.rule}</span> •{' '}
+                        <span className="text-white">{entry.playerName || '—'}</span>:{' '}
+                        <span className="text-slate-400">{entry.details || entry.action}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {subScreen === 'schedule' && (
           <div className="space-y-2.5 pb-4">
+            <div className="text-xs text-slate-400">
+              Всего плановых автосообщений и RCON-команд: <strong className="text-white">{scheduledTasks.length}</strong>
+            </div>
+            {scheduledTasks.length === 0 ? (
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                Нет настроенных автосообщений.
+              </div>
+            ) : (
+              scheduledTasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-sm text-white truncate">{task.title}</div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {task.serverId === 'all' ? 'Все серверы' : task.serverName || task.serverId} •{' '}
+                        {task.mode === 'exact_time'
+                          ? `МСК ${task.exactTime}`
+                          : `Каждые ${task.intervalMinutes || 30} мин`}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void toggleScheduledTask(task.id, !task.enabled).then(() =>
+                          onShowToast(`Задача «${task.title}» ${!task.enabled ? 'включена' : 'выключена'}`)
+                        );
+                      }}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border shrink-0 ${
+                        task.enabled
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-950 text-slate-400 border-slate-700'
+                      }`}
+                    >
+                      {task.enabled ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                  </div>
+                  <div className="text-xs text-slate-300 bg-slate-950/80 rounded-xl p-2 break-words">
+                    {task.content}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {subScreen === 'comments' && (
+          <div className="space-y-2.5 pb-4">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={commentSearch}
+                onChange={(e) => setCommentSearch(e.target.value)}
+                placeholder="Поиск заметок в БД по игроку, тексту или админу..."
+                className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
+            {dbCommentsLoading && effectiveComments.length === 0 ? (
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                Загрузка заметок из базы данных...
+              </div>
+            ) : effectiveComments.length === 0 ? (
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                Заметок не найдено.
+              </div>
+            ) : (
+              <>
+                {effectiveComments.map((c) => (
+                  <div key={c.id} className="rounded-2xl bg-slate-900 border border-slate-800 p-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-sm text-white truncate">{c.playerName}</span>
+                      <span className="px-2 py-0.5 rounded bg-slate-800 text-amber-300 text-[10px] font-bold uppercase shrink-0">
+                        {c.category || 'info'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-200 break-words">{c.comment}</div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
+                      <span>Админ: {c.adminName}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void deletePlayerComment(c.id).then(() => {
+                            setDbComments((prev) => prev.filter((x) => x.id !== c.id));
+                            onShowToast('Заметка удалена');
+                          });
+                        }}
+                        className="p-1.5 rounded-lg bg-rose-500/15 text-rose-300"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {dbCommentsHasMore && (
+                  <button
+                    type="button"
+                    disabled={dbCommentsLoading}
+                    onClick={() => void loadCommentsFromDb(true)}
+                    className="w-full py-2.5 rounded-xl bg-slate-800 text-amber-300 text-xs font-bold"
+                  >
+                    {dbCommentsLoading ? 'Загрузка...' : 'Загрузить ещё заметки из БД'}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {subScreen === 'stats' && (
+          <div className="space-y-3 pb-4">
+            <div className="grid grid-cols-2 gap-2">
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">Игроков онлайн</div>
+                <div className="text-2xl font-extrabold text-emerald-400 font-mono mt-1">{totalOnline}</div>
+              </div>
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">Серверов онлайн</div>
+                <div className="text-2xl font-extrabold text-amber-400 font-mono mt-1">
+                  {servers.filter((s) => s.enabled !== false && s.status === 'online').length}/{servers.length}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">Досье в базе</div>
+                <div className="text-xl font-extrabold text-sky-400 font-mono mt-1">
+                  {Math.max(dossiers.length, dbDossiersTotal)}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5">
+                <div className="text-[11px] text-slate-400">Активных банов</div>
+                <div className="text-xl font-extrabold text-rose-400 font-mono mt-1">
+                  {bans.filter((b) => b.active !== false).length}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2.5">
+              <div className="text-xs font-bold text-white">Загрузка серверов</div>
+              {servers.map((s) => {
+                const cur = s.enabled === false ? 0 : getServerOnlineCount(s);
+                const max = Math.max(1, Number(s.maxPlayers) || 64);
+                const pct = Math.min(100, Math.round((cur / max) * 100));
+                return (
+                  <div key={s.id} className="space-y-1">
+                    <div className="flex justify-between text-xs">
+                      <span className="text-slate-200 font-semibold truncate">{s.name}</span>
+                      <span className="font-mono text-amber-300 shrink-0">
+                        {cur}/{max} • {s.queryLatencyMs || 0} мс
+                      </span>
+                    </div>
+                    <div className="relative h-2.5 rounded-full bg-slate-950 overflow-hidden border border-slate-800/80">
+                      <div
+                        className="arma-server-bar-fill relative h-full rounded-full bg-gradient-to-r from-emerald-500 via-amber-400 to-orange-500"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {subScreen === 'admin_chat' && (
+          <div className="flex flex-col h-full space-y-2.5">
+            <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pb-2">
+              {adminChatLoading ? (
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                  Загрузка чата администраторов...
+                </div>
+              ) : adminChatItems.length === 0 ? (
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                  Сообщений в чате администраторов пока нет.
+                </div>
+              ) : (
+                adminChatItems.map((m) => (
+                  <div
+                    key={m.id}
+                    className="arma-chat-msg-animated rounded-xl bg-slate-900 border border-slate-800 px-3 py-2 text-xs space-y-0.5"
+                  >
+                    <div className="flex justify-between text-[10px] text-slate-400">
+                      <span className="font-bold text-purple-300">{m.senderName}</span>
+                      <span className="font-mono">{formatMoscowChatMessageTime(m.timestamp)}</span>
+                    </div>
+                    <div className="text-slate-100 break-words">{m.message}</div>
+                  </div>
+                ))
+              )}
+            </div>
+            <form onSubmit={handleSendAdminTeamMessage} className="shrink-0 flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-2xl p-2">
+              <input
+                type="text"
+                value={adminChatText}
+                onChange={(e) => setAdminChatText(e.target.value)}
+                placeholder="Написать команде администраторов..."
+                className="flex-1 px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-purple-500"
+              />
+              <button
+                type="submit"
+                disabled={!adminChatText.trim()}
+                className="p-2.5 rounded-xl bg-purple-500 text-white disabled:opacity-40"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          </div>
+        )}
+
+        {subScreen === 'settings' && (
+          <div className="arma-tab-stage space-y-3 pb-4">
+            {/* Theme Presets */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-white">
+                <Palette className="w-4 h-4 text-amber-400" />
+                <span>Тема оформления (сохраняется в личный профиль)</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {UI_THEME_PRESETS.map((preset) => {
+                  const active = uiTheme?.presetId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectTheme({
+                          ...uiTheme,
+                          ...preset.config,
+                          presetId: preset.id,
+                          animations: uiAnim,
+                        });
+                        onShowToast(`Тема «${preset.name}» применена`);
+                      }}
+                      className={`p-2.5 rounded-xl border text-left text-xs font-bold transition-all ${
+                        active
+                          ? 'border-amber-400 bg-amber-500/15 text-amber-300'
+                          : 'border-slate-800 bg-slate-950 text-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="w-3.5 h-3.5 rounded-full border border-white/20 shrink-0"
+                          style={{ backgroundColor: preset.config.accentPrimary || '#f59e0b' }}
+                        />
+                        <span className="truncate">{preset.name}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Button Accent & Font */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+              <div className="text-xs font-bold text-white">Цвет акцента кнопок</div>
+              <div className="grid grid-cols-3 gap-2">
+                {BUTTON_COLORS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => onSelectButtonColor(c.id)}
+                    className={`py-2 px-2.5 rounded-xl border text-xs font-bold flex items-center gap-2 ${
+                      buttonColorTheme === c.id
+                        ? 'border-white bg-slate-800 text-white'
+                        : 'border-slate-800 bg-slate-950 text-slate-400'
+                    }`}
+                  >
+                    <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: c.hex }} />
+                    <span className="truncate">{c.label}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="text-xs font-bold text-white pt-1">Шрифт чата и логов</div>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'mono', label: 'Mono' },
+                    { id: 'sans', label: 'Sans' },
+                    { id: 'consolas', label: 'Consolas' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => onSelectLogFont(f.id)}
+                    className={`py-2 rounded-xl border text-xs font-bold ${
+                      logFontFamily === f.id
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-950 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Animations & Modern UI Motion */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <Sparkles className="w-4 h-4 text-amber-400" />
+                  <span>Анимации и плавность UI</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateMobileUiAnim({ enabled: !uiAnim.enabled });
+                    onShowToast(!uiAnim.enabled ? 'Анимации включены' : 'Анимации отключены');
+                  }}
+                  className={`px-3 py-1 rounded-lg text-[11px] font-extrabold border ${
+                    uiAnim.enabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-950 text-slate-400 border-slate-700'
+                  }`}
+                >
+                  {uiAnim.enabled ? 'ВКЛ' : 'ВЫКЛ'}
+                </button>
+              </div>
+
+              {/* Live Preview Box on Smartphone */}
+              <div className="rounded-xl bg-slate-950 border border-slate-800 p-2.5 space-y-2">
+                <div className="flex items-center justify-between text-[10px]">
+                  <div className="flex items-center gap-1.5 font-bold text-amber-300">
+                    <span className="arma-online-dot w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                    <span>Arma 3 Main • 24/32</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMobileChatAnimNonce((n) => n + 1)}
+                    className="text-sky-300 font-bold"
+                  >
+                    ▶ Тест чата
+                  </button>
+                </div>
+                <div className="relative h-2.5 w-full rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                  <div
+                    className="arma-server-bar-fill relative h-full rounded-full bg-gradient-to-r from-emerald-500 via-amber-400 to-orange-500"
+                    style={{ width: '75%' }}
+                  />
+                </div>
+                <div
+                  key={`m-preview-${mobileChatAnimNonce}-${uiAnim.chatMessageAnim}`}
+                  className="arma-chat-msg-animated rounded-lg bg-slate-900 border border-sky-500/30 px-2.5 py-1.5 text-[11px] text-slate-200 flex items-center gap-1.5"
+                >
+                  <span className="text-[9px] px-1 py-0.5 rounded bg-sky-500/20 text-sky-300 font-bold uppercase">
+                    SIDE
+                  </span>
+                  <span className="font-bold text-amber-300">Admin:</span>
+                  <span className="truncate">Пример анимации сообщения</span>
+                </div>
+              </div>
+
+              {/* Speed */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-slate-300 font-semibold">Скорость анимаций</div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'slow', label: 'Плавная' },
+                      { id: 'normal', label: 'Стандарт' },
+                      { id: 'fast', label: 'Быстрая' },
+                    ] as const
+                  ).map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() => updateMobileUiAnim({ speed: sp.id })}
+                      className={`py-1.5 rounded-xl border text-[11px] font-bold ${
+                        uiAnim.speed === sp.id
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-slate-950 text-slate-300 border-slate-800'
+                      }`}
+                    >
+                      {sp.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Server Occupancy Bar Style */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-slate-300 font-semibold">Полоски заполненности серверов</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: 'shimmer', label: '✨ Живой блик' },
+                      { id: 'stripes', label: '🪖 Такт. полосы' },
+                      { id: 'pulse', label: '💫 Неон-пульс' },
+                      { id: 'wave', label: '🌊 Волна цвета' },
+                      { id: 'none', label: '⏹ Статичная' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => updateMobileUiAnim({ serverBarStyle: opt.id })}
+                      className={`py-1.5 px-2 rounded-xl border text-[11px] font-bold ${
+                        uiAnim.serverBarStyle === opt.id
+                          ? 'bg-amber-500/20 text-amber-200 border-amber-400'
+                          : 'bg-slate-950 text-slate-300 border-slate-800'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Chat Message Animation Style */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-slate-300 font-semibold">Появление сообщений в чате</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: 'slide', label: '⬆️ Плавный выезд' },
+                      { id: 'fade', label: '🌫️ Проявление' },
+                      { id: 'pop', label: '🎯 Упругий Pop' },
+                      { id: 'none', label: '⏹ Выключено' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        updateMobileUiAnim({ chatMessageAnim: opt.id });
+                        setMobileChatAnimNonce((n) => n + 1);
+                      }}
+                      className={`py-1.5 px-2 rounded-xl border text-[11px] font-bold ${
+                        uiAnim.chatMessageAnim === opt.id
+                          ? 'bg-sky-500/20 text-sky-200 border-sky-400'
+                          : 'bg-slate-950 text-slate-300 border-slate-800'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Micro-interactions toggles */}
+              <div className="space-y-1 pt-1 border-t border-slate-800/80">
+                {(
+                  [
+                    { key: 'onlineStatusPulse', label: 'Пульсация онлайн-индикатора' },
+                    { key: 'cardHoverEffects', label: 'Отклик карточек при нажатии' },
+                    { key: 'tabTransitions', label: 'Плавные переходы экранов' },
+                    { key: 'ambientGlow', label: 'Подсветка активного сервера' },
+                    { key: 'glassmorphism', label: 'Эффект «Матовое стекло»' },
+                    { key: 'mobilePushNotifications', label: 'Системные уведомления и вибро' },
+                  ] as const
+                ).map((row) => {
+                  const val = Boolean(uiAnim[row.key]);
+                  return (
+                    <div key={row.key} className="flex items-center justify-between py-1">
+                      <span className="text-xs text-slate-300">{row.label}</span>
+                      <button
+                        type="button"
+                        onClick={() => updateMobileUiAnim({ [row.key]: !val })}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold border ${
+                          val
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                            : 'bg-slate-950 text-slate-400 border-slate-700'
+                        }`}
+                      >
+                        {val ? 'ВКЛ' : 'ВЫКЛ'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Corner Radius Style */}
+              <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                <div className="text-[11px] text-slate-300 font-semibold">Скругление углов интерфейса</div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'sharp', label: '🪖 Острый' },
+                      { id: 'normal', label: '⚖️ Стандарт' },
+                      { id: 'soft', label: '🫧 Мягкий' },
+                    ] as const
+                  ).map((rad) => (
+                    <button
+                      key={rad.id}
+                      type="button"
+                      onClick={() => updateMobileUiAnim({ borderRadiusStyle: rad.id })}
+                      className={`py-1.5 rounded-xl border text-[11px] font-bold ${
+                        uiAnim.borderRadiusStyle === rad.id
+                          ? 'bg-amber-500/20 text-amber-200 border-amber-400'
+                          : 'bg-slate-950 text-slate-300 border-slate-800'
+                      }`}
+                    >
+                      {rad.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Personal Chat Watchlist */}
+              <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-amber-300">👁 Личный Watchlist чата</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => updateMobileUiAnim({ watchlistEnabled: !uiAnim.watchlistEnabled })}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                        uiAnim.watchlistEnabled
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-950 text-slate-500 border-slate-700'
+                      }`}
+                    >
+                      {uiAnim.watchlistEnabled ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void triggerDeviceNotification(
+                          'Arma Commander',
+                          'Тестовое системное уведомление смартфона!'
+                        ).then(() => onShowToast('Тест уведомления и вибро выполнен'))
+                      }
+                      className="px-2 py-0.5 rounded text-[10px] font-bold border bg-sky-500/20 text-sky-300 border-sky-500/40"
+                    >
+                      Тест Push
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  value={uiAnim.watchlistKeywords.join(', ')}
+                  onChange={(e) =>
+                    updateMobileUiAnim({
+                      watchlistKeywords: e.target.value
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                  placeholder="админ, читер, тимкилл, !report"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              {/* Device PIN / Biometric Security Lock */}
+              <div className="space-y-2 pt-2 border-t border-slate-800/80">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                    <Lock className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Защита входа по PIN-коду</span>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      pinEnabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-950 text-slate-500'
+                    }`}
+                  >
+                    {pinEnabled ? 'АКТИВНА' : 'ВЫКЛ'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={newPinDraft}
+                    onChange={(e) => setNewPinDraft(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="Новый 4-значный PIN"
+                    className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (newPinDraft.length !== 4) {
+                        onShowToast('Введите ровно 4 цифры для PIN-кода');
+                        return;
+                      }
+                      await setDevicePin(newPinDraft);
+                      setPinEnabled(true);
+                      setNewPinDraft('');
+                      onShowToast('PIN-код защиты установлен на этом устройстве');
+                    }}
+                    className="px-3 py-2 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold shrink-0"
+                  >
+                    Задать
+                  </button>
+                </div>
+                {pinEnabled && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsPinLocked(true)}
+                      className="py-2 rounded-xl bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-xs font-bold"
+                    >
+                      Заблокировать сейчас
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearDevicePin();
+                        setPinEnabled(false);
+                        setIsPinLocked(false);
+                        onShowToast('Защита по PIN-коду отключена');
+                      }}
+                      className="py-2 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-300 text-xs font-bold"
+                    >
+                      Удалить PIN
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  updateMobileUiAnim({ ...DEFAULT_UI_ANIMATIONS });
+                  onShowToast('Настройки анимаций сброшены');
+                }}
+                className="w-full py-2 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-bold text-slate-300 flex items-center justify-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Сбросить анимации по умолчанию</span>
+              </button>
+            </div>
+
+            {/* Notifications & Sounds */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <Bell className="w-4 h-4 text-sky-400" />
+                  <span>Уведомления и звуки</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onTestNotificationSound}
+                  className="px-3 py-1 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-300 text-[11px] font-bold flex items-center gap-1"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  <span>Тест звука</span>
+                </button>
+              </div>
+
+              {[
+                { key: 'masterEnabled', label: 'Все уведомления' },
+                { key: 'popupEnabled', label: 'Всплывающие уведомления' },
+                { key: 'soundEnabled', label: 'Звуковые сигналы' },
+                { key: 'onlyOtherAdmins', label: 'Только действия других админов' },
+              ].map((row) => {
+                const val = Boolean(adminNotificationSettings?.[row.key]);
+                return (
+                  <div key={row.key} className="flex items-center justify-between py-1 border-t border-slate-800/80">
+                    <span className="text-xs text-slate-200">{row.label}</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateNotifications({ [row.key]: !val })}
+                      className={`px-3 py-1 rounded-lg text-[11px] font-extrabold border ${
+                        val
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-950 text-slate-400 border-slate-700'
+                      }`}
+                    >
+                      {val ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                  </div>
+                );
+              })}
+
+              {/* Volume Slider */}
+              <div className="space-y-1 pt-1 border-t border-slate-800/80">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-300 flex items-center gap-1.5">
+                    {adminNotificationSettings?.soundEnabled ? (
+                      <Volume2 className="w-3.5 h-3.5 text-amber-400" />
+                    ) : (
+                      <VolumeX className="w-3.5 h-3.5 text-slate-500" />
+                    )}
+                    Громкость звука
+                  </span>
+                  <span className="font-mono text-amber-300">
+                    {Number(adminNotificationSettings?.soundVolume ?? 65)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={Number(adminNotificationSettings?.soundVolume ?? 65)}
+                  onChange={(e) => onUpdateNotifications({ soundVolume: Number(e.target.value) })}
+                  className="w-full accent-amber-500"
+                />
+              </div>
+
+              {/* Sound Tone Picker */}
+              <div className="space-y-1.5">
+                <div className="text-xs text-slate-300">Мелодия сигнала</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {SOUND_TONES.map((tone) => (
+                    <button
+                      key={tone.id}
+                      type="button"
+                      onClick={() => {
+                        onUpdateNotifications({ soundTone: tone.id });
+                        setTimeout(onTestNotificationSound, 60);
+                      }}
+                      className={`py-2 px-2 rounded-xl border text-[11px] font-bold ${
+                        adminNotificationSettings?.soundTone === tone.id
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-slate-950 text-slate-300 border-slate-800'
+                      }`}
+                    >
+                      {tone.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Per-event sound toggles */}
+              <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                <div className="text-xs font-bold text-slate-300">События уведомлений</div>
+                {[
+                  { key: 'playerJoinLeave', label: 'Вход / выход игроков' },
+                  { key: 'playerBanned', label: 'Выдача бана' },
+                  { key: 'playerUnbanned', label: 'Снятие бана' },
+                  { key: 'playerKicked', label: 'Кик игрока' },
+                  { key: 'playerCommentAdded', label: 'Новые заметки' },
+                  { key: 'adminChatMessage', label: 'Чат админов' },
+                ].map((ev) => {
+                  const curEv = adminNotificationSettings?.events?.[ev.key] || { popup: true, sound: false };
+                  return (
+                    <div key={ev.key} className="flex items-center justify-between text-xs py-1">
+                      <span className="text-slate-300 truncate">{ev.label}</span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateNotifications({
+                              events: {
+                                ...(adminNotificationSettings?.events || {}),
+                                [ev.key]: { ...curEv, popup: !curEv.popup },
+                              },
+                            })
+                          }
+                          className={`px-2 py-1 rounded text-[10px] font-bold border ${
+                            curEv.popup
+                              ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                              : 'bg-slate-950 text-slate-500 border-slate-800'
+                          }`}
+                        >
+                          Баннер
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateNotifications({
+                              events: {
+                                ...(adminNotificationSettings?.events || {}),
+                                [ev.key]: { ...curEv, sound: !curEv.sound },
+                              },
+                            })
+                          }
+                          className={`px-2 py-1 rounded text-[10px] font-bold border ${
+                            curEv.sound
+                              ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                              : 'bg-slate-950 text-slate-500 border-slate-800'
+                          }`}
+                        >
+                          Звук
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {subScreen === 'master' && (
+          <div className="arma-tab-stage space-y-3 pb-4">
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2">
+              <div className="text-xs font-bold text-amber-400">Статус системы</div>
+              <div className="text-xs text-slate-300">
+                Версия приложения: <strong className="text-white font-mono">v{appVersion}</strong>
+                {remoteVersion ? ` • Сервер: v${remoteVersion}` : ''}
+              </div>
+              <div className="text-xs text-slate-300">
+                Администраторов в системе: <strong className="text-white">{adminAccounts.length}</strong>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenUpdateModal}
+                className="w-full py-2.5 rounded-xl bg-amber-500 text-slate-950 font-extrabold text-xs"
+              >
+                Проверить / Обновить приложение
+              </button>
+            </div>
+
+            <WebhookAndTemplatesPanel
+              isMasterOrSenior={isMasterAdmin}
+              quickTemplates={quickTemplates}
+              onTemplatesUpdated={(next) => onTemplatesUpdated?.(next)}
+              onShowToast={onShowToast}
+            />
+
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2">
+              <div className="text-xs font-bold text-white">Администраторы ({adminAccounts.length})</div>
+              {adminAccounts.map((a) => (
+                <div key={a.id} className="flex items-center justify-between text-xs border-t border-slate-800 pt-2">
+                  <div>
+                    <div className="font-bold text-white">{a.nickname}</div>
+                    <div className="text-[11px] text-slate-400 font-mono">{a.login} • {a.role}</div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                      a.isActive !== false ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+                    }`}
+                  >
+                    {a.isActive !== false ? 'Активен' : 'Откл'}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={onSwitchToDesktopView}
+              className="w-full py-3 rounded-2xl bg-slate-900 border border-slate-700 text-xs font-bold text-slate-200 flex items-center justify-center gap-2"
+            >
+              <Monitor className="w-4 h-4 text-sky-400" />
+              <span>Открыть расширенную ПК-панель Мастер-Админа</span>
+            </button>
+          </div>
+        )}
+
+        {/* ================= MAIN 5 MOBILE TABS ================= */}
+        {subScreen === null && tab === 'servers' && (
+          <div className="arma-tab-stage space-y-2.5 pb-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-white">
-                Игровые серверы ({servers.length})
-              </h2>
-              <span className="text-xs font-mono text-emerald-400">
-                Всего онлайн: {totalOnline}
-              </span>
+              <h2 className="text-sm font-bold text-white">Игровые серверы ({servers.length})</h2>
+              <span className="text-xs font-mono text-emerald-400">Всего онлайн: {totalOnline}</span>
             </div>
 
             {servers.length === 0 ? (
               <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
-                Нет подключённых серверов. Добавьте сервер в полной версии панели.
+                Нет подключённых серверов.
               </div>
             ) : (
               servers.map((srv) => {
@@ -246,14 +1765,25 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                       onSelectServer(srv.id);
                       setTab('players');
                     }}
-                    className={`w-full text-left rounded-2xl p-3.5 border transition-all active:scale-[0.99] ${
+                    className={`arma-interactive-card w-full text-left rounded-2xl p-3.5 border transition-all active:scale-[0.99] ${
                       isSelected
-                        ? 'bg-slate-900 border-amber-500/70 shadow-lg shadow-amber-500/10'
+                        ? 'arma-ambient-active bg-slate-900 border-amber-500/70 shadow-lg shadow-amber-500/10'
                         : 'bg-slate-900/80 border-slate-800'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 mb-1.5">
-                      <span className="font-bold text-sm text-white truncate">{srv.name}</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            srv.enabled === false
+                              ? 'bg-slate-500'
+                              : isOnline
+                              ? 'arma-online-dot bg-emerald-400'
+                              : 'bg-rose-500'
+                          }`}
+                        />
+                        <span className="font-bold text-sm text-white truncate">{srv.name}</span>
+                      </div>
                       <span
                         className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 ${
                           srv.enabled === false
@@ -266,23 +1796,36 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                         {srv.enabled === false ? 'Выкл' : isOnline ? 'Онлайн' : 'Оффлайн'}
                       </span>
                     </div>
-
                     <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
                       <span className="truncate">
                         {srv.currentMap || 'Карта не задана'}
                         {srv.mission ? ` • ${srv.mission}` : ''}
                       </span>
-                      <span className="font-mono text-amber-300 shrink-0 ml-2">
-                        {onlineCnt}/{maxP}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0 ml-2">
+                        <FpsHealthBadge fps={srv.serverFps} compact />
+                        <span className="font-mono text-amber-300">
+                          <AnimatedNumber value={onlineCnt} />/{maxP}
+                        </span>
+                      </div>
                     </div>
-
-                    <div className="h-2 w-full rounded-full bg-slate-950 overflow-hidden border border-slate-800">
+                    <div className="relative h-2.5 w-full rounded-full bg-slate-950 overflow-hidden border border-slate-800">
                       <div
-                        className="h-full bg-gradient-to-r from-emerald-500 to-amber-400 transition-all"
-                        style={{ width: `${pct}%` }}
+                        className="arma-server-bar-fill relative h-full rounded-full bg-gradient-to-r from-emerald-500 via-amber-400 to-orange-500"
+                        style={{ width: `${isOnline ? Math.max(onlineCnt > 0 ? 6 : 0, pct) : 0}%` }}
                       />
                     </div>
+                    {isOnline && (serverSparklineMap[srv.id]?.length || 0) >= 2 && (
+                      <div className="flex items-center justify-between pt-2 text-[10px] text-slate-500">
+                        <span>Тренд онлайна (3ч)</span>
+                        <ServerSparkline
+                          values={serverSparklineMap[srv.id] || []}
+                          maxValue={maxP}
+                          color={isSelected ? '#f59e0b' : '#10b981'}
+                          height={18}
+                          width={110}
+                        />
+                      </div>
+                    )}
                   </button>
                 );
               })
@@ -290,10 +1833,8 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           </div>
         )}
 
-        {/* TAB 2: PLAYERS */}
-        {tab === 'players' && (
+        {subScreen === null && tab === 'players' && (
           <div className="space-y-2.5 pb-4">
-            {/* Quick Server Switcher Chips */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
               {servers.map((srv) => {
                 const active = currentServer?.id === srv.id;
@@ -314,7 +1855,6 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
               })}
             </div>
 
-            {/* Search Input */}
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
@@ -336,20 +1876,66 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
               filteredPlayers.map((player) => {
                 const banCnt = getPlayerBanCount(player);
                 const copyId = `guid-${player.slotId}-${player.guid}`;
+                const cardKey = `${player.slotId}-${player.guid || player.name}`;
+                const risk = analyzePlayerRisk(player, bans, dossiers);
+                const swipeDir = swipedPlayerKey?.key === cardKey ? swipedPlayerKey.dir : null;
                 return (
                   <div
-                    key={`${player.slotId}-${player.guid || player.name}`}
-                    className="rounded-2xl bg-slate-900 border border-slate-800 p-3 space-y-2.5"
+                    key={cardKey}
+                    onTouchStart={(e) => {
+                      if (e.touches.length === 1) {
+                        swipeStartRef.current = {
+                          key: cardKey,
+                          x: e.touches[0].clientX,
+                          y: e.touches[0].clientY,
+                        };
+                      }
+                    }}
+                    onTouchEnd={(e) => {
+                      const start = swipeStartRef.current;
+                      swipeStartRef.current = null;
+                      if (!start || start.key !== cardKey || e.changedTouches.length !== 1) return;
+                      const dx = e.changedTouches[0].clientX - start.x;
+                      const dy = e.changedTouches[0].clientY - start.y;
+                      if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                        setSwipedPlayerKey({ key: cardKey, dir: dx < 0 ? 'left' : 'right' });
+                        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+                          navigator.vibrate(15);
+                        }
+                      } else if (Math.abs(dx) < 12 && swipeDir) {
+                        setSwipedPlayerKey(null);
+                      }
+                    }}
+                    className={`arma-interactive-card rounded-2xl bg-slate-900 border p-3 space-y-2.5 transition-all ${
+                      swipeDir === 'left'
+                        ? 'border-rose-500/60 bg-rose-950/20'
+                        : swipeDir === 'right'
+                        ? 'border-sky-500/60 bg-sky-950/20'
+                        : 'border-slate-800'
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center flex-wrap gap-1.5">
                           <span className="text-[11px] font-mono text-amber-400 font-bold">
                             #{player.slotId}
                           </span>
-                          <span className="font-bold text-sm text-white truncate">
-                            {player.name}
-                          </span>
+                          <span className="font-bold text-sm text-white truncate">{player.name}</span>
+                          {risk && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenPlayerInfo(player)}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-extrabold border ${
+                                risk.level === 'high'
+                                  ? 'bg-rose-500/25 text-rose-200 border-rose-500/50'
+                                  : risk.level === 'medium'
+                                  ? 'bg-amber-500/20 text-amber-200 border-amber-500/45'
+                                  : 'bg-sky-500/15 text-sky-200 border-sky-500/35'
+                              }`}
+                            >
+                              📡 {risk.label}
+                            </button>
+                          )}
                         </div>
                         <div className="flex items-center gap-2 mt-1 text-[11px] font-mono text-slate-400">
                           <span>{player.ipAddress || '—'}</span>
@@ -367,7 +1953,6 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                           type="button"
                           onClick={() => copyText(copyId, player.guid)}
                           className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-400 active:text-amber-400 shrink-0"
-                          title="Скопировать GUID"
                         >
                           {copiedKey === copyId ? (
                             <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -378,41 +1963,92 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                       )}
                     </div>
 
-                    {/* Big Thumb-Friendly Action Row */}
-                    <div className="grid grid-cols-4 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => onOpenPlayerInfo(player)}
-                        className="py-2 rounded-xl bg-indigo-500/15 active:bg-indigo-500/30 border border-indigo-500/30 text-indigo-300 text-xs font-bold flex items-center justify-center gap-1"
-                      >
-                        <Info className="w-3.5 h-3.5" />
-                        <span>Инфо</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenPlayerDm(player)}
-                        className="py-2 rounded-xl bg-sky-500/15 active:bg-sky-500/30 border border-sky-500/30 text-sky-300 text-xs font-bold flex items-center justify-center gap-1"
-                      >
-                        <Mail className="w-3.5 h-3.5" />
-                        <span>ЛС</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenPlayerKick(player)}
-                        className="py-2 rounded-xl bg-amber-500/15 active:bg-amber-500/30 border border-amber-500/30 text-amber-300 text-xs font-bold flex items-center justify-center gap-1"
-                      >
-                        <UserX className="w-3.5 h-3.5" />
-                        <span>Кик</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenPlayerBan(player)}
-                        className="py-2 rounded-xl bg-rose-500/15 active:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center gap-1"
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        <span>Бан</span>
-                      </button>
-                    </div>
+                    {swipeDir === 'left' ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSwipedPlayerKey(null);
+                            onOpenPlayerKick(player);
+                          }}
+                          className="py-2.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-1.5"
+                        >
+                          <UserX className="w-4 h-4" />
+                          <span>Быстрый Кик</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSwipedPlayerKey(null);
+                            onOpenPlayerBan(player);
+                          }}
+                          className="py-2.5 rounded-xl bg-rose-600 text-white text-xs font-extrabold flex items-center justify-center gap-1.5"
+                        >
+                          <Ban className="w-4 h-4" />
+                          <span>Быстрый Бан</span>
+                        </button>
+                      </div>
+                    ) : swipeDir === 'right' ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSwipedPlayerKey(null);
+                            onOpenPlayerInfo(player);
+                          }}
+                          className="py-2.5 rounded-xl bg-indigo-500 text-white text-xs font-extrabold flex items-center justify-center gap-1.5"
+                        >
+                          <Info className="w-4 h-4" />
+                          <span>Открыть Досье</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSwipedPlayerKey(null);
+                            onOpenPlayerDm(player);
+                          }}
+                          className="py-2.5 rounded-xl bg-sky-500 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-1.5"
+                        >
+                          <Mail className="w-4 h-4" />
+                          <span>Написать ЛС</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-4 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenPlayerInfo(player)}
+                          className="py-2 rounded-xl bg-indigo-500/15 active:bg-indigo-500/30 border border-indigo-500/30 text-indigo-300 text-xs font-bold flex items-center justify-center gap-1"
+                        >
+                          <Info className="w-3.5 h-3.5" />
+                          <span>Инфо</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenPlayerDm(player)}
+                          className="py-2 rounded-xl bg-sky-500/15 active:bg-sky-500/30 border border-sky-500/30 text-sky-300 text-xs font-bold flex items-center justify-center gap-1"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>ЛС</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenPlayerKick(player)}
+                          className="py-2 rounded-xl bg-amber-500/15 active:bg-amber-500/30 border border-amber-500/30 text-amber-300 text-xs font-bold flex items-center justify-center gap-1"
+                        >
+                          <UserX className="w-3.5 h-3.5" />
+                          <span>Кик</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenPlayerBan(player)}
+                          className="py-2 rounded-xl bg-rose-500/15 active:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center gap-1"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>Бан</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -420,86 +2056,231 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           </div>
         )}
 
-        {/* TAB 3: CHAT */}
-        {tab === 'chat' && (
-          <div className="flex flex-col h-full space-y-2.5">
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setChatServerFilter('active')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
-                  chatServerFilter === 'active'
-                    ? 'bg-amber-500 text-slate-950 border-amber-400'
-                    : 'bg-slate-900 text-slate-300 border-slate-800'
-                }`}
-              >
-                Активный
-              </button>
-              <button
-                type="button"
-                onClick={() => setChatServerFilter('all')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
-                  chatServerFilter === 'all'
-                    ? 'bg-amber-500 text-slate-950 border-amber-400'
-                    : 'bg-slate-900 text-slate-300 border-slate-800'
-                }`}
-              >
-                Все ({chatLogs.length})
-              </button>
-              {servers.map((srv) => (
+        {subScreen === null && tab === 'chat' && (
+          <div className="flex flex-col h-full space-y-2">
+            {/* Server Chips + Filter Toggle */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex-1 flex items-center gap-1.5 overflow-x-auto pb-1">
                 <button
-                  key={srv.id}
                   type="button"
-                  onClick={() => setChatServerFilter(srv.id)}
+                  onClick={() => setChatServerFilter('active')}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
-                    chatServerFilter === srv.id
+                    chatServerFilter === 'active'
                       ? 'bg-amber-500 text-slate-950 border-amber-400'
                       : 'bg-slate-900 text-slate-300 border-slate-800'
                   }`}
                 >
-                  {srv.name}
+                  Активный
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => setChatServerFilter('all')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
+                    chatServerFilter === 'all'
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-slate-900 text-slate-300 border-slate-800'
+                  }`}
+                >
+                  Все серверы
+                </button>
+                {servers.map((srv) => (
+                  <button
+                    key={srv.id}
+                    type="button"
+                    onClick={() => setChatServerFilter(srv.id)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
+                      chatServerFilter === srv.id
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-900 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    {srv.name}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setChatFiltersOpen((v) => !v)}
+                className={`p-2 rounded-xl border shrink-0 ${
+                  chatFiltersOpen || chatChannelFilter !== 'ALL' || chatDatePreset !== 'all' || chatSearchQuery
+                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                    : 'bg-slate-900 border-slate-800 text-slate-300'
+                }`}
+                title="Фильтры чата"
+              >
+                <Filter className="w-4 h-4" />
+              </button>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto space-y-2 pb-2">
-              {filteredChats.length === 0 ? (
+            {/* Expandable Chat Filters Panel (Channels, Date Period, Search, Visibility Filter) */}
+            {chatFiltersOpen && (
+              <div className="shrink-0 rounded-2xl bg-slate-900 border border-slate-800 p-2.5 space-y-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={chatSearchQuery}
+                    onChange={(e) => setChatSearchQuery(e.target.value)}
+                    placeholder="Поиск по архиву чата (текст / ник)..."
+                    className="w-full pl-8 pr-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+                <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                  {CHAT_CHANNELS.map((ch) => (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => setChatChannelFilter(ch.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap border shrink-0 ${
+                        chatChannelFilter === ch.id
+                          ? 'bg-sky-500 text-slate-950 border-sky-400'
+                          : 'bg-slate-950 text-slate-400 border-slate-800'
+                      }`}
+                    >
+                      {ch.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                  <div className="flex items-center gap-1 overflow-x-auto">
+                    {(
+                      [
+                        { id: 'all', label: 'Всё' },
+                        { id: 'today', label: 'Сегодня' },
+                        { id: 'yesterday', label: 'Вчера' },
+                        { id: '3days', label: '3 дня' },
+                        { id: '7days', label: '7 дней' },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setChatDatePreset(p.id)}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                          chatDatePreset === p.id
+                            ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                            : 'bg-slate-950 text-slate-400 border-slate-800'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenChatVisibilityFilter}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-[10px] font-bold"
+                  >
+                    Фильтр видимости
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Chat Status Strip */}
+            <div className="flex items-center justify-between text-[10px] text-slate-400 px-1 shrink-0">
+              <span>
+                Показано: <strong className="text-slate-200">{mergedChats.length}</strong>
+                {dbChatTotal > mergedChats.length ? ` из ${dbChatTotal} в БД` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => void loadChatsFromDb(false)}
+                className="text-amber-400 font-bold"
+              >
+                {dbChatLoading ? 'Загрузка из БД...' : 'Обновить архив'}
+              </button>
+            </div>
+
+            {/* Chat Feed */}
+            <div className={`flex-1 min-h-0 overflow-y-auto space-y-2 pb-2 ${fontClass}`}>
+              {dbChatLoading && mergedChats.length === 0 ? (
                 <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
-                  Сообщений чата пока нет.
+                  Загрузка истории чата из MySQL...
+                </div>
+              ) : mergedChats.length === 0 ? (
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                  Сообщений по выбранному фильтру не найдено.
                 </div>
               ) : (
-                filteredChats.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className="rounded-xl bg-slate-900/90 border border-slate-800/90 px-3 py-2 text-xs space-y-0.5"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
-                      <span className="font-bold text-sky-300 truncate">{msg.senderName}</span>
-                      <span className="font-mono shrink-0">
-                        {formatMoscowChatMessageTime(msg.timestamp)}
-                      </span>
+                <>
+                  {mergedChats.map((msg) => {
+                    const wl = uiAnim.watchlistEnabled
+                      ? findWatchlistMatch(msg.message, uiAnim.watchlistKeywords, currentUser.nickname)
+                      : null;
+                    return (
+                    <div
+                      key={msg.id}
+                      className={`arma-chat-msg-animated rounded-xl border px-3 py-2 text-xs space-y-0.5 ${
+                        wl
+                          ? 'bg-amber-500/15 border-amber-400/60'
+                          : 'bg-slate-900/90 border-slate-800/90'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 uppercase font-bold text-[9px] shrink-0">
+                            {msg.channel}
+                          </span>
+                          {wl && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 font-extrabold text-[9px] shrink-0">
+                              👁 {wl}
+                            </span>
+                          )}
+                          <span className="font-bold text-sky-300 truncate">{msg.senderName}</span>
+                        </div>
+                        <span className="font-mono shrink-0">
+                          {formatMoscowChatMessageTime(msg.timestamp)}
+                        </span>
+                      </div>
+                      <div className="text-slate-100 break-words whitespace-pre-wrap leading-snug">
+                        {String(msg.message || '')
+                          .replace(/\|\s*Ответ\s+RCON:\s*(?:Delivered\s*)+/gi, '| Статус: Доставлено')
+                          .replace(/\bDelivered(?:\s+Delivered)+\b/gi, 'Доставлено')}
+                      </div>
                     </div>
-                    <div className="text-slate-100 break-words whitespace-pre-wrap leading-snug">
-                      {msg.message}
-                    </div>
-                  </div>
-                ))
+                    );
+                  })}
+                  {dbChatHasMore && (
+                    <button
+                      type="button"
+                      disabled={dbChatLoading}
+                      onClick={() => void loadChatsFromDb(true)}
+                      className="w-full py-2.5 rounded-xl bg-slate-800 active:bg-slate-700 text-amber-300 text-xs font-bold flex items-center justify-center gap-1.5"
+                    >
+                      <ChevronDown className="w-4 h-4" />
+                      <span>{dbChatLoading ? 'Загрузка...' : 'Загрузить более старые сообщения из БД'}</span>
+                    </button>
+                  )}
+                </>
               )}
             </div>
 
-            {/* Sticky Chat / RCON Composer */}
+            {/* Sticky Chat / RCON Composer (with 1-tap Team Quick Reply Chips) */}
             <form
               onSubmit={handleChatSubmit}
-              className="shrink-0 bg-slate-900 border border-slate-800 rounded-2xl p-2 space-y-2"
+              className="shrink-0 bg-slate-900 border border-slate-800 rounded-2xl p-2 space-y-1.5"
             >
+              {chatMode === 'say' && (quickTemplates?.chatReplies || []).length > 0 && (
+                <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                  {quickTemplates.chatReplies.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => setChatInput(tpl.text)}
+                      className="px-2 py-1 rounded-lg bg-slate-950 active:bg-amber-500/25 border border-slate-800 text-[10px] font-bold text-amber-200 whitespace-nowrap shrink-0"
+                    >
+                      ⚡ {tpl.label}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setChatMode('say')}
                   className={`flex-1 py-1 rounded-lg text-[11px] font-bold ${
-                    chatMode === 'say'
-                      ? 'bg-amber-500 text-slate-950'
-                      : 'bg-slate-950 text-slate-400'
+                    chatMode === 'say' ? 'bg-amber-500 text-slate-950' : 'bg-slate-950 text-slate-400'
                   }`}
                 >
                   Сообщение в чат
@@ -508,9 +2289,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                   type="button"
                   onClick={() => setChatMode('rcon')}
                   className={`flex-1 py-1 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 ${
-                    chatMode === 'rcon'
-                      ? 'bg-indigo-500 text-white'
-                      : 'bg-slate-950 text-slate-400'
+                    chatMode === 'rcon' ? 'bg-indigo-500 text-white' : 'bg-slate-950 text-slate-400'
                   }`}
                 >
                   <Terminal className="w-3 h-3" />
@@ -541,120 +2320,169 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           </div>
         )}
 
-        {/* TAB 4: BANS & DOSSIERS */}
-        {tab === 'bans_dossiers' && (
+        {subScreen === null && tab === 'bans_dossiers' && (
           <div className="space-y-2.5 pb-4">
             <div className="grid grid-cols-2 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
               <button
                 type="button"
                 onClick={() => setBanSubTab('bans')}
                 className={`py-2 rounded-lg text-xs font-bold ${
-                  banSubTab === 'bans'
-                    ? 'bg-rose-500 text-white'
-                    : 'text-slate-400'
+                  banSubTab === 'bans' ? 'bg-rose-500 text-white' : 'text-slate-400'
                 }`}
               >
-                Баны ({bans.filter((b) => b.active !== false).length})
+                Баны ({effectiveBans.length})
               </button>
               <button
                 type="button"
                 onClick={() => setBanSubTab('dossiers')}
                 className={`py-2 rounded-lg text-xs font-bold ${
-                  banSubTab === 'dossiers'
-                    ? 'bg-amber-500 text-slate-950'
-                    : 'text-slate-400'
+                  banSubTab === 'dossiers' ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
                 }`}
               >
-                Досье ({dossiers.length})
+                Досье ({Math.max(effectiveDossiers.length, dbDossiersTotal)})
               </button>
             </div>
 
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={banSearch}
-                onChange={(e) => setBanSearch(e.target.value)}
-                placeholder="Поиск по нику, GUID, IP или причине..."
-                className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
-              />
+            <div className="flex items-center gap-1.5">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={banSearch}
+                  onChange={(e) => setBanSearch(e.target.value)}
+                  placeholder="Поиск по всей БД (ник, GUID, IP, причина)..."
+                  className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-900 border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+              {banSubTab === 'bans' && (
+                <button
+                  type="button"
+                  onClick={() => setBanActiveOnly((v) => !v)}
+                  className={`px-2.5 py-2.5 rounded-xl border text-[11px] font-bold shrink-0 ${
+                    banActiveOnly
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                      : 'bg-slate-900 text-slate-300 border-slate-800'
+                  }`}
+                >
+                  {banActiveOnly ? 'Активные' : 'Все'}
+                </button>
+              )}
             </div>
 
             {banSubTab === 'bans' ? (
-              filteredBans.length === 0 ? (
+              dbBansLoading && effectiveBans.length === 0 ? (
                 <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
-                  Активных банов не найдено.
+                  Загрузка банов из базы данных...
+                </div>
+              ) : effectiveBans.length === 0 ? (
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                  Банов по запросу не найдено.
                 </div>
               ) : (
-                filteredBans.map((b) => (
-                  <div
-                    key={b.id}
-                    className="rounded-2xl bg-slate-900 border border-slate-800 p-3 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-sm text-white truncate">{b.playerName}</span>
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 shrink-0">
-                        {b.duration}
-                      </span>
+                <>
+                  {effectiveBans.map((b) => (
+                    <div
+                      key={b.id}
+                      className="rounded-2xl bg-slate-900 border border-slate-800 p-3 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-sm text-white truncate">{b.playerName}</span>
+                        <span
+                          className={`text-[10px] font-mono px-2 py-0.5 rounded shrink-0 ${
+                            b.active !== false
+                              ? 'bg-rose-500/20 text-rose-300'
+                              : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {b.active !== false ? b.duration : 'Снят'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-300">{b.reason}</div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
+                        <span className="truncate">Выдал: {b.bannedBy}</span>
+                        {b.active !== false && (
+                          <button
+                            type="button"
+                            onClick={() => onUnbanRecord(b)}
+                            className="px-3 py-1 rounded-lg bg-emerald-500/20 active:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold shrink-0"
+                          >
+                            Разбанить
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-300">{b.reason}</div>
-                    <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
-                      <span className="truncate">Выдал: {b.bannedBy}</span>
-                      <button
-                        type="button"
-                        onClick={() => onUnbanRecord(b)}
-                        className="px-3 py-1 rounded-lg bg-emerald-500/20 active:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 font-bold shrink-0"
-                      >
-                        Разбанить
-                      </button>
-                    </div>
-                  </div>
-                ))
+                  ))}
+                  {dbBansHasMore && (
+                    <button
+                      type="button"
+                      disabled={dbBansLoading}
+                      onClick={() => void loadBansFromDb(true)}
+                      className="w-full py-2.5 rounded-xl bg-slate-800 text-amber-300 text-xs font-bold"
+                    >
+                      {dbBansLoading ? 'Загрузка...' : 'Загрузить ещё баны из БД'}
+                    </button>
+                  )}
+                </>
               )
-            ) : filteredDossiers.length === 0 ? (
+            ) : dbDossiersLoading && effectiveDossiers.length === 0 ? (
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
+                Поиск досье в базе данных...
+              </div>
+            ) : effectiveDossiers.length === 0 ? (
               <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
                 Игроки в базе досье не найдены.
               </div>
             ) : (
-              filteredDossiers.map((d) => (
-                <button
-                  key={d.playerGuid || d.id}
-                  type="button"
-                  onClick={() => onOpenDossierByGuid(d)}
-                  className="w-full text-left rounded-2xl bg-slate-900 border border-slate-800 active:border-amber-500/60 p-3 space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-sm text-white truncate">
-                      {d.currentNickname}
-                    </span>
-                    {Number(d.totalBans || 0) > 0 && (
-                      <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold">
-                        Банов: {d.totalBans}
+              <>
+                {effectiveDossiers.map((d) => (
+                  <button
+                    key={d.playerGuid || d.id}
+                    type="button"
+                    onClick={() => onOpenDossierByGuid(d)}
+                    className="w-full text-left rounded-2xl bg-slate-900 border border-slate-800 active:border-amber-500/60 p-3 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-sm text-white truncate">
+                        {d.currentNickname}
                       </span>
-                    )}
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-400 truncate">
-                    GUID: {d.playerGuid}
-                  </div>
-                  {Array.isArray(d.allNicknames) && d.allNicknames.length > 1 && (
-                    <div className="text-[11px] text-slate-400 truncate">
-                      Ники: {d.allNicknames.slice(0, 4).join(', ')}
+                      {Number(d.totalBans || 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold">
+                          Банов: {d.totalBans}
+                        </span>
+                      )}
                     </div>
-                  )}
-                </button>
-              ))
+                    <div className="text-[11px] font-mono text-slate-400 truncate">
+                      GUID: {d.playerGuid}
+                    </div>
+                    {Array.isArray(d.allNicknames) && d.allNicknames.length > 1 && (
+                      <div className="text-[11px] text-slate-400 truncate">
+                        Ники: {d.allNicknames.slice(0, 4).join(', ')}
+                      </div>
+                    )}
+                  </button>
+                ))}
+                {effectiveDossiers.length < dbDossiersTotal && (
+                  <button
+                    type="button"
+                    disabled={dbDossiersLoading}
+                    onClick={() => void loadDossiersFromDb(true)}
+                    className="w-full py-2.5 rounded-xl bg-slate-800 text-amber-300 text-xs font-bold"
+                  >
+                    {dbDossiersLoading ? 'Загрузка...' : `Загрузить ещё (${effectiveDossiers.length} / ${dbDossiersTotal})`}
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}
 
-        {/* TAB 5: MORE */}
-        {tab === 'more' && (
+        {subScreen === null && tab === 'more' && (
           <div className="space-y-3 pb-4">
             <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex items-center justify-between">
               <div>
                 <div className="font-bold text-sm text-white">{currentUser.nickname}</div>
                 <div className="text-xs text-amber-400 uppercase font-mono">
-                  {currentUser.role} • {currentUser.login}
+                  {currentUser.role} • v{appVersion}
                 </div>
               </div>
               <button
@@ -669,22 +2497,23 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
 
             <div className="grid grid-cols-2 gap-2">
               {[
-                { id: 'forbidden_nicks', label: 'BattlEye модерация', icon: Shield, color: 'text-amber-400' },
-                { id: 'schedule', label: 'Автосообщения', icon: Clock, color: 'text-sky-400' },
-                { id: 'comments', label: 'Заметки', icon: FileText, color: 'text-emerald-400' },
-                { id: 'stats', label: 'Статистика', icon: BarChart3, color: 'text-indigo-400' },
-                { id: 'admin_chat', label: 'Чат админов', icon: MessageSquare, color: 'text-purple-400' },
+                { id: 'team_ops' as const, label: 'Жалобы, смена, ивенты', icon: ShieldAlert, color: 'text-rose-400' },
+                { id: 'moderation' as const, label: 'BattlEye модерация', icon: Shield, color: 'text-amber-400' },
+                { id: 'schedule' as const, label: 'Автосообщения', icon: Clock, color: 'text-sky-400' },
+                { id: 'comments' as const, label: 'Заметки', icon: FileText, color: 'text-emerald-400' },
+                { id: 'stats' as const, label: 'Статистика', icon: BarChart3, color: 'text-indigo-400' },
+                { id: 'admin_chat' as const, label: 'Чат админов', icon: MessageSquare, color: 'text-purple-400' },
+                { id: 'settings' as const, label: 'Вид, звуки, уведомления', icon: Settings, color: 'text-cyan-400' },
                 ...(isMasterAdmin
-                  ? [{ id: 'master', label: 'Мастер-Админ', icon: Crown, color: 'text-amber-300' }]
+                  ? [{ id: 'master' as const, label: 'Мастер-Админ', icon: Crown, color: 'text-amber-300' }]
                   : []),
-                { id: 'mysql', label: 'Настройки / БД', icon: Settings, color: 'text-slate-300' },
               ].map((item) => {
                 const Icon = item.icon;
                 return (
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => onJumpToDesktopTab(item.id)}
+                    onClick={() => setSubScreen(item.id)}
                     className="rounded-2xl bg-slate-900 active:bg-slate-800 border border-slate-800 p-4 flex flex-col items-start gap-2 text-left"
                   >
                     <Icon className={`w-5 h-5 ${item.color}`} />
@@ -696,11 +2525,11 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
 
             <button
               type="button"
-              onClick={onSwitchToDesktopView}
-              className="w-full py-3 rounded-2xl bg-slate-900 border border-slate-700 text-xs font-bold text-slate-200 flex items-center justify-center gap-2"
+              onClick={onOpenUpdateModal}
+              className="w-full py-3 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-xs font-bold text-amber-300 flex items-center justify-center gap-2"
             >
-              <Monitor className="w-4 h-4 text-sky-400" />
-              <span>Переключиться в полный ПК-интерфейс</span>
+              <Download className="w-4 h-4" />
+              <span>Обновить приложение (v{appVersion})</span>
             </button>
           </div>
         )}
@@ -718,12 +2547,15 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           ] as const
         ).map((item) => {
           const Icon = item.icon;
-          const active = tab === item.id;
+          const active = tab === item.id && subScreen === null;
           return (
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
+              onClick={() => {
+                setSubScreen(null);
+                setTab(item.id);
+              }}
               className={`py-2.5 flex flex-col items-center justify-center gap-1 transition-colors ${
                 active ? 'text-amber-400' : 'text-slate-400'
               }`}
@@ -734,6 +2566,67 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           );
         })}
       </nav>
+      {/* Device PIN / Biometric Lock Overlay */}
+      {isPinLocked && (
+        <div className="fixed inset-0 z-[150] bg-slate-950/98 backdrop-blur-xl flex flex-col items-center justify-center p-6 space-y-6">
+          <div className="text-center space-y-1.5">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400">
+              <Fingerprint className="w-8 h-8" />
+            </div>
+            <div className="text-base font-extrabold text-white">Arma Commander заблокирован</div>
+            <div className="text-xs text-slate-400">Введите 4-значный PIN-код устройства</div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            {[0, 1, 2, 3].map((idx) => (
+              <div
+                key={idx}
+                className={`w-4 h-4 rounded-full border-2 transition-all ${
+                  pinEntry.length > idx
+                    ? 'bg-amber-400 border-amber-400 scale-110'
+                    : 'border-slate-700 bg-slate-900'
+                }`}
+              />
+            ))}
+          </div>
+
+          {pinError && <div className="text-xs font-bold text-rose-400">{pinError}</div>}
+
+          <div className="grid grid-cols-3 gap-3 w-full max-w-[240px]">
+            {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((d) => (
+              <button
+                key={d}
+                type="button"
+                onClick={() => void handlePinDigit(d)}
+                className="h-14 rounded-2xl bg-slate-900 active:bg-amber-500 active:text-slate-950 border border-slate-800 text-lg font-extrabold text-white"
+              >
+                {d}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setPinEntry('')}
+              className="h-14 rounded-2xl bg-slate-950 border border-slate-800 text-xs font-bold text-slate-400"
+            >
+              Сброс
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePinDigit('0')}
+              className="h-14 rounded-2xl bg-slate-900 active:bg-amber-500 active:text-slate-950 border border-slate-800 text-lg font-extrabold text-white"
+            >
+              0
+            </button>
+            <button
+              type="button"
+              onClick={() => setPinEntry((p) => p.slice(0, -1))}
+              className="h-14 rounded-2xl bg-slate-950 border border-slate-800 text-xs font-bold text-slate-400"
+            >
+              ⌫
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

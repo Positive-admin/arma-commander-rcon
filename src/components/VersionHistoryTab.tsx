@@ -182,7 +182,7 @@ export const VersionHistoryTab: React.FC<VersionHistoryTabProps> = ({
         version: cleanRemoteVer,
         date: releaseDate,
         title: releaseTitle,
-        description: `Релиз анонсирован через «Инструмент написания версий и оповещение клиентов по MySQL». Доступен для загрузки на Яндекс.Диске.`,
+        description: `Релиз анонсирован главным администратором. Доступен для обновления через центр обновлений.`,
         tag: isOutdated ? 'Новая в MySQL' : isCurrent ? 'Текущая' : 'В базе MySQL',
         isLatest: true,
         isAnnouncedInMySQL: true,
@@ -344,7 +344,7 @@ export const VersionHistoryTab: React.FC<VersionHistoryTabProps> = ({
               className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-black font-extrabold text-xs flex items-center space-x-2 shadow-lg shadow-amber-500/30 transition-all cursor-pointer hover:scale-105 active:scale-95"
             >
               <Download className="w-4 h-4" />
-              <span>Скачать v{cleanRemoteVer} с Яндекс.Диска</span>
+              <span>Обновить (v{cleanRemoteVer})</span>
               <ArrowUpRight className="w-3.5 h-3.5" />
             </a>
           </div>
@@ -370,7 +370,7 @@ export const VersionHistoryTab: React.FC<VersionHistoryTabProps> = ({
                 )}
               </div>
               <p className="text-[11px] text-slate-400 mt-0.5">
-                Сверка версии выполняется в реальном времени с базой данных MySQL и Яндекс.Диском.
+                Сверка версии выполняется в реальном времени с центром обновлений и базой данных MySQL.
               </p>
             </div>
           </div>
@@ -394,7 +394,7 @@ export const VersionHistoryTab: React.FC<VersionHistoryTabProps> = ({
               className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/40 text-xs font-bold flex items-center space-x-1.5 transition-all cursor-pointer"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>Яндекс.Диск</span>
+              <span>Обновить</span>
             </a>
           </div>
         </div>
@@ -488,10 +488,10 @@ export const VersionHistoryTab: React.FC<VersionHistoryTabProps> = ({
           <div className="p-3.5 rounded-2xl bg-slate-950 border border-amber-500/30 space-y-2 mt-4 text-xs">
             <div className="font-bold text-amber-300 flex items-center space-x-1.5">
               <Radio className="w-3.5 h-3.5 text-amber-400" />
-              <span>Яндекс.Диск (Сборки и обновления)</span>
+              <span>Источник сборок и обновлений</span>
             </div>
             <p className="text-[11px] text-slate-400 leading-relaxed">
-              Все официальные релизы приложения <code className="text-amber-300 font-mono">.EXE</code> публикуются на общем Яндекс.Диске команды:
+              Все официальные релизы приложения публикуются в канале обновлений команды:
             </p>
             <div className="p-2 rounded-xl bg-slate-900 border border-slate-800 text-[10px] font-mono text-amber-300 break-all select-all flex items-center justify-between gap-2">
               <span className="truncate">{yandexDiskUrl}</span>

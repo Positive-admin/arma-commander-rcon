@@ -167,12 +167,15 @@ import {
 import { downloadProjectZip, buildBatRaw, buildPs1Raw } from './services/projectExporter';
 import {
   UiThemeConfig,
+  UiAnimationsConfig,
   ObjectColorOverride,
   UiTextSizesConfig,
   DEFAULT_UI_THEME,
+  DEFAULT_UI_ANIMATIONS,
   DEFAULT_TEXT_SIZES,
   UI_THEME_PRESETS,
   FONT_FAMILY_OPTIONS,
+  normalizeUiAnimations,
   loadSavedUiTheme,
   saveUiTheme,
   loadSavedObjectOverrides,
@@ -184,6 +187,31 @@ import {
   buildCustomThemeStylesheet,
   isLightTheme
 } from './services/uiThemeService';
+import {
+  AnimatedNumber,
+  ServerSparkline,
+  FpsHealthBadge,
+  analyzePlayerRisk,
+  findWatchlistMatch,
+} from './components/ModernUiWidgets';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { WebhookAndTemplatesPanel } from './components/WebhookAndTemplatesPanel';
+import { TeamOpsWorkspace } from './components/TeamOpsWorkspace';
+import { PlayerContextMenu, type PlayerContextMenuState } from './components/PlayerContextMenu';
+import { PlayerSlideOverDrawer } from './components/PlayerSlideOverDrawer';
+import {
+  fetchPlayerWarnings,
+  issuePlayerWarning,
+  executeGlobalBanAcrossServers,
+  buildBanCaseFileText,
+  type PlayerWarningRecord,
+} from './services/teamOpsService';
+import {
+  DEFAULT_TEAM_QUICK_TEMPLATES,
+  fetchTeamQuickTemplates,
+  triggerDeviceNotification,
+  type TeamQuickTemplates,
+} from './services/teamTemplatesService';
 import { LOGO_PNG_DATA_URI, ICON_PNG_DATA_URI, ICON_ICO_DATA_URI } from './services/iconAssets';
 import {
   ArmaServer,
@@ -406,7 +434,7 @@ import {
 import * as ReactWindow from 'react-window';
 import packageJsonMeta from '../package.json';
 
-export const FALLBACK_COMPILED_VERSION = '1.0.0';
+export const FALLBACK_COMPILED_VERSION = '1.0.1';
 export const FACTUAL_BUILTIN_APP_VERSION = (
   (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ||
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_VERSION) ||
@@ -621,14 +649,19 @@ const VirtualizedChatRow = ({
     Boolean(embeddedPingMatch) ||
     rawText.includes('[RCON') ||
     rawText.includes('[AUTO-DISPATCH]') ||
+    rawText.includes('[АВТО-СООБЩЕНИЕ]') ||
     rawText.includes('Доставлено по RCON') ||
+    rawText.includes('Статус: Доставлено') ||
     senderStr.includes('RCON') ||
+    senderStr.includes('[АВТО-') ||
     senderStr.includes('[Админ') ||
     senderStr.includes('[ЛС ->');
 
 
 
   const compactMessageText = rawText
+    .replace(/\|\s*Ответ\s+RCON:\s*(?:Delivered\s*)+/gi, '| Статус: Доставлено')
+    .replace(/\bDelivered(?:\s+Delivered)+\b/gi, 'Доставлено')
     .replace(/\s*\[⚡\s*\d+\s*мс\]/gi, '')
     .replace(/\s*\|\s*Время:\s*\d{2}:\d{2}:\d{2}/gi, '')
     .replace(/Причина:\s*Отключение игрока\s*\(Disconnect\s*\/\s*Exit\)/gi, 'Выход')
@@ -662,6 +695,12 @@ const VirtualizedChatRow = ({
     ? channelColorHex
     : '#94a3b8';
 
+  const rowAnimCfg = normalizeUiAnimations(uiTheme?.animations);
+  const watchlistMatchedKw =
+    rowAnimCfg.watchlistEnabled && msg.channel !== 'admin_team' && msg.channel !== 'admin_dm'
+      ? findWatchlistMatch(compactMessageText, rowAnimCfg.watchlistKeywords)
+      : null;
+
   return (
     <div
       {...ariaAttributes}
@@ -673,12 +712,22 @@ const VirtualizedChatRow = ({
     >
       <div
         style={{
-          backgroundColor: hexToRgba(effectiveMsgColorHex, 0.12),
-          borderColor: hexToRgba(effectiveMsgColorHex, 0.4),
-          borderLeftWidth: '4px',
-          borderLeftColor: srvColorHex,
+          backgroundColor: watchlistMatchedKw
+            ? 'rgba(245, 158, 11, 0.16)'
+            : rowAnimCfg.modernCompactChat
+            ? 'rgba(15, 23, 42, 0.55)'
+            : hexToRgba(effectiveMsgColorHex, 0.12),
+          borderColor: watchlistMatchedKw
+            ? 'rgba(251, 191, 36, 0.72)'
+            : rowAnimCfg.modernCompactChat
+            ? 'rgba(51, 65, 85, 0.5)'
+            : hexToRgba(effectiveMsgColorHex, 0.4),
+          borderLeftWidth: rowAnimCfg.modernCompactChat ? '3px' : '4px',
+          borderLeftColor: watchlistMatchedKw ? '#f59e0b' : srvColorHex,
         }}
-        className="group border rounded-lg px-2.5 py-1 flex items-start justify-between gap-2 transition-[box-shadow,border-color,background-color,color] duration-150 ease-out hover:shadow-md hover:shadow-amber-400/20 hover:!border-amber-300/80 hover:bg-slate-900/95 relative z-0 hover:z-10 cursor-pointer"
+        className={`arma-chat-msg-animated group border rounded-lg flex items-start justify-between gap-2 transition-[box-shadow,border-color,background-color,color] duration-150 ease-out hover:shadow-md hover:shadow-amber-400/20 hover:!border-amber-300/80 hover:bg-slate-900/95 relative z-0 hover:z-10 cursor-pointer ${
+          rowAnimCfg.modernCompactChat ? 'px-2 py-0.5' : 'px-2.5 py-1'
+        }`}
       >
         <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 flex-1 min-w-0 leading-snug">
           {networkDartSettings.showTimestampsInLogs && (
@@ -761,6 +810,15 @@ const VirtualizedChatRow = ({
           )}
 
 
+
+          {watchlistMatchedKw && (
+            <span
+              className="px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-wider shrink-0 border bg-amber-500/25 border-amber-400/60 text-amber-200"
+              title={`Сработал личный Watchlist-триггер: «${watchlistMatchedKw}»`}
+            >
+              👁 {watchlistMatchedKw}
+            </span>
+          )}
 
           <span className="font-sans min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-slate-200 font-medium group-hover:text-white transition-colors duration-150">
             {compactMessageText}
@@ -3830,6 +3888,80 @@ export default function App() {
     return 'medium';
   });
 
+  const [chatAnimPreviewNonce, setChatAnimPreviewNonce] = useState(0);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [showTeamOpsModal, setShowTeamOpsModal] = useState(false);
+  const [showZenStatusPopover, setShowZenStatusPopover] = useState(false);
+  const [workspacePreset, setWorkspacePreset] = useState<'duty' | 'analytics' | 'compact'>('duty');
+  const [playerContextMenu, setPlayerContextMenu] = useState<PlayerContextMenuState | null>(null);
+  const [drawerPlayer, setDrawerPlayer] = useState<Player | null>(null);
+  const [playerWarnings, setPlayerWarnings] = useState<PlayerWarningRecord[]>([]);
+  const [globalBanAllServers, setGlobalBanAllServers] = useState(false);
+  const [teamQuickTemplates, setTeamQuickTemplates] = useState<TeamQuickTemplates>(
+    DEFAULT_TEAM_QUICK_TEMPLATES
+  );
+  const lastWatchlistNotifiedIdRef = useRef<string>('');
+  const currentUiAnimations = useMemo(
+    () => normalizeUiAnimations(uiTheme.animations),
+    [uiTheme.animations]
+  );
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowCommandPalette(prev => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Load shared team quick templates & player warnings on login
+  useEffect(() => {
+    if (!currentUser) return;
+    void fetchTeamQuickTemplates().then(setTeamQuickTemplates);
+    void fetchPlayerWarnings().then(setPlayerWarnings);
+  }, [currentUser?.id]);
+
+  // Build compact 3-hour online sparklines per server from telemetryHistory
+  const serverSparklineMap = useMemo(() => {
+    const map: Record<string, number[]> = {};
+    const cutoff = Date.now() - 3 * 60 * 60 * 1000;
+    for (const pt of telemetryHistory) {
+      const ts = Number(pt.timestamp) || 0;
+      if (ts < cutoff) continue;
+      if (!map[pt.serverId]) map[pt.serverId] = [];
+      map[pt.serverId].push(Number(pt.playersOnline) || 0);
+    }
+    for (const sid of Object.keys(map)) {
+      const arr = map[sid];
+      if (arr.length > 18) {
+        const step = arr.length / 18;
+        const sampled: number[] = [];
+        for (let i = 0; i < 18; i++) {
+          sampled.push(arr[Math.min(arr.length - 1, Math.floor(i * step))]);
+        }
+        map[sid] = sampled;
+      }
+    }
+    return map;
+  }, [telemetryHistory]);
+
+  const updateUiAnimations = useCallback((patch: Partial<UiAnimationsConfig>) => {
+    setUiTheme(prev => {
+      const merged = normalizeUiAnimations({ ...normalizeUiAnimations(prev.animations), ...patch });
+      return { ...prev, animations: merged };
+    });
+    if (typeof patch.enabled === 'boolean') {
+      setUiAnimationsEnabled(patch.enabled);
+    }
+    if (patch.speed) {
+      setAnimationSpeed(patch.speed);
+    }
+  }, []);
+
   useEffect(() => {
     try {
       writeEncryptedLocalStorage('arma_ui_button_theme_v2', buttonColorTheme);
@@ -5308,7 +5440,7 @@ export default function App() {
 
     const nowStr = new Date().toISOString();
     const rconCmd = isCommand ? task.content.trim() : `say -1 ${task.content.trim()}`;
-    const senderNameTag = isCommand ? '[RCON SCHEDULER]' : '[AUTO-DISPATCH]';
+    const senderNameTag = isCommand ? '[АВТО-КОМАНДА]' : '[АВТО-СООБЩЕНИЕ]';
 
     taskIntervalBaselineRef.current[task.id] = Date.now();
 
@@ -5348,7 +5480,11 @@ export default function App() {
         const msgTime = m.createdAt ? new Date(m.createdAt).getTime() : m.timestamp || 0;
         if (msgTime < cutoff) return false;
         const sender = (m.senderName || '').toLowerCase();
-        const isAutoSender = sender.includes('auto-dispatch') || sender.includes('rcon scheduler');
+        const isAutoSender =
+          sender.includes('auto-dispatch') ||
+          sender.includes('rcon scheduler') ||
+          sender.includes('авто-сообщение') ||
+          sender.includes('авто-команда');
         if (!isAutoSender) return false;
         const msgLower = m.message.toLowerCase();
         if (cleanContent && cleanContent.length > 5 && msgLower.includes(cleanContent.slice(0, 25))) {
@@ -5405,7 +5541,17 @@ export default function App() {
             });
             if (rconRes.authenticated) {
               deliveredCount++;
-              rconStatusNote = rconRes.response ? ` | Ответ RCON: ${rconRes.response}` : ' | Доставлено по RCON';
+              const cleanRespLines = String(rconRes.response || '')
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+                .map(l => (/^delivered$/i.test(l) ? 'Доставлено' : l));
+              const dedupedResp = Array.from(new Set(cleanRespLines));
+              const normalizedStatus =
+                dedupedResp.length === 0 || (dedupedResp.length === 1 && dedupedResp[0] === 'Доставлено')
+                  ? 'Доставлено'
+                  : dedupedResp.join(' • ');
+              rconStatusNote = ` | Статус: ${normalizedStatus}`;
             } else {
               rconStatusNote = ` | Ошибка RCON: ${rconRes.error || 'нет связи'}`;
             }
@@ -6834,11 +6980,11 @@ export default function App() {
     let rawCmd = '';
 
     if (actionType === 'restart15') {
-      msgToSend = '[AUTO-DISPATCH] ВНИМАНИЕ! Рестарт сервера через 15 минут. Сохраняйте лут и технику!';
+      msgToSend = '[АВТО-СООБЩЕНИЕ] ВНИМАНИЕ! Рестарт сервера через 15 минут. Сохраняйте лут и технику!';
     } else if (actionType === 'restart5') {
-      msgToSend = '[AUTO-DISPATCH] ВНИМАНИЕ! Рестарт сервера через 5 минут. Покиньте технику и технику на базах!';
+      msgToSend = '[АВТО-СООБЩЕНИЕ] ВНИМАНИЕ! Рестарт сервера через 5 минут. Покиньте технику на базах!';
     } else if (actionType === 'restart1') {
-      msgToSend = '[AUTO-DISPATCH] ВНИМАНИЕ! Рестарт через 1 минуту. Выйдите в лобби!';
+      msgToSend = '[АВТО-СООБЩЕНИЕ] ВНИМАНИЕ! Рестарт через 1 минуту. Выйдите в лобби!';
     } else if (actionType === 'tk_warning') {
       msgToSend = '[ВНИМАНИЕ] Намеренный тимкилл и стрельба на базе караются баном!';
     } else if (actionType === 'rcon_restart') {
@@ -6887,7 +7033,7 @@ export default function App() {
           serverId: currentServer.id,
           serverName: currentServer.name,
           channel: 'global',
-          senderName: '[AUTO-DISPATCH]',
+          senderName: '[АВТО-СООБЩЕНИЕ]',
           senderGuid: 'auto-dispatch',
           message: msgToSend.trim(),
           timestamp: Date.now(),
@@ -8761,6 +8907,51 @@ export default function App() {
 
   const adminNotificationSettingsRef = useRef<AdminNotificationSettings>(adminNotificationSettings);
   adminNotificationSettingsRef.current = adminNotificationSettings;
+
+  // Live Watchlist trigger notification for newest incoming chat messages
+  useEffect(() => {
+    if (!currentUser || !currentUiAnimations.watchlistEnabled || chatLogs.length === 0) return;
+    const newest = chatLogs[0];
+    if (!newest || !newest.id || newest.id === lastWatchlistNotifiedIdRef.current) return;
+    const ageMs = Date.now() - (Number(newest.timestamp) || 0);
+    if (ageMs > 30_000) {
+      lastWatchlistNotifiedIdRef.current = newest.id;
+      return;
+    }
+    if (newest.channel === 'admin_team' || newest.channel === 'admin_dm') return;
+    const matched = findWatchlistMatch(
+      newest.message,
+      currentUiAnimations.watchlistKeywords,
+      currentUser.nickname
+    );
+    if (matched) {
+      lastWatchlistNotifiedIdRef.current = newest.id;
+      showToast(`👁 Watchlist («${matched}»): ${newest.senderName}: ${newest.message.slice(0, 70)}`);
+      if (currentUiAnimations.watchlistSound) {
+        playAdminNotificationTone(
+          adminNotificationSettings.soundTone,
+          adminNotificationSettings.soundVolume,
+          'adminChatMessage',
+          true
+        );
+      }
+      if (currentUiAnimations.mobilePushNotifications) {
+        void triggerDeviceNotification(
+          `👁 Watchlist: ${matched}`,
+          `${newest.senderName} (${newest.serverName || 'сервер'}): ${newest.message}`
+        );
+      }
+    }
+  }, [
+    chatLogs,
+    currentUser,
+    currentUiAnimations.watchlistEnabled,
+    currentUiAnimations.watchlistKeywords,
+    currentUiAnimations.watchlistSound,
+    currentUiAnimations.mobilePushNotifications,
+    adminNotificationSettings.soundTone,
+    adminNotificationSettings.soundVolume,
+  ]);
 
   useEffect(() => {
     configureSystemMessages({
@@ -10893,7 +11084,11 @@ export default function App() {
         return;
       }
       if (prefs.uiTheme && typeof prefs.uiTheme === 'object') {
-        setUiTheme({ ...DEFAULT_UI_THEME, ...prefs.uiTheme });
+        setUiTheme({
+          ...DEFAULT_UI_THEME,
+          ...prefs.uiTheme,
+          animations: normalizeUiAnimations((prefs.uiTheme as UiThemeConfig).animations),
+        });
       }
       if (Array.isArray(prefs.objectOverrides)) {
         setObjectOverrides(prefs.objectOverrides);
@@ -13268,9 +13463,26 @@ export default function App() {
       description: `Вы действительно хотите заблокировать игрока «${selectedPlayerForBan.name}» (${
         selectedBanType === 'both' ? 'GUID + IP' : selectedBanType === 'ip' ? 'По IP' : 'По GUID'
       }) на срок «${humanDur}» по причине: «${banReason.trim()}»?`,
-      confirmLabel: 'Подтвердить бан игрока',
+      confirmLabel: globalBanAllServers ? 'Забанить на ВСЕХ серверах' : 'Подтвердить бан игрока',
       variant: 'danger',
-      onConfirm: executeBanNow,
+      onConfirm: () => {
+        const shouldGlobal = globalBanAllServers;
+        const targetGuid = selectedPlayerForBan.guid;
+        const targetReason = banReason.trim();
+        executeBanNow();
+        if (shouldGlobal && targetGuid) {
+          void executeGlobalBanAcrossServers({
+            guid: targetGuid,
+            minutes: 0,
+            reason: targetReason,
+          }).then(res => {
+            if (res.success) {
+              showToast(`🌐 Глобальный бан синхронизирован на ${res.syncedCount} серверах`);
+            }
+          });
+        }
+        setGlobalBanAllServers(false);
+      },
     });
   };
 
@@ -16336,8 +16548,23 @@ export default function App() {
           chatLogs={chatLogs}
           bans={bans}
           dossiers={playerDossiers}
+          comments={comments}
+          scheduledTasks={scheduledTasks}
+          adminAccounts={adminAccounts}
+          quickTemplates={teamQuickTemplates}
+          serverSparklineMap={serverSparklineMap}
+          telemetryHistory={telemetryHistory}
           isRefreshing={false}
           isMasterAdmin={isMasterAdmin}
+          appVersion={appVersion}
+          remoteVersion={effectiveRemoteVersion || appVersion}
+          isNewerUpdateAvailable={isNewerUpdateAvailable}
+          uiTheme={uiTheme}
+          buttonColorTheme={buttonColorTheme}
+          logFontFamily={networkDartSettings.logFontFamily}
+          adminNotificationSettings={adminNotificationSettings}
+          onOpenCommandPalette={() => setShowCommandPalette(true)}
+          onTemplatesUpdated={setTeamQuickTemplates}
           getServerOnlineCount={getServerOnlineCount}
           getPlayerBanCount={(p) =>
             computePlayerEffectiveBanCount(
@@ -16409,11 +16636,24 @@ export default function App() {
               serverId: d.serverId || currentServer?.id || '',
             } as Player);
           }}
-          onJumpToDesktopTab={(tabId) => {
-            setActiveTab(tabId as any);
-            setForceDesktopOnMobile(true);
+          onOpenChatVisibilityFilter={() => setShowChatVisibilityFilterModal(true)}
+          onOpenUpdateModal={() => handleManualCheckForUpdates()}
+          onSelectTheme={(nextTheme) => setUiTheme(nextTheme)}
+          onSelectButtonColor={(color) => setButtonColorTheme(color as any)}
+          onSelectLogFont={(font) =>
+            setNetworkDartSettings((prev) => ({ ...prev, logFontFamily: font }))
+          }
+          onUpdateNotifications={(patch) =>
+            updateAdminNotificationSettings((prev) => ({ ...prev, ...patch }))
+          }
+          onTestNotificationSound={() => {
+            playAdminNotificationTone(
+              adminNotificationSettings.soundTone,
+              adminNotificationSettings.soundVolume
+            );
           }}
           onSwitchToDesktopView={() => setForceDesktopOnMobile(true)}
+          onShowToast={showToast}
           onLogout={() => {
             void handleLogout();
           }}
@@ -16480,10 +16720,117 @@ export default function App() {
                     style={{ width: `${globalPlayersStats.fillPercent}%` }}
                   />
                   <span className="relative z-10 text-[10px] font-mono font-extrabold text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] leading-none tabular-nums">
-                    {globalPlayersStats.totalOnlinePlayers}/{globalPlayersStats.totalMaxPlayers}
+                    <AnimatedNumber value={globalPlayersStats.totalOnlinePlayers} />/{globalPlayersStats.totalMaxPlayers}
                   </span>
                 </div>
               </div>
+
+              {/* Command Palette Quick Trigger (Ctrl+K) */}
+              <button
+                type="button"
+                onClick={() => setShowCommandPalette(true)}
+                className="hidden sm:flex items-center space-x-1.5 px-2 py-0.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 hover:border-amber-500/50 text-[10px] text-slate-300 hover:text-amber-300 cursor-pointer transition-colors shrink-0"
+                data-tooltip="Командная палитра быстрого поиска по игрокам, БД, серверам и RCON (Ctrl+K)"
+              >
+                <Search className="w-3 h-3 text-amber-400" />
+                <span className="hidden 2xl:inline font-semibold">Поиск</span>
+                <span className="px-1 py-0.2 rounded bg-slate-950 border border-slate-700 font-mono text-[9px] text-slate-400">
+                  Ctrl+K
+                </span>
+              </button>
+
+              {/* Team Ops Quick Button (Reports, Shift Pinboard, Events, Heatmap) */}
+              <button
+                type="button"
+                onClick={() => setShowTeamOpsModal(true)}
+                className="hidden md:flex items-center space-x-1 px-2 py-0.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[10px] font-bold text-rose-200 cursor-pointer shrink-0"
+                data-tooltip="Очередь жалоб (!report), передача смены, планировщик ивентов, тепловая карта и KPI"
+              >
+                <span>🚨 Смена / Жалобы</span>
+              </button>
+
+              {/* 1-Click Workspace Layout Preset Switcher */}
+              <div className="hidden 2xl:flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-[10px] shrink-0">
+                {(
+                  [
+                    { id: 'duty', label: '🛡️ Дежурство' },
+                    { id: 'analytics', label: '📊 Аналитика' },
+                    { id: 'compact', label: '📐 Компакт' },
+                  ] as const
+                ).map(wp => (
+                  <button
+                    key={wp.id}
+                    type="button"
+                    onClick={() => {
+                      setWorkspacePreset(wp.id);
+                      if (wp.id === 'duty') {
+                        setActiveTab('chat');
+                        setIsCompactTableDensity(false);
+                        updateUiAnimations({ zenHeaderMode: false });
+                      } else if (wp.id === 'analytics') {
+                        setActiveTab('stats');
+                      } else {
+                        setActiveTab('chat');
+                        setIsCompactTableDensity(true);
+                        updateUiAnimations({ zenHeaderMode: true, modernCompactChat: true });
+                      }
+                      showToast(`Режим пространства: ${wp.label}`);
+                    }}
+                    className={`px-1.5 py-0.5 rounded font-bold cursor-pointer transition-colors ${
+                      workspacePreset === wp.id
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {wp.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Zen Header Mode Compact System Status Popover */}
+              {currentUiAnimations.zenHeaderMode && (
+                <div className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowZenStatusPopover(v => !v)}
+                    className={`flex items-center space-x-1.5 px-2.5 py-0.5 rounded-lg border text-[10px] font-mono font-bold cursor-pointer ${
+                      mariaStatus.connected && serverHealth?.reachable
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'bg-amber-500/15 border-amber-500/45 text-amber-300'
+                    }`}
+                  >
+                    <span className="arma-online-dot w-2 h-2 rounded-full bg-emerald-400" />
+                    <span>
+                      Статус системы:{' '}
+                      {mariaStatus.connected && serverHealth?.reachable ? 'OK' : 'Внимание'}
+                    </span>
+                  </button>
+                  {showZenStatusPopover && (
+                    <div className="arma-glass-surface absolute left-0 top-full mt-1.5 w-64 rounded-xl bg-slate-900/95 border border-slate-700 p-3 shadow-2xl z-50 text-[11px] font-mono space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">MySQL:</span>
+                        <span className={mariaStatus.connected ? 'text-emerald-400' : 'text-amber-300'}>
+                          {mariaStatus.connected ? 'Онлайн (AES-256)' : 'Резерв'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">Сервер 24/7:</span>
+                        <span className={serverHealth?.reachable ? 'text-cyan-300' : 'text-rose-400'}>
+                          {serverHealth?.reachable ? `${serverHealth.latencyMs || 0} мс` : 'Офлайн'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">TX Очередь:</span>
+                        <span className="text-slate-200">{txQueueSnapshot.totalQueued || 0}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-400">UPnP / Порт:</span>
+                        <span className="text-emerald-300">{serverHealth?.listeningPort || 3000}</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Online / Total Servers Counter */}
               <div
@@ -16561,6 +16908,7 @@ export default function App() {
               </div>
 
               {/* AES-256 Encryption & Database Failover / Local Offline Status Badge */}
+              {!currentUiAnimations.zenHeaderMode && (
               <div
                 onClick={() => {
                   if (isMasterAdmin || canUserManageBackups) setActiveTab('mysql');
@@ -16603,9 +16951,10 @@ export default function App() {
                     : 'Резерв SQL (AES-256)'}
                 </span>
               </div>
+              )}
 
               {/* Direct Server UPnP Port Forwarding Status Badge */}
-              {(() => {
+              {!currentUiAnimations.zenHeaderMode && (() => {
                 const effectiveUpnp = upnpLiveStatus || serverHealth?.upnp;
                 const mapped = Boolean(effectiveUpnp?.mapped);
                 const portNum = effectiveUpnp?.externalPort || serverHealth?.listeningPort || 3000;
@@ -16700,10 +17049,12 @@ export default function App() {
                 </span>
 
                 <span
-                  className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-lg bg-slate-900 border border-slate-800 text-emerald-400 tabular-nums"
+                  className="hidden sm:inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-lg bg-slate-900 border border-slate-800 text-emerald-400 tabular-nums"
                   data-tooltip={`Активный сервер: ${currentServer.name} | FPS: ${currentServer.serverFps} | Пинг RCON: ${currentServer.queryLatencyMs || 0} мс`}
                 >
-                  ⚡{currentServer.serverFps}fps • {currentServer.queryLatencyMs || 0}мс
+                  <FpsHealthBadge fps={currentServer.serverFps} compact />
+                  <span className="text-slate-400">•</span>
+                  <AnimatedNumber value={currentServer.queryLatencyMs || 0} />мс
                 </span>
 
                 {canUserQueryServer && (
@@ -17453,8 +17804,8 @@ export default function App() {
                 }}
                 className="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs uppercase tracking-wider shadow-md cursor-pointer transition-all flex items-center space-x-1.5"
               >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>Обновить (Открыть Яндекс.Диск v{effectiveRemoteVersion})</span>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Обновить (v{effectiveRemoteVersion})</span>
               </button>
             </div>
           </div>
@@ -17816,11 +18167,11 @@ export default function App() {
                             setDragOverServerId(null);
                           }}
                           onClick={() => setSelectedServerId(server.id)}
-                          className={`px-2 py-1.5 rounded-lg transition-all cursor-pointer select-none relative ${
+                          className={`arma-interactive-card px-2 py-1.5 rounded-lg transition-all cursor-pointer select-none relative ${
                             isDragOver
                               ? 'bg-amber-500/25 border-2 border-amber-400'
                               : isSelected
-                              ? 'bg-gradient-to-r from-amber-500/30 via-emerald-950/60 to-slate-900 border-2 border-amber-400 ring-2 ring-amber-400/50 shadow-lg shadow-amber-500/20'
+                              ? 'arma-ambient-active bg-gradient-to-r from-amber-500/30 via-emerald-950/60 to-slate-900 border-2 border-amber-400 ring-2 ring-amber-400/50 shadow-lg shadow-amber-500/20'
                               : isDisabled
                               ? 'bg-slate-950/35 hover:bg-slate-800/50 border border-slate-800/70 border-l-4 border-l-slate-600 opacity-65 hover:opacity-90'
                               : isOnline
@@ -17836,8 +18187,8 @@ export default function App() {
                                     ? 'bg-slate-500'
                                     : isOnline
                                     ? isSelected
-                                      ? 'bg-amber-400 animate-pulse shadow-sm shadow-amber-400'
-                                      : 'bg-emerald-400'
+                                      ? 'arma-online-dot bg-amber-400 shadow-sm shadow-amber-400'
+                                      : 'arma-online-dot bg-emerald-400'
                                     : 'bg-rose-500'
                                 }`}
                               />
@@ -17944,15 +18295,15 @@ export default function App() {
                             </div>
                           </div>
 
-                          {/* Dynamic Player Load Progress Bar with Centered Player Count */}
+                          {/* Dynamic Player Load Progress Bar + Compact Sparkline & FPS Health */}
                           <div
-                            className="mt-1"
+                            className="mt-1 space-y-1"
                             title={`Игроков: ${srvPlayers} из ${server.maxPlayers} (${fillPct}%)`}
                           >
                             <div className="relative w-full h-3.5 rounded-full bg-slate-950/95 border border-slate-700/80 overflow-hidden flex items-center justify-center shadow-inner">
                               <div
                                 style={{ width: `${isOnline ? Math.max(srvPlayers > 0 ? 6 : 0, fillPct) : 0}%` }}
-                                className={`absolute inset-y-0 left-0 rounded-full transition-all duration-500 opacity-85 ${fillBarGradient}`}
+                                className={`arma-server-bar-fill absolute inset-y-0 left-0 rounded-full transition-all duration-500 opacity-90 ${fillBarGradient}`}
                               />
                               <span
                                 className={`relative z-10 text-[9px] font-mono font-extrabold leading-none tracking-tight drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
@@ -17965,9 +18316,21 @@ export default function App() {
                                     : 'text-white'
                                 }`}
                               >
-                                {srvPlayers}/{server.maxPlayers}
+                                <AnimatedNumber value={srvPlayers} />/{server.maxPlayers}
                               </span>
                             </div>
+                            {isOnline && ((serverSparklineMap[server.id]?.length || 0) >= 2 || (server.serverFps || 0) > 0) && (
+                              <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                                <ServerSparkline
+                                  values={serverSparklineMap[server.id] || []}
+                                  maxValue={server.maxPlayers || 64}
+                                  color={isSelected ? '#f59e0b' : '#10b981'}
+                                  height={14}
+                                  width={84}
+                                />
+                                <FpsHealthBadge fps={server.serverFps} compact />
+                              </div>
+                            )}
                           </div>
                         </div>
                       );
@@ -18318,13 +18681,29 @@ export default function App() {
                       return (
                         <tr
                           key={player.id}
+                          onContextMenu={e => {
+                            e.preventDefault();
+                            setPlayerContextMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              player: {
+                                ...player,
+                                ipAddress: cleanPlayerIp || player.ipAddress,
+                              },
+                            });
+                          }}
                           onClick={() => {
-                            setSelectedPlayerPopup({
+                            const enriched = {
                               ...player,
                               ipAddress: cleanPlayerIp || player.ipAddress,
                               serverId: currentServer?.id,
                               serverName: currentServer?.name,
-                            });
+                            };
+                            if (currentUiAnimations.usePlayerDrawer) {
+                              setDrawerPlayer(enriched);
+                            } else {
+                              setSelectedPlayerPopup(enriched);
+                            }
                             setPlayerCardNoteText('');
                             setPlayerCardQuickPmText('');
                           }}
@@ -18473,6 +18852,34 @@ export default function App() {
                                   +{mergedNicknames.length - 1} ник
                                 </span>
                               )}
+                              {(() => {
+                                const risk = analyzePlayerRisk(player, bans, playerDossiers);
+                                if (!risk || risk.kind === 'banned_ip') return null;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      setSelectedPlayerPopup({
+                                        ...player,
+                                        ipAddress: cleanPlayerIp || player.ipAddress,
+                                        serverId: currentServer?.id,
+                                        serverName: currentServer?.name,
+                                      });
+                                    }}
+                                    className={`px-1.5 py-0.2 rounded text-[9px] font-mono font-extrabold border shrink-0 cursor-pointer ${
+                                      risk.level === 'high'
+                                        ? 'bg-rose-500/25 text-rose-200 border-rose-500/50'
+                                        : risk.level === 'medium'
+                                        ? 'bg-amber-500/20 text-amber-200 border-amber-500/45'
+                                        : 'bg-sky-500/15 text-sky-200 border-sky-500/35'
+                                    }`}
+                                    title={risk.details}
+                                  >
+                                    📡 {risk.label}
+                                  </button>
+                                );
+                              })()}
                               <span className="text-[10px] font-mono text-emerald-400/90 shrink-0">
                                 {playText}
                               </span>
@@ -20141,7 +20548,29 @@ export default function App() {
                           </div>
                         </div>
 
-                        {/* Row 2: Input + Submit */}
+                        {/* Row 2: Team Quick Chat Replies Chips */}
+                        {adminSendMode === 'admin_message' &&
+                          canUserSendChatMessages &&
+                          teamQuickTemplates.chatReplies.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="text-[10px] text-slate-500 font-semibold mr-1">
+                                Шаблоны:
+                              </span>
+                              {teamQuickTemplates.chatReplies.map(tpl => (
+                                <button
+                                  key={tpl.id}
+                                  type="button"
+                                  onClick={() => setNewChatMessage(tpl.text)}
+                                  title={tpl.text}
+                                  className="px-2 py-0.5 rounded-md bg-slate-950 hover:bg-amber-500/20 border border-slate-800 hover:border-amber-500/45 text-[10px] font-semibold text-slate-300 hover:text-amber-200 transition-colors cursor-pointer"
+                                >
+                                  ⚡ {tpl.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                        {/* Row 3: Input + Submit */}
                         <form
                           onSubmit={handleSendAdminChatMessage}
                           className="flex flex-wrap items-center gap-2"
@@ -20253,6 +20682,14 @@ export default function App() {
             'tab_admin_chat_main',
             'Внутренний чат администраторов и модераторов',
             <div className="space-y-4 animate-fade-in">
+              {/* Team Ops Hub: Shift Pinboard, Reports, Event Countdowns, Heatmap & KPI */}
+              <TeamOpsWorkspace
+                servers={accessibleServers}
+                telemetryHistory={telemetryHistory}
+                isMasterAdmin={isMasterAdmin}
+                onShowToast={showToast}
+              />
+
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
                 <div>
                   <h2 className="text-lg font-bold text-white flex items-center space-x-2">
@@ -25865,6 +26302,14 @@ export default function App() {
             'tab_master_main',
             'Панель Мастер-Администратора, резервные БД MySQL и права доступа',
             <div className="space-y-6 animate-fade-in">
+            {/* Discord / Telegram 24/7 Webhooks & Shared Team Quick Templates */}
+            <WebhookAndTemplatesPanel
+              isMasterOrSenior={isMasterAdmin}
+              quickTemplates={teamQuickTemplates}
+              onTemplatesUpdated={setTeamQuickTemplates}
+              onShowToast={showToast}
+            />
+
             <div className="bg-gradient-to-r from-amber-950/40 via-slate-900 to-amber-950/20 border border-amber-500/30 rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-bold mb-2">
@@ -30035,6 +30480,24 @@ function createWindow() {
 
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-slate-400">Причина кика (RCON):</label>
+                {teamQuickTemplates.kickReasons.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pb-1">
+                    {teamQuickTemplates.kickReasons.map(tpl => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => {
+                          setKickReason('custom');
+                          setCustomKickReason(tpl.text);
+                        }}
+                        title={tpl.text}
+                        className="px-2 py-0.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/35 text-[10px] font-bold text-amber-200 cursor-pointer"
+                      >
+                        ⚡ {tpl.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <select
                   value={kickReason}
                   onChange={e => setKickReason(e.target.value)}
@@ -30273,8 +30736,23 @@ function createWindow() {
                 </div>
               )}
 
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-slate-400">Причина бана:</label>
+                {teamQuickTemplates.banReasons.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pb-0.5">
+                    {teamQuickTemplates.banReasons.map(tpl => (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => setBanReason(tpl.text)}
+                        title={tpl.text}
+                        className="px-2 py-0.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/35 text-[10px] font-bold text-rose-200 cursor-pointer"
+                      >
+                        ⚡ {tpl.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 <input
                   type="text"
                   value={banReason}
@@ -30283,6 +30761,18 @@ function createWindow() {
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-rose-500"
                 />
               </div>
+
+              {servers.length > 1 && (
+                <label className="flex items-center gap-2 p-2.5 rounded-xl bg-red-950/30 border border-red-500/35 cursor-pointer text-xs text-rose-200 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={globalBanAllServers}
+                    onChange={e => setGlobalBanAllServers(e.target.checked)}
+                    className="rounded accent-rose-500"
+                  />
+                  <span>🌐 Синхронизировать глобальный бан на все активные серверы ({servers.filter(s => s.enabled !== false).length})</span>
+                </label>
+              )}
             </div>
 
             <div className="flex items-center justify-end space-x-3 pt-3 border-t border-slate-800">
@@ -34286,7 +34776,7 @@ function createWindow() {
                       <div>
                         <div className="font-bold text-white text-xs flex items-center space-x-2">
                           <RefreshCw className="w-4 h-4 text-amber-400" />
-                          <span>Версия программы (MySQL) и обновления на Яндекс.Диске</span>
+                          <span>Обновление приложения</span>
                         </div>
                         <p className="text-[11px] text-slate-400 mt-0.5">
                           Клиент: <strong className="text-emerald-400 font-mono">v{appVersion}</strong> • Актуальная в MySQL:{' '}
@@ -34300,32 +34790,36 @@ function createWindow() {
                                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
                                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500"></span>
                               </span>
-                              <span>⚠️ Версия приложения устарела относительно MySQL! (v{appVersion} → v{effectiveRemoteVersion})</span>
+                              <span>⚠️ Доступна новая версия! (v{appVersion} → v{effectiveRemoteVersion})</span>
                             </span>
                             <button
                               type="button"
                               onClick={() => {
-                                openYandexDiskForUpdate(effectiveRemoteVersion);
                                 setShowProfileModal(false);
                                 setUpdateInfo({
                                   version: effectiveRemoteVersion,
+                                  mysqlAnnouncedVersion: effectiveRemoteVersion,
+                                  announcedBy: mysqlConfig.announcedBy || 'Главный администратор',
+                                  announcedAt: mysqlConfig.announcedAt,
                                   releaseNotes:
                                     mysqlConfig.changelog ||
                                     getLatestProjectChangelog(effectiveRemoteVersion),
-                                  url: resolvedYandexDiskUpdateUrl,
+                                  url: resolvedUpdateUrl,
+                                  updateSourceType,
+                                  githubReleaseUrl,
                                   yandexDiskUrl: resolvedYandexDiskUpdateUrl,
                                   isLatest: false,
                                 });
                               }}
-                              className="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-[10px] font-black uppercase cursor-pointer shadow"
+                              className="px-3 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-[10px] font-black uppercase cursor-pointer shadow"
                             >
-                              Обновить (Яндекс.Диск)
+                              Обновить
                             </button>
                           </div>
                         ) : (
                           <div className="mt-1.5 px-2.5 py-1 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] flex items-center space-x-1.5">
                             <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"></span>
-                            <span>Версия приложения полностью актуальна относительно базы данных MySQL</span>
+                            <span>Установлена актуальная версия приложения</span>
                           </div>
                         )}
                       </div>
@@ -34333,41 +34827,17 @@ function createWindow() {
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => openYandexDiskForUpdate(effectiveRemoteVersion || appVersion)}
-                          className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs flex items-center space-x-2 shadow-lg shadow-amber-500/20 transition-all cursor-pointer"
-                          title="Открыть папку с актуальной сборкой приложения на Яндекс.Диске"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Открыть Яндекс.Диск и скачать .EXE</span>
-                        </button>
-
-                        <button
-                          type="button"
                           onClick={() => {
                             setShowProfileModal(false);
                             handleManualCheckForUpdates();
                           }}
-                          className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs flex items-center space-x-2 transition-all cursor-pointer"
-                          title="Показать окно информации о текущей версии и списке изменений из MySQL"
+                          className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs flex items-center space-x-2 shadow-lg shadow-amber-500/20 transition-all cursor-pointer"
+                          title="Проверить и установить обновление приложения"
                         >
-                          <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${isQueryingServer ? 'animate-spin' : ''}`} />
-                          <span>Проверить по MySQL</span>
+                          <RefreshCw className={`w-3.5 h-3.5 ${isQueryingServer ? 'animate-spin' : ''}`} />
+                          <span>Обновить</span>
                         </button>
                       </div>
-                    </div>
-
-                    <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-300 font-mono flex flex-wrap items-center justify-between gap-2">
-                      <div className="truncate">
-                        <span className="text-amber-400 font-bold mr-1">Яндекс.Диск:</span>
-                        <span>{resolvedYandexDiskUpdateUrl}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => openYandexDiskForUpdate()}
-                        className="text-amber-400 hover:text-amber-300 underline font-bold cursor-pointer"
-                      >
-                        Открыть Яндекс.Диск
-                      </button>
                     </div>
 
                     <button
@@ -34633,7 +35103,7 @@ function createWindow() {
                         type="button"
                         onClick={() => {
                           const next = !uiAnimationsEnabled;
-                          setUiAnimationsEnabled(next);
+                          updateUiAnimations({ enabled: next });
                           showToast(next ? 'Все анимации и эффекты ВКЛЮЧЕНЫ' : 'Все анимации и эффекты ОТКЛЮЧЕНЫ');
                         }}
                         className={`px-4 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer flex items-center space-x-1.5 shrink-0 ${
@@ -34902,6 +35372,9 @@ function createWindow() {
                               type="button"
                               onClick={() => {
                                 setAnimationSpeed(s.id as any);
+                                updateUiAnimations({
+                                  speed: s.id === 'ultra' ? 'fast' : (s.id as 'slow' | 'normal' | 'fast'),
+                                });
                                 showToast(`Скорость анимации: ${s.label}`);
                               }}
                               className={`p-2 rounded-lg border text-left transition-all cursor-pointer ${
@@ -34950,13 +35423,278 @@ function createWindow() {
                       </div>
                     </div>
 
-                    {/* 6. Live Interactive Preview Box */}
-                    <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
-                      <div className="text-xs font-bold text-amber-400 uppercase tracking-wider flex items-center space-x-1.5">
-                        <Activity className="w-3.5 h-3.5" />
-                        <span>Живой просмотр эффектов в реальном времени:</span>
+                    {/* 5B. Server Bars, Chat Entrance & Modern UI Motion */}
+                    <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-amber-400 uppercase tracking-wider flex items-center space-x-1.5">
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>Анимации полосок серверов, сообщений чата и современного UI</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            Синхронизируются с вашим личным профилем на ПК и в мобильном приложении Android
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            updateUiAnimations({ ...DEFAULT_UI_ANIMATIONS });
+                            showToast('Настройки анимаций сброшены на стандартные');
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-slate-300 flex items-center space-x-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Сбросить</span>
+                        </button>
                       </div>
-                      <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex flex-wrap items-center justify-around gap-4">
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {/* Server Occupancy Bar Animation */}
+                        <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+                          <label className="text-[11px] font-bold text-white uppercase tracking-wider block">
+                            Полоски заполненности серверов:
+                          </label>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                            {(
+                              [
+                                { id: 'shimmer', label: '✨ Живой блик' },
+                                { id: 'stripes', label: '🪖 Такт. полосы' },
+                                { id: 'pulse', label: '💫 Неон-пульс' },
+                                { id: 'wave', label: '🌊 Волна цвета' },
+                                { id: 'none', label: '⏹ Статичная' },
+                              ] as const
+                            ).map(opt => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => {
+                                  updateUiAnimations({ serverBarStyle: opt.id });
+                                  showToast(`Полоски серверов: ${opt.label}`);
+                                }}
+                                className={`px-2.5 py-2 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                                  currentUiAnimations.serverBarStyle === opt.id
+                                    ? 'bg-amber-500/20 border-amber-400 text-amber-200 shadow-sm'
+                                    : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Chat Message Entrance Animation */}
+                        <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+                          <label className="text-[11px] font-bold text-white uppercase tracking-wider block">
+                            Появление сообщений в чате:
+                          </label>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                { id: 'slide', label: '⬆️ Плавный выезд' },
+                                { id: 'fade', label: '🌫️ Мягкое проявление' },
+                                { id: 'pop', label: '🎯 Упругий Pop' },
+                                { id: 'none', label: '⏹ Без анимации' },
+                              ] as const
+                            ).map(opt => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => {
+                                  updateUiAnimations({ chatMessageAnim: opt.id });
+                                  setChatAnimPreviewNonce(n => n + 1);
+                                  showToast(`Анимация чата: ${opt.label}`);
+                                }}
+                                className={`px-2.5 py-2 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                                  currentUiAnimations.chatMessageAnim === opt.id
+                                    ? 'bg-sky-500/20 border-sky-400 text-sky-200 shadow-sm'
+                                    : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Additional Modern Micro-Interactions */}
+                      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                        {(
+                          [
+                            { key: 'onlineStatusPulse', label: '🟢 Пульс онлайн' },
+                            { key: 'cardHoverEffects', label: '✨ Отклик карточек' },
+                            { key: 'tabTransitions', label: '📑 Переходы вкладок' },
+                            { key: 'ambientGlow', label: '💡 Свечение актив.' },
+                            { key: 'glassmorphism', label: '🪟 Матовое стекло' },
+                            { key: 'zenHeaderMode', label: '🧘 Чистая шапка (Zen)' },
+                            { key: 'modernCompactChat', label: '💬 Компактный чат' },
+                            { key: 'usePlayerDrawer', label: '📂 Шторка игрока' },
+                          ] as const
+                        ).map(item => {
+                          const on = Boolean(currentUiAnimations[item.key]);
+                          return (
+                            <button
+                              key={item.key}
+                              type="button"
+                              onClick={() => updateUiAnimations({ [item.key]: !on })}
+                              className={`px-3 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                                on
+                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                                  : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              <span className="truncate">{item.label}</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold shrink-0 ${
+                                  on ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-500'
+                                }`}
+                              >
+                                {on ? 'ВКЛ' : 'ВЫКЛ'}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Border Radius Preset + Personal Chat Watchlist */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 border-t border-slate-800/80">
+                        <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+                          <label className="text-[11px] font-bold text-white uppercase tracking-wider block">
+                            Скругление углов интерфейса:
+                          </label>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {(
+                              [
+                                { id: 'sharp', label: '🪖 Острый' },
+                                { id: 'normal', label: '⚖️ Стандарт' },
+                                { id: 'soft', label: '🫧 Мягкий' },
+                              ] as const
+                            ).map(rad => (
+                              <button
+                                key={rad.id}
+                                type="button"
+                                onClick={() => updateUiAnimations({ borderRadiusStyle: rad.id })}
+                                className={`py-2 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                                  currentUiAnimations.borderRadiusStyle === rad.id
+                                    ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                                    : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {rad.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-[11px] font-bold text-amber-300 uppercase tracking-wider">
+                              👁 Личный Watchlist чата:
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateUiAnimations({
+                                    watchlistEnabled: !currentUiAnimations.watchlistEnabled,
+                                  })
+                                }
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                                  currentUiAnimations.watchlistEnabled
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                    : 'bg-slate-900 text-slate-500 border-slate-700'
+                                }`}
+                              >
+                                {currentUiAnimations.watchlistEnabled ? 'ВКЛ' : 'ВЫКЛ'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateUiAnimations({
+                                    watchlistSound: !currentUiAnimations.watchlistSound,
+                                  })
+                                }
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                                  currentUiAnimations.watchlistSound
+                                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                                    : 'bg-slate-900 text-slate-500 border-slate-700'
+                                }`}
+                              >
+                                🔊 Звук
+                              </button>
+                            </div>
+                          </div>
+                          <input
+                            type="text"
+                            value={currentUiAnimations.watchlistKeywords.join(', ')}
+                            onChange={e =>
+                              updateUiAnimations({
+                                watchlistKeywords: e.target.value
+                                  .split(',')
+                                  .map(s => s.trim())
+                                  .filter(Boolean),
+                              })
+                            }
+                            placeholder="админ, читер, тимкилл, баг, !report"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 6. Live Interactive Preview Box */}
+                    <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-amber-400 uppercase tracking-wider flex items-center space-x-1.5">
+                          <Activity className="w-3.5 h-3.5" />
+                          <span>Живой просмотр эффектов в реальном времени:</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setChatAnimPreviewNonce(n => n + 1)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[10px] font-bold text-sky-300 cursor-pointer"
+                        >
+                          ▶ Повторить анимацию чата
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-3.5 rounded-xl bg-slate-900 border border-slate-800">
+                        {/* Live Server Bar Preview */}
+                        <div className="arma-interactive-card arma-ambient-active p-3 rounded-xl bg-slate-950 border border-amber-500/50 space-y-2">
+                          <div className="flex items-center justify-between text-xs">
+                            <div className="flex items-center space-x-2 font-bold text-amber-300">
+                              <span className="arma-online-dot w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0" />
+                              <span>Arma 3 Main • Chernarus</span>
+                            </div>
+                            <span className="font-mono text-[11px] text-emerald-300">Онлайн • 28 мс</span>
+                          </div>
+                          <div className="relative w-full h-4 rounded-full bg-slate-900 border border-slate-700 overflow-hidden flex items-center justify-center">
+                            <div
+                              style={{ width: '75%' }}
+                              className="arma-server-bar-fill absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-emerald-500 via-amber-400 to-orange-500 opacity-90"
+                            />
+                            <span className="relative z-10 text-[10px] font-mono font-extrabold text-white drop-shadow">
+                              24/32 (75%)
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Live Chat Message Preview */}
+                        <div className="flex flex-col justify-center space-y-1.5">
+                          <div className="text-[10px] text-slate-400">Предпросмотр сообщения чата:</div>
+                          <div
+                            key={`preview-chat-${chatAnimPreviewNonce}-${currentUiAnimations.chatMessageAnim}`}
+                            className="arma-chat-msg-animated rounded-lg bg-slate-950 border border-sky-500/40 px-3 py-2 text-xs flex items-center gap-2"
+                          >
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-bold text-[9px] uppercase">
+                              ФРАКЦИЯ
+                            </span>
+                            <span className="font-bold text-amber-300">Commander:</span>
+                            <span className="text-slate-200 truncate">Сбор на базе через 5 минут!</span>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 flex flex-wrap items-center justify-around gap-4">
                         {/* Sample Button on Hover */}
                         <div className="text-center space-y-1">
                           <div className="text-[10px] text-slate-400">Наведение на кнопку:</div>
@@ -34983,7 +35721,7 @@ function createWindow() {
                         <div className="text-center space-y-1">
                           <div className="text-[10px] text-slate-400">Карточка сервера:</div>
                           <div className="px-3 py-1.5 rounded-lg bg-slate-950 border border-amber-500/40 text-amber-300 font-mono text-xs font-bold flex items-center space-x-2 arma-active-pulse">
-                            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                            <span className="arma-online-dot w-2 h-2 rounded-full bg-emerald-400" />
                             <span>Arma 3 Main • 48/64</span>
                           </div>
                         </div>
@@ -35466,7 +36204,10 @@ function createWindow() {
                       <div
                         key={preset.id}
                         onClick={() => {
-                          setUiTheme({ ...preset.config });
+                          setUiTheme(prev => ({
+                            ...preset.config,
+                            animations: normalizeUiAnimations(prev.animations),
+                          }));
                           showToast(`Применена тема: ${preset.name}`);
                         }}
                         className={`p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between gap-3 ${
@@ -36443,7 +37184,7 @@ function createWindow() {
                   });
                 }}
                 className="px-3 py-1 rounded-xl bg-gradient-to-r from-rose-500/25 via-red-500/20 to-amber-500/25 hover:from-rose-500/35 hover:to-amber-500/35 border-2 border-rose-500/70 text-rose-200 text-xs font-bold flex items-center space-x-2 transition-all animate-pulse cursor-pointer shadow-lg shadow-rose-950/60"
-                title={`⚠️ Внимание! Версия приложения v${appVersion} устарела! В базе MySQL зарегистрирована версия v${effectiveRemoteVersion}. Нажмите для перехода на Яндекс.Диск и обновления.`}
+                title={`⚠️ Внимание! Версия приложения v${appVersion} устарела! Доступна версия v${effectiveRemoteVersion}. Нажмите для обновления.`}
               >
                 <span className="relative flex h-2.5 w-2.5">
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75"></span>
@@ -36461,7 +37202,7 @@ function createWindow() {
                 type="button"
                 onClick={handleManualCheckForUpdates}
                 className="px-2.5 py-1 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs font-medium flex items-center space-x-2 transition-all cursor-pointer shadow-sm"
-                title={`Версия программы v${appVersion} полностью актуальна относительно MySQL базы. Нажмите для просмотра информации о релизе и ссылки на Яндекс.Диск.`}
+                title={`Версия программы v${appVersion} актуальна. Нажмите для просмотра информации о релизе и проверки обновлений.`}
               >
                 <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"></span>
                 <span>Версия актуальна: <strong className="text-white font-mono">v{appVersion}</strong> (MySQL)</span>
@@ -37029,6 +37770,203 @@ function createWindow() {
           </div>
         </div>
       )}
+
+      {/* RIGHT-CLICK FLOATING PLAYER CONTEXT MENU */}
+      <PlayerContextMenu
+        state={playerContextMenu}
+        onClose={() => setPlayerContextMenu(null)}
+        onOpenDossier={p =>
+          currentUiAnimations.usePlayerDrawer ? setDrawerPlayer(p) : setSelectedPlayerPopup(p)
+        }
+        onOpenDm={p => setSelectedPlayerForDirectMsg(p)}
+        onIssueWarning={p => {
+          void issuePlayerWarning({
+            playerGuid: p.guid || '',
+            playerName: p.name,
+            serverId: currentServer?.id,
+            serverName: currentServer?.name,
+            slotId: p.slotId,
+            reason: 'Устное предупреждение от администратора: соблюдайте правила!',
+          }).then(res => {
+            if (res.success) {
+              setPlayerWarnings(res.items);
+              showToast(`⚠️ Предупреждение (${res.playerWarningCount}/3) отправлено игроку ${p.name}`);
+            }
+          });
+        }}
+        onKick={p => setSelectedPlayerForKick(p)}
+        onBan={p =>
+          openBanModalWithCustomDefaults({
+            name: p.name,
+            guid: p.guid,
+            ip: p.ipAddress,
+            steamId: p.steamId || '',
+            slotId: p.slotId,
+          })
+        }
+        onGlobalBan={p => {
+          setGlobalBanAllServers(true);
+          openBanModalWithCustomDefaults({
+            name: p.name,
+            guid: p.guid,
+            ip: p.ipAddress,
+            steamId: p.steamId || '',
+            slotId: p.slotId,
+          });
+        }}
+        onCopyGuid={p => {
+          navigator.clipboard?.writeText(p.guid || '');
+          showToast(`GUID скопирован: ${p.guid}`);
+        }}
+        onCopyIp={p => {
+          navigator.clipboard?.writeText(p.ipAddress || '');
+          showToast(`IP скопирован: ${p.ipAddress}`);
+        }}
+        onCopyCaseFile={p => {
+          const txt = buildBanCaseFileText({
+            player: p,
+            serverName: currentServer?.name,
+            bans,
+            warnings: playerWarnings,
+            comments,
+            chatLogs,
+          });
+          navigator.clipboard?.writeText(txt);
+          showToast(`📋 Кейс игрока «${p.name}» скопирован для Discord/VK`);
+        }}
+      />
+
+      {/* SLIDE-OVER RIGHT PLAYER DRAWER (KEEPS LIVE CHAT VISIBLE ON THE LEFT) */}
+      <PlayerSlideOverDrawer
+        player={drawerPlayer}
+        currentAdminId={currentUser?.id || ''}
+        serverId={currentServer?.id}
+        serverName={currentServer?.name}
+        bans={bans}
+        dossiers={playerDossiers}
+        comments={comments}
+        warnings={playerWarnings}
+        chatLogs={chatLogs}
+        onClose={() => setDrawerPlayer(null)}
+        onOpenFullModal={p => {
+          setDrawerPlayer(null);
+          setSelectedPlayerPopup(p);
+        }}
+        onOpenDm={p => setSelectedPlayerForDirectMsg(p)}
+        onKick={p => setSelectedPlayerForKick(p)}
+        onBan={p =>
+          openBanModalWithCustomDefaults({
+            name: p.name,
+            guid: p.guid,
+            ip: p.ipAddress,
+            steamId: p.steamId || '',
+            slotId: p.slotId,
+          })
+        }
+        onGlobalBan={p => {
+          setGlobalBanAllServers(true);
+          openBanModalWithCustomDefaults({
+            name: p.name,
+            guid: p.guid,
+            ip: p.ipAddress,
+            steamId: p.steamId || '',
+            slotId: p.slotId,
+          });
+        }}
+        onWarningsUpdated={setPlayerWarnings}
+        onShowToast={showToast}
+      />
+
+      {/* TEAM OPS QUICK MODAL (REPORTS, PINBOARD, EVENTS, HEATMAP, KPI) */}
+      {showTeamOpsModal && (
+        <div
+          className="fixed inset-0 z-[110] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowTeamOpsModal(false)}
+        >
+          <div
+            className="arma-glass-surface w-full max-w-4xl max-h-[86vh] overflow-y-auto rounded-2xl bg-slate-900/95 border border-rose-500/35 p-5 shadow-2xl space-y-3"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="text-sm font-extrabold text-white">
+                🚨 Командный центр: Жалобы (!report), Смена, Ивенты, Тепловая карта и KPI
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTeamOpsModal(false)}
+                className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <TeamOpsWorkspace
+              servers={accessibleServers}
+              telemetryHistory={telemetryHistory}
+              isMasterAdmin={isMasterAdmin}
+              onShowToast={showToast}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* GLOBAL COMMAND PALETTE (Ctrl+K) */}
+      <CommandPaletteModal
+        open={showCommandPalette}
+        onClose={() => setShowCommandPalette(false)}
+        servers={accessibleServers}
+        currentServer={currentServer}
+        activePlayers={activePlayers}
+        quickTemplates={teamQuickTemplates}
+        onSelectServer={sid => setSelectedServerId(sid)}
+        onNavigateTab={tid => setActiveTab(tid as any)}
+        onOpenPlayerInfo={p => setSelectedPlayerPopup(p)}
+        onOpenPlayerDm={p => setSelectedPlayerForDirectMsg(p)}
+        onOpenPlayerKick={p => setSelectedPlayerForKick(p)}
+        onOpenPlayerBan={p =>
+          openBanModalWithCustomDefaults({
+            name: p.name,
+            guid: p.guid,
+            ip: p.ipAddress,
+            steamId: p.steamId || '',
+            slotId: p.slotId,
+          })
+        }
+        onOpenDossier={d => {
+          const nicks = ((d.allNicknames || []) as any[])
+            .map(n => (typeof n === 'string' ? n : String(n?.name || '')))
+            .filter(Boolean);
+          const ips = ((d.allIps || []) as any[])
+            .map(x => (typeof x === 'string' ? x : String(x?.ip || '')))
+            .filter(Boolean);
+          setSelectedPlayerPopup({
+            id: d.playerGuid || d.id,
+            slotId: 0,
+            name: d.currentNickname,
+            guid: d.playerGuid,
+            steamId: d.steamId || '',
+            ipAddress: d.lastIp || '',
+            ping: 0,
+            side: 'BLUFOR',
+            score: 0,
+            deaths: 0,
+            isAlive: false,
+            allNicknames: nicks.length > 0 ? nicks : [d.currentNickname],
+            allIps: ips.length > 0 ? ips : d.lastIp ? [d.lastIp] : [],
+          });
+        }}
+        onSendQuickChat={text => {
+          if (!currentServer || !currentUser) return;
+          void executeRealRconCommand(currentServer, `say -1 [${currentUser.nickname}]: ${text}`).then(res => {
+            showToast(res.success ? `Отправлено в чат: ${text}` : `Ошибка отправки: ${res.error || ''}`);
+          });
+        }}
+        onExecuteRcon={cmd => {
+          if (!currentServer) return;
+          void executeRealRconCommand(currentServer, cmd).then(res => {
+            showToast(res.success ? `RCON «${cmd}» выполнен` : `Ошибка RCON: ${res.error || ''}`);
+          });
+        }}
+      />
 
       {/* CLIENT-SERVER ENDPOINT CONFIGURATION MODAL */}
       {serverEndpointModalNode}

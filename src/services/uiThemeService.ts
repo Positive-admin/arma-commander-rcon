@@ -1,3 +1,118 @@
+export type ServerBarAnimationStyle = 'none' | 'shimmer' | 'stripes' | 'pulse' | 'wave';
+export type ChatMessageAnimationStyle = 'none' | 'slide' | 'fade' | 'pop';
+export type AnimationSpeedPreset = 'slow' | 'normal' | 'fast';
+export type BorderRadiusPreset = 'sharp' | 'normal' | 'soft';
+
+export interface UiAnimationsConfig {
+  enabled: boolean;
+  speed: AnimationSpeedPreset;
+  serverBarStyle: ServerBarAnimationStyle;
+  chatMessageAnim: ChatMessageAnimationStyle;
+  onlineStatusPulse: boolean;
+  cardHoverEffects: boolean;
+  tabTransitions: boolean;
+  ambientGlow: boolean;
+  glassmorphism: boolean;
+  borderRadiusStyle: BorderRadiusPreset;
+  watchlistEnabled: boolean;
+  watchlistSound: boolean;
+  watchlistKeywords: string[];
+  mobilePushNotifications: boolean;
+  zenHeaderMode: boolean;
+  modernCompactChat: boolean;
+  usePlayerDrawer: boolean;
+}
+
+export const DEFAULT_UI_ANIMATIONS: UiAnimationsConfig = {
+  enabled: true,
+  speed: 'normal',
+  serverBarStyle: 'shimmer',
+  chatMessageAnim: 'slide',
+  onlineStatusPulse: true,
+  cardHoverEffects: true,
+  tabTransitions: true,
+  ambientGlow: true,
+  glassmorphism: true,
+  borderRadiusStyle: 'normal',
+  watchlistEnabled: true,
+  watchlistSound: true,
+  watchlistKeywords: ['админ', 'читер', 'тимкилл', 'баг', '!report', '!admin'],
+  mobilePushNotifications: true,
+  zenHeaderMode: false,
+  modernCompactChat: false,
+  usePlayerDrawer: true,
+};
+
+export function normalizeUiAnimations(raw?: Partial<UiAnimationsConfig> | null): UiAnimationsConfig {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const validSpeeds: AnimationSpeedPreset[] = ['slow', 'normal', 'fast'];
+  const validBars: ServerBarAnimationStyle[] = ['none', 'shimmer', 'stripes', 'pulse', 'wave'];
+  const validChats: ChatMessageAnimationStyle[] = ['none', 'slide', 'fade', 'pop'];
+  const validRadii: BorderRadiusPreset[] = ['sharp', 'normal', 'soft'];
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_UI_ANIMATIONS.enabled,
+    speed: validSpeeds.includes(src.speed as AnimationSpeedPreset)
+      ? (src.speed as AnimationSpeedPreset)
+      : DEFAULT_UI_ANIMATIONS.speed,
+    serverBarStyle: validBars.includes(src.serverBarStyle as ServerBarAnimationStyle)
+      ? (src.serverBarStyle as ServerBarAnimationStyle)
+      : DEFAULT_UI_ANIMATIONS.serverBarStyle,
+    chatMessageAnim: validChats.includes(src.chatMessageAnim as ChatMessageAnimationStyle)
+      ? (src.chatMessageAnim as ChatMessageAnimationStyle)
+      : DEFAULT_UI_ANIMATIONS.chatMessageAnim,
+    onlineStatusPulse:
+      typeof src.onlineStatusPulse === 'boolean'
+        ? src.onlineStatusPulse
+        : DEFAULT_UI_ANIMATIONS.onlineStatusPulse,
+    cardHoverEffects:
+      typeof src.cardHoverEffects === 'boolean'
+        ? src.cardHoverEffects
+        : DEFAULT_UI_ANIMATIONS.cardHoverEffects,
+    tabTransitions:
+      typeof src.tabTransitions === 'boolean'
+        ? src.tabTransitions
+        : DEFAULT_UI_ANIMATIONS.tabTransitions,
+    ambientGlow:
+      typeof src.ambientGlow === 'boolean'
+        ? src.ambientGlow
+        : DEFAULT_UI_ANIMATIONS.ambientGlow,
+    glassmorphism:
+      typeof src.glassmorphism === 'boolean'
+        ? src.glassmorphism
+        : DEFAULT_UI_ANIMATIONS.glassmorphism,
+    borderRadiusStyle: validRadii.includes(src.borderRadiusStyle as BorderRadiusPreset)
+      ? (src.borderRadiusStyle as BorderRadiusPreset)
+      : DEFAULT_UI_ANIMATIONS.borderRadiusStyle,
+    watchlistEnabled:
+      typeof src.watchlistEnabled === 'boolean'
+        ? src.watchlistEnabled
+        : DEFAULT_UI_ANIMATIONS.watchlistEnabled,
+    watchlistSound:
+      typeof src.watchlistSound === 'boolean'
+        ? src.watchlistSound
+        : DEFAULT_UI_ANIMATIONS.watchlistSound,
+    watchlistKeywords: Array.isArray(src.watchlistKeywords)
+      ? src.watchlistKeywords.map((k) => String(k || '').trim()).filter(Boolean)
+      : [...DEFAULT_UI_ANIMATIONS.watchlistKeywords],
+    mobilePushNotifications:
+      typeof src.mobilePushNotifications === 'boolean'
+        ? src.mobilePushNotifications
+        : DEFAULT_UI_ANIMATIONS.mobilePushNotifications,
+    zenHeaderMode:
+      typeof src.zenHeaderMode === 'boolean'
+        ? src.zenHeaderMode
+        : DEFAULT_UI_ANIMATIONS.zenHeaderMode,
+    modernCompactChat:
+      typeof src.modernCompactChat === 'boolean'
+        ? src.modernCompactChat
+        : DEFAULT_UI_ANIMATIONS.modernCompactChat,
+    usePlayerDrawer:
+      typeof src.usePlayerDrawer === 'boolean'
+        ? src.usePlayerDrawer
+        : DEFAULT_UI_ANIMATIONS.usePlayerDrawer,
+  };
+}
+
 export interface UiThemeConfig {
   presetId: string;
   appBg: string;
@@ -19,6 +134,7 @@ export interface UiThemeConfig {
   chatVehicleColor: string;
   chatDirectColor: string;
   chatSystemColor: string;
+  animations?: UiAnimationsConfig;
 }
 
 export interface ObjectColorOverride {
@@ -85,6 +201,7 @@ export const DEFAULT_UI_THEME: UiThemeConfig = {
   chatVehicleColor: '#f97316',
   chatDirectColor: '#64748b',
   chatSystemColor: '#f43f5e',
+  animations: { ...DEFAULT_UI_ANIMATIONS },
 };
 
 export const UI_THEME_PRESETS: {
@@ -390,7 +507,11 @@ export function loadSavedUiTheme(): UiThemeConfig {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
-          return { ...DEFAULT_UI_THEME, ...parsed };
+          return {
+            ...DEFAULT_UI_THEME,
+            ...parsed,
+            animations: normalizeUiAnimations(parsed.animations),
+          };
         }
       }
     }
@@ -840,6 +961,193 @@ export function buildCustomThemeStylesheet(
           background-color: ${hexToRgba(theme.tableBg, 0.98)} !important;
         }
       ` : ''}
+    `);
+  }
+
+  // Dynamic Personalization Animations, Glassmorphism & Corner Radius (Desktop + Mobile)
+  const anim = normalizeUiAnimations(theme.animations);
+
+  // Corner radius preset (sharp tactical / normal / soft modern)
+  if (anim.borderRadiusStyle === 'sharp') {
+    rules.push(`
+      #root .rounded-2xl { border-radius: 0.375rem !important; }
+      #root .rounded-xl { border-radius: 0.25rem !important; }
+      #root .rounded-lg { border-radius: 0.1875rem !important; }
+    `);
+  } else if (anim.borderRadiusStyle === 'soft') {
+    rules.push(`
+      #root .rounded-2xl { border-radius: 1.35rem !important; }
+      #root .rounded-xl { border-radius: 1rem !important; }
+      #root .rounded-lg { border-radius: 0.75rem !important; }
+    `);
+  }
+
+  // Frosted Glassmorphism effect on header, navbars, and modal shells
+  if (anim.glassmorphism) {
+    rules.push(`
+      #root header,
+      #root nav,
+      #root .arma-glass-surface {
+        backdrop-filter: blur(14px) saturate(135%) !important;
+        -webkit-backdrop-filter: blur(14px) saturate(135%) !important;
+      }
+      #root header {
+        background-color: ${hexToRgba(theme.headerBg || '#0f172a', 0.82)} !important;
+      }
+    `);
+  }
+
+  const barDur = anim.speed === 'slow' ? '3.6s' : anim.speed === 'fast' ? '1.25s' : '2.2s';
+  const stripeDur = anim.speed === 'slow' ? '1.65s' : anim.speed === 'fast' ? '0.52s' : '0.95s';
+  const msgDur = anim.speed === 'slow' ? '0.38s' : anim.speed === 'fast' ? '0.15s' : '0.24s';
+  const uiDur = anim.speed === 'slow' ? '0.34s' : anim.speed === 'fast' ? '0.14s' : '0.22s';
+  const haloDur = anim.speed === 'slow' ? '2.8s' : anim.speed === 'fast' ? '1.2s' : '1.9s';
+  const accentGlowRgba = hexToRgba(theme.accentPrimary || '#f59e0b', 0.32);
+  const accentSoftRgba = hexToRgba(theme.accentPrimary || '#f59e0b', 0.16);
+
+  if (!anim.enabled) {
+    rules.push(`
+      #root .arma-server-bar-fill,
+      #root .arma-server-bar-fill::after,
+      #root .arma-chat-msg-animated,
+      #root .arma-online-dot,
+      #root .arma-tab-stage,
+      #root .animate-pulse,
+      #root .animate-bounce {
+        animation: none !important;
+      }
+      #root .arma-server-bar-fill {
+        transition: width 150ms linear !important;
+      }
+    `);
+  } else {
+    let serverBarCss = `
+      #root .arma-server-bar-fill {
+        overflow: hidden;
+        transition: width ${uiDur} cubic-bezier(0.22, 1, 0.36, 1) !important;
+      }
+    `;
+    if (anim.serverBarStyle === 'shimmer') {
+      serverBarCss += `
+        #root .arma-server-bar-fill::after {
+          content: '';
+          position: absolute;
+          inset: 0;
+          width: 48%;
+          background: linear-gradient(105deg, transparent 0%, rgba(255, 255, 255, 0.42) 50%, transparent 100%);
+          animation: armaBarShimmer ${barDur} cubic-bezier(0.4, 0, 0.2, 1) infinite;
+          pointer-events: none;
+        }
+      `;
+    } else if (anim.serverBarStyle === 'stripes') {
+      serverBarCss += `
+        #root .arma-server-bar-fill::after {
+          content: '';
+          position: absolute;
+          inset: 0;
+          background-image: repeating-linear-gradient(
+            -45deg,
+            rgba(255, 255, 255, 0.24) 0px,
+            rgba(255, 255, 255, 0.24) 7px,
+            transparent 7px,
+            transparent 14px
+          );
+          background-size: 28px 28px;
+          animation: armaBarStripes ${stripeDur} linear infinite;
+          pointer-events: none;
+        }
+      `;
+    } else if (anim.serverBarStyle === 'pulse') {
+      serverBarCss += `
+        #root .arma-server-bar-fill {
+          animation: armaBarPulse ${barDur} ease-in-out infinite;
+        }
+      `;
+    } else if (anim.serverBarStyle === 'wave') {
+      serverBarCss += `
+        #root .arma-server-bar-fill {
+          background-size: 220% 100% !important;
+          animation: armaBarWave ${barDur} ease-in-out infinite;
+        }
+      `;
+    }
+
+    let chatAnimCss = '';
+    if (anim.chatMessageAnim === 'slide') {
+      chatAnimCss = `
+        #root .arma-chat-msg-animated {
+          animation: armaChatSlideIn ${msgDur} cubic-bezier(0.16, 1, 0.3, 1) both;
+          will-change: transform, opacity;
+        }
+      `;
+    } else if (anim.chatMessageAnim === 'fade') {
+      chatAnimCss = `
+        #root .arma-chat-msg-animated {
+          animation: armaChatFadeIn ${msgDur} ease-out both;
+          will-change: opacity;
+        }
+      `;
+    } else if (anim.chatMessageAnim === 'pop') {
+      chatAnimCss = `
+        #root .arma-chat-msg-animated {
+          animation: armaChatPopIn ${msgDur} cubic-bezier(0.34, 1.56, 0.64, 1) both;
+          will-change: transform, opacity;
+        }
+      `;
+    }
+
+    rules.push(`
+      ${serverBarCss}
+      ${chatAnimCss}
+      ${
+        anim.onlineStatusPulse
+          ? `
+        #root .arma-online-dot {
+          animation: armaOnlineHalo ${haloDur} ease-out infinite;
+        }
+      `
+          : `
+        #root .arma-online-dot {
+          animation: none !important;
+        }
+      `
+      }
+      ${
+        anim.cardHoverEffects
+          ? `
+        #root .arma-interactive-card {
+          transition: transform ${uiDur} cubic-bezier(0.22, 1, 0.36, 1), border-color ${uiDur} ease, box-shadow ${uiDur} ease, background-color ${uiDur} ease !important;
+        }
+        @media (hover: hover) {
+          #root .arma-interactive-card:hover {
+            transform: translateY(-1.5px);
+            box-shadow: 0 8px 20px -10px ${accentGlowRgba};
+          }
+        }
+        #root .arma-interactive-card:active {
+          transform: scale(0.992);
+        }
+      `
+          : ''
+      }
+      ${
+        anim.tabTransitions
+          ? `
+        #root .arma-tab-stage {
+          animation: armaTabStageIn ${uiDur} cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+      `
+          : ''
+      }
+      ${
+        anim.ambientGlow
+          ? `
+        #root .arma-ambient-active {
+          box-shadow: 0 0 0 1px ${accentGlowRgba}, 0 8px 24px -8px ${accentGlowRgba}, inset 0 1px 0 ${accentSoftRgba} !important;
+        }
+      `
+          : ''
+      }
     `);
   }
 
