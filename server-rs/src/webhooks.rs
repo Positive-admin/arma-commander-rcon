@@ -469,6 +469,13 @@ pub async fn save_webhooks_config_handler(
             let _ = save_kv_json(&pool, KV_KEY_WEBHOOKS, &val).await;
         }
     }
+    state
+        .broadcast_event(
+            "webhooks:config_updated",
+            json!({ "config": parsed, "updatedBy": admin.nickname }),
+            json!({}),
+        )
+        .await;
     Json(json!({ "success": true, "config": parsed })).into_response()
 }
 
@@ -733,7 +740,7 @@ pub async fn save_quick_templates_handler(
     }
     state
         .broadcast_event(
-            "templates:updated",
+            "team:templates_updated",
             json!({ "templates": parsed, "updatedBy": admin.nickname }),
             json!({}),
         )

@@ -129,15 +129,20 @@ export async function fetchWebhookConfig(): Promise<WebhookConfig> {
 
 export async function saveWebhookConfig(
   config: WebhookConfig
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; config?: WebhookConfig; error?: string }> {
   try {
     const resp = await fetch(buildClientServerApiUrl('/api/webhooks/config'), {
       method: 'POST',
+      keepalive: true,
       headers: { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() },
       body: JSON.stringify({ config }),
     });
     const data = await resp.json().catch(() => ({}));
-    return { success: Boolean(resp.ok && data?.success), error: data?.error };
+    return {
+      success: Boolean(resp.ok && data?.success),
+      config: data?.config ? { ...DEFAULT_WEBHOOK_CONFIG, ...data.config } : undefined,
+      error: data?.error,
+    };
   } catch (e: any) {
     return { success: false, error: e?.message || 'Ошибка сети' };
   }

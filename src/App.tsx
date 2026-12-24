@@ -4727,13 +4727,26 @@ export default function App() {
             const keptGame = next.filter(m => m?.channel !== 'admin_team' && m?.channel !== 'admin_dm').slice(0, 250);
             return [...keptGame, ...keptAdmin];
           });
-          // CRITICAL: Also inject live message straight into historyWindowRawMessages so Desktop chat updates in real time!
-          if (chat.channel !== 'admin_team' && chat.channel !== 'admin_dm') {
-            setHistoryWindowRawMessages(prev => {
-              if (prev.some(m => m.id === chat.id)) return prev;
-              const next = [chat, ...prev];
-              return next.length > 600 ? next.slice(0, 600) : next;
-            });
+          // CRITICAL: Also inject live message straight into historyWindowRawMessages ONLY when viewing the newest edge & date filter matches!
+          if (
+            chat.channel !== 'admin_team' &&
+            chat.channel !== 'admin_dm' &&
+            !chatWindowHasMoreNewerRef.current
+          ) {
+            const sDate = chatStartDateRef.current;
+            const eDate = chatEndDateRef.current;
+            const sTs = sDate ? new Date(`${sDate}T00:00:00+03:00`).getTime() : NaN;
+            const eTs = eDate ? new Date(`${eDate}T23:59:59.999+03:00`).getTime() : NaN;
+            const inRange =
+              (isNaN(sTs) || chat.timestamp >= sTs) &&
+              (isNaN(eTs) || chat.timestamp <= eTs);
+            if (inRange) {
+              setHistoryWindowRawMessages(prev => {
+                if (prev.some(m => m.id === chat.id)) return prev;
+                const next = [chat, ...prev];
+                return next.length > CHAT_RAM_WINDOW_LIMIT ? next.slice(0, CHAT_RAM_WINDOW_LIMIT) : next;
+              });
+            }
           }
         }
 
@@ -4991,6 +5004,10 @@ export default function App() {
         typeof window !== 'undefined'
       ) {
         window.dispatchEvent(new CustomEvent('arma:moderation_realtime', { detail: event }));
+      } else if (event.type === 'webhooks:config_updated' && event.data && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('arma:webhooks_realtime', { detail: event.data }));
+      } else if (event.type === 'team:templates_updated' && event.data?.templates) {
+        setTeamQuickTemplates(event.data.templates);
       } else if (event.type === 'chat_visibility_filter:updated' && event.data) {
         const viewerRole = currentUserRef.current?.role || '';
         injectRealtimeChatVisibilityFilterConfigEvent(event.data, viewerRole);
@@ -9752,6 +9769,12 @@ export default function App() {
     align: 'start' | 'end' | 'center' | 'auto' | 'smart';
   } | null>(null);
   const isWindowFetchInFlightRef = useRef<boolean>(false);
+  const chatWindowRequestSeqRef = useRef<number>(0);
+  const chatWindowHasMoreNewerRef = useRef<boolean>(false);
+  const chatStartDateRef = useRef<string>('');
+  const chatEndDateRef = useRef<string>('');
+  chatStartDateRef.current = chatStartDate;
+  chatEndDateRef.current = chatEndDate;
   const lastWindowFetchAtRef = useRef<number>(0);
   const pendingEdgeLoadRef = useRef<'older' | 'newer' | null>(null);
   const consecutiveEmptyChunkFetchRef = useRef<number>(0);
@@ -11977,6 +12000,8 @@ export default function App() {
           : effectiveChatServerIds.join(',')
       }|${chatChannelFilter}|${disabledChatChannels.join(',')}|${chatSearch.trim()}`;
 
+      const reqSeq = ++chatWindowRequestSeqRef.current;
+      pendingEdgeLoadRef.current = null;
       consecutiveEmptyChunkFetchRef.current = 0;
       setIsLoadingChatIntervalFromDb(true);
       isWindowFetchInFlightRef.current = true;
@@ -12003,7 +12028,7 @@ export default function App() {
           totalCount: -1,
         };
 
-        const maxHops = 10;
+        const maxHops = 5;
         for (let hop = 0; hop < maxHops; hop++) {
           const res = await fetchChatWindowChunkFromMariaDB({
             ...sqlParams,
@@ -12015,6 +12040,7 @@ export default function App() {
             loadAll: false,
             includeBounds: hop === 0,
           });
+          if (reqSeq !== chatWindowRequestSeqRef.current) return;
           lastRes = res;
           if (res.items.length > 0) {
             collected.push(...res.items);
@@ -12040,6 +12066,7 @@ export default function App() {
             curId = nextId;
           }
         }
+        if (reqSeq !== chatWindowRequestSeqRef.current) return;
 
         const dedupedItems = deduplicateChatLogsList(collected).kept;
         const wasTruncatedByCap = dedupedItems.length > CHAT_RAM_WINDOW_LIMIT;
@@ -12123,9 +12150,11 @@ export default function App() {
           showToast('Не удалось загрузить историю чата за интервал из БД');
         }
       } finally {
-        lastWindowFetchAtRef.current = Date.now();
-        isWindowFetchInFlightRef.current = false;
-        setIsLoadingChatIntervalFromDb(false);
+        if (reqSeq === chatWindowRequestSeqRef.current) {
+          lastWindowFetchAtRef.current = Date.now();
+          isWindowFetchInFlightRef.current = false;
+          setIsLoadingChatIntervalFromDb(false);
+        }
       }
     },
     [
@@ -12287,12 +12316,22 @@ export default function App() {
   }, [filteredChatLogs]);
 
   const handleJumpToNewestChats = useCallback(() => {
+    pendingEdgeLoadRef.current = null;
+    consecutiveEmptyChunkFetchRef.current = 0;
     setNewIncomingChatCount(0);
     if (chatSortOrder !== 'newest') {
+      skipNextIntervalAutoFetchRef.current = true;
+      skipNextHistoryResetRef.current = true;
       setChatSortOrder('newest');
     }
     chatLruCacheRef.current.clear();
     setChatLruEvictedTotal(0);
+    setChatWindowMeta(prev => ({
+      ...prev,
+      hasMoreNewer: false,
+      isNewestReached: true,
+      unloadedTopCount: 0,
+    }));
     pendingChatScrollAnchorRef.current = { index: 0, align: 'start' };
     void handleLoadChatIntervalFromDb(chatStartDate, chatEndDate, false, 'newest');
     try {
@@ -12487,6 +12526,7 @@ export default function App() {
       );
       const anchorMsgId = displayedChatLogs[anchorIdx]?.id;
 
+      const reqSeq = chatWindowRequestSeqRef.current;
       isWindowFetchInFlightRef.current = true;
       setIsLoadingOlderChats(true);
       try {
@@ -12496,6 +12536,7 @@ export default function App() {
           direction: 'older',
           targetCount: CHAT_BATCH_SIZE,
         });
+        if (reqSeq !== chatWindowRequestSeqRef.current) return;
 
         if (!lastRes.success) {
           consecutiveEmptyChunkFetchRef.current += 1;
@@ -12657,6 +12698,7 @@ export default function App() {
       );
       const anchorMsgId = displayedChatLogs[anchorIdx]?.id;
 
+      const reqSeq = chatWindowRequestSeqRef.current;
       isWindowFetchInFlightRef.current = true;
       setIsLoadingNewerChats(true);
       try {
@@ -12666,6 +12708,7 @@ export default function App() {
           direction: 'newer',
           targetCount: CHAT_BATCH_SIZE,
         });
+        if (reqSeq !== chatWindowRequestSeqRef.current) return;
 
         if (!lastRes.success) {
           consecutiveEmptyChunkFetchRef.current += 1;
@@ -12813,7 +12856,61 @@ export default function App() {
     chatEndDate,
   ]);
 
-  // Proactive background prefetcher: seamlessly pre-loads chat chunks in background on open and ahead of scroll
+  chatWindowHasMoreNewerRef.current = chatWindowMeta.hasMoreNewer;
+
+  // Gentle 8-second silent incremental chat head sync on Desktop when viewing newest messages
+  // (guarantees live chat updates even if a WebSocket frame was missed during brief reconnect)
+  useEffect(() => {
+    if (!currentUser?.id || activeTab !== 'monitoring') return;
+    if (chatWindowMode !== 'history_window' || chatWindowMeta.hasMoreNewer) return;
+    if (chatSortOrder !== 'newest') return;
+    if (chatDatePreset !== 'all' && chatDatePreset !== 'today') return;
+
+    const timer = setInterval(async () => {
+      if (isWindowFetchInFlightRef.current) return;
+      const reqSeq = chatWindowRequestSeqRef.current;
+      try {
+        const sqlParams = buildChatSqlQueryParams({
+          startDate: chatStartDate,
+          endDate: chatEndDate,
+        });
+        const res = await fetchChatWindowChunkFromMariaDB({
+          ...sqlParams,
+          cursor: 0,
+          pageSize: 40,
+          direction: 'older',
+          includeBounds: false,
+        });
+        if (reqSeq !== chatWindowRequestSeqRef.current) return;
+        if (!res.success || !Array.isArray(res.items) || res.items.length === 0) return;
+
+        setHistoryWindowRawMessages(prev => {
+          const existingIds = new Set(prev.map(m => m.id));
+          const trulyNew = res.items.filter(m => m && !existingIds.has(m.id));
+          if (trulyNew.length === 0) return prev;
+          const merged = deduplicateChatLogsList([...trulyNew, ...prev]).kept;
+          return merged.length > CHAT_RAM_WINDOW_LIMIT
+            ? merged.slice(0, CHAT_RAM_WINDOW_LIMIT)
+            : merged;
+        });
+      } catch {
+        // silent background sync
+      }
+    }, 8000);
+    return () => clearInterval(timer);
+  }, [
+    currentUser?.id,
+    activeTab,
+    chatWindowMode,
+    chatWindowMeta.hasMoreNewer,
+    chatSortOrder,
+    chatDatePreset,
+    chatStartDate,
+    chatEndDate,
+    buildChatSqlQueryParams,
+  ]);
+
+  // Proactive background prefetcher: seamlessly pre-loads chat chunks without evicting top & ping-ponging
   useEffect(() => {
     if (!currentUser?.id) return;
     if (isLoadingOlderChats || isLoadingNewerChats || isLoadingChatIntervalFromDb) return;
@@ -12842,27 +12939,35 @@ export default function App() {
     };
 
     const el = chatListRef.current?.element as HTMLDivElement | null | undefined;
-    const hasNoOverflow = Boolean(el && el.scrollHeight <= el.clientHeight + 24);
+    const hasNoOverflow = Boolean(
+      bottomHasMore &&
+      !topHasMore &&
+      el &&
+      el.scrollHeight <= el.clientHeight + 24 &&
+      historyWindowRawMessages.length < CHAT_RAM_WINDOW_LIMIT - CHAT_BATCH_SIZE - 50
+    );
     const needsWarmBuffer =
       bottomHasMore &&
-      historyWindowRawMessages.length < CHAT_RAM_WINDOW_LIMIT - CHAT_BATCH_SIZE &&
+      !topHasMore &&
+      historyWindowRawMessages.length < Math.min(CHAT_BG_WARM_TARGET, CHAT_RAM_WINDOW_LIMIT - CHAT_BATCH_SIZE - 50) &&
       displayedChatLogs.length < CHAT_BG_WARM_TARGET;
     const { startIndex, stopIndex } = chatVisibleRangeRef.current;
     const nearBottomBuffer =
       bottomHasMore &&
       displayedChatLogs.length > 0 &&
-      stopIndex >= Math.max(0, displayedChatLogs.length - Math.min(120, Math.max(15, Math.floor(displayedChatLogs.length * 0.4))));
+      stopIndex >= Math.max(0, displayedChatLogs.length - 25);
     const nearTopBuffer =
       topHasMore &&
+      !isChatAtTop &&
       displayedChatLogs.length > 0 &&
-      startIndex <= Math.min(60, Math.max(8, Math.floor(displayedChatLogs.length * 0.25)));
+      startIndex <= 10;
 
     if (needsWarmBuffer || hasNoOverflow || nearBottomBuffer) {
-      const timer = setTimeout(triggerBottomLoad, 110);
+      const timer = setTimeout(triggerBottomLoad, 160);
       return () => clearTimeout(timer);
     }
     if (nearTopBuffer) {
-      const timer = setTimeout(triggerTopLoad, 110);
+      const timer = setTimeout(triggerTopLoad, 160);
       return () => clearTimeout(timer);
     }
   }, [
@@ -12873,6 +12978,7 @@ export default function App() {
     chatWindowMeta.hasMoreNewer,
     historyWindowRawMessages.length,
     displayedChatLogs.length,
+    isChatAtTop,
     isLoadingOlderChats,
     isLoadingNewerChats,
     isLoadingChatIntervalFromDb,

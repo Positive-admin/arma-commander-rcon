@@ -255,7 +255,9 @@ pub struct AppState {
     pub db_pool: Arc<RwLock<Option<MySqlPool>>>,
     pub last_mysql_error: Arc<RwLock<Option<String>>>,
     pub cached_admins: Arc<RwLock<Vec<AdminAccountRecord>>>,
+    pub moderation_config_json: Arc<RwLock<serde_json::Value>>,
     pub moderation_profiles: Arc<RwLock<HashMap<String, ModerationProfile>>>,
+    pub server_runtime_json: Arc<RwLock<serde_json::Value>>,
     pub moderation_engine: Arc<RwLock<ModerationRuntimeEngine>>,
     pub persistent_rcon: Arc<RwLock<HashMap<String, Arc<PersistentBattlEyeSession>>>>,
     pub live_sessions: Arc<RwLock<HashMap<String, LiveRconSessionSnapshot>>>,
@@ -294,6 +296,53 @@ impl AppState {
     pub fn save_persisted_sql_config(&self, cfg: &SqlConnectionConfig) {
         let _ = std::fs::create_dir_all(&self.data_dir);
         let path = self.data_dir.join("server-sql-config.json");
+        if let Ok(json) = serde_json::to_string_pretty(cfg) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn default_runtime_json(port: u16) -> serde_json::Value {
+        serde_json::json!({
+            "port": port,
+            "listenPort": port,
+            "bindHost": "0.0.0.0",
+            "engine": "rust-native-v2",
+            "upnpEnabled": false,
+            "upnpAutoRenew": true,
+            "upnpTcpEnabled": true,
+            "upnpUdpEnabled": false,
+            "upnpLeaseTtlSec": 3600,
+            "upnpDescription": "Arma Commander 2.0 Server",
+            "upnpAdditionalPorts": [],
+            "rconPollTimeoutMs": 4000,
+            "rconMaintainerIntervalMs": 3000,
+            "sqlRefreshIntervalMs": 5000,
+            "allowRemoteClients": true,
+            "requireTrustedDeviceForAutoLogin": false,
+            "autoCloudBackupEnabled": true,
+        })
+    }
+
+    pub fn load_persisted_runtime_config(data_dir: &PathBuf, port: u16) -> serde_json::Value {
+        let mut base = Self::default_runtime_json(port);
+        let path = data_dir.join("server-runtime-config.json");
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(serde_json::Value::Object(saved)) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(base_obj) = base.as_object_mut() {
+                    for (k, v) in saved {
+                        base_obj.insert(k, v);
+                    }
+                    base_obj.insert("port".into(), serde_json::json!(port));
+                    base_obj.insert("engine".into(), serde_json::json!("rust-native-v2"));
+                }
+            }
+        }
+        base
+    }
+
+    pub fn save_persisted_runtime_config(&self, cfg: &serde_json::Value) {
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("server-runtime-config.json");
         if let Ok(json) = serde_json::to_string_pretty(cfg) {
             let _ = std::fs::write(path, json);
         }

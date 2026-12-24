@@ -160,16 +160,12 @@ async fn get_server_config_handler(State(state): State<AppState>, headers: Heade
         return (c, Json(json!({ "success": false, "error": m }))).into_response();
     }
     let cfg = state.sql_config.read().await.clone();
+    let runtime_val = state.server_runtime_json.read().await.clone();
     let sessions = state.live_sessions.read().await.len();
     let upnp = state.upnp_state.read().await.clone();
     Json(json!({
         "success": true,
-        "runtime": {
-            "port": state.listening_port,
-            "listenPort": state.listening_port,
-            "engine": "rust-native-v2",
-            "upnpAdditionalPorts": [],
-        },
+        "runtime": runtime_val,
         "sql": {
             "host": cfg.host,
             "port": cfg.port,
@@ -232,6 +228,12 @@ async fn update_server_config_handler(
             cfg.database = db.trim().to_string();
         }
     }
+    if let Some(v) = sql_node.get("allowLocalOfflineMode").and_then(|v| v.as_bool()) {
+        cfg.allow_local_offline_mode = v;
+    }
+    if let Some(v) = sql_node.get("forceLocalOfflineMode").and_then(|v| v.as_bool()) {
+        cfg.force_local_offline_mode = v;
+    }
     if let Some(src) = sql_node.get("updateSourceType").and_then(|v| v.as_str()) {
         cfg.update_source_type = src.to_string();
     }
@@ -245,6 +247,13 @@ async fn update_server_config_handler(
     *state.sql_config.write().await = cfg.clone();
     state.save_persisted_sql_config(&cfg);
 
+    let mut runtime_val = state.server_runtime_json.read().await.clone();
+    if let Some(incoming_rt) = body.get("runtime") {
+        deep_merge_json(&mut runtime_val, incoming_rt);
+    }
+    *state.server_runtime_json.write().await = runtime_val.clone();
+    state.save_persisted_runtime_config(&runtime_val);
+
     let mut mysql_connected = false;
     let mut mysql_err = None;
     match connect_mysql_pool(&cfg).await {
@@ -253,15 +262,13 @@ async fn update_server_config_handler(
                 *state.cached_admins.write().await = admins;
             }
             if let Some(mod_val) = load_kv_json(&pool, "battleye_moderation_config").await {
-                let raw_p = mod_val
-                    .get("profiles")
-                    .or_else(|| mod_val.pointer("/config/profiles"))
-                    .cloned()
-                    .unwrap_or(mod_val);
-                if let Ok(parsed) = serde_json::from_value::<HashMap<String, ModerationProfile>>(raw_p) {
+                *state.moderation_config_json.write().await = mod_val.clone();
+                let parsed = extract_moderation_profiles_from_json(&mod_val);
+                if !parsed.is_empty() {
                     *state.moderation_profiles.write().await = parsed;
                 }
             }
+            let _ = save_kv_json(&pool, "server_runtime_config", &runtime_val).await;
             *state.db_pool.write().await = Some(pool);
             *state.last_mysql_error.write().await = None;
             mysql_connected = true;
@@ -286,21 +293,12 @@ async fn update_server_config_handler(
 
     let upnp = state.upnp_state.read().await.clone();
     let sessions = state.live_sessions.read().await.len();
-    let extra_ports = body
-        .pointer("/runtime/upnpAdditionalPorts")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
 
-    Json(json!({
+    let resp_payload = json!({
         "success": true,
         "mysqlConnected": mysql_connected,
         "mysqlError": mysql_err,
-        "runtime": {
-            "port": state.listening_port,
-            "listenPort": state.listening_port,
-            "engine": "rust-native-v2",
-            "upnpAdditionalPorts": extra_ports,
-        },
+        "runtime": runtime_val,
         "sql": {
             "host": cfg.host,
             "port": cfg.port,
@@ -326,8 +324,17 @@ async fn update_server_config_handler(
             "externalIp": upnp.external_ip,
             "activeSessions": sessions,
         }
-    }))
-    .into_response()
+    });
+
+    state
+        .broadcast_event(
+            "server:config_updated",
+            json!({ "config": resp_payload, "updatedBy": admin.nickname }),
+            json!({}),
+        )
+        .await;
+
+    Json(resp_payload).into_response()
 }
 
 // ============================================================================
@@ -791,6 +798,15 @@ async fn create_or_update_admin_handler(
             *state.cached_admins.write().await = fresh;
         }
     }
+    if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state
+            .broadcast_event(
+                "admin:mutation",
+                json!({ "action": "save", "admin": body }),
+                json!({ "admin": actor.nickname }),
+            )
+            .await;
+    }
     Json(res).into_response()
 }
 
@@ -813,6 +829,15 @@ async fn update_admin_by_id_handler(
             *state.cached_admins.write().await = fresh;
         }
     }
+    if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state
+            .broadcast_event(
+                "admin:mutation",
+                json!({ "action": "save", "admin": body }),
+                json!({ "admin": actor.nickname }),
+            )
+            .await;
+    }
     Json(res).into_response()
 }
 
@@ -827,6 +852,15 @@ async fn delete_admin_by_id_handler(
     };
     let res = mutate_mariadb(&state, "deleteAdmin", &json!({ "id": admin_id }), &actor).await;
     state.cached_admins.write().await.retain(|a| a.id != admin_id);
+    if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state
+            .broadcast_event(
+                "admin:mutation",
+                json!({ "action": "delete", "id": admin_id }),
+                json!({ "admin": actor.nickname }),
+            )
+            .await;
+    }
     Json(res).into_response()
 }
 
@@ -979,6 +1013,201 @@ async fn mysql_mutate_handler(
     let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
     let res = mutate_mariadb(&state, action, &payload, &admin).await;
     if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        // Real-time synchronization across ALL connected admin clients (Desktop + Android)
+        match action {
+            "saveServer" => {
+                state
+                    .broadcast_event(
+                        "server:mutation",
+                        json!({ "action": "save", "server": payload, "isExplicitAdminSave": true }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "deleteServer" => {
+                state
+                    .broadcast_event(
+                        "server:mutation",
+                        json!({ "action": "delete", "id": payload.get("id").and_then(|v| v.as_str()).unwrap_or("") }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "saveServerOrder" => {
+                state
+                    .broadcast_event(
+                        "server:mutation",
+                        json!({ "action": "reorder", "order": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "saveTask" => {
+                let mut t = payload.clone();
+                if let (Some(obj), Some(id_val)) = (t.as_object_mut(), res.get("id")) {
+                    obj.entry("id".to_string()).or_insert_with(|| id_val.clone());
+                }
+                state
+                    .broadcast_event(
+                        "task:mutation",
+                        json!({ "action": "save", "task": t }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "toggleTask" => {
+                state
+                    .broadcast_event(
+                        "task:mutation",
+                        json!({
+                            "action": "toggle",
+                            "id": payload.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                            "enabled": payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                            "task": payload,
+                        }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "deleteTask" => {
+                state
+                    .broadcast_event(
+                        "task:mutation",
+                        json!({ "action": "delete", "id": payload.get("id").and_then(|v| v.as_str()).unwrap_or("") }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "saveAutomatedTasksConfig" => {
+                state
+                    .broadcast_event(
+                        "tasks:automation_config",
+                        json!({ "config": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "saveForbiddenNicknamesConfig" => {
+                state
+                    .broadcast_event(
+                        "forbidden_nicks:mutation",
+                        json!({ "config": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "saveChatVisibilityFilterConfig" => {
+                state
+                    .broadcast_event(
+                        "chat_visibility_filter:updated",
+                        json!({ "config": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "saveAdmin" | "updateAdminPermissions" => {
+                if let Some(pool) = state.db_pool.read().await.clone() {
+                    if let Ok(fresh) = load_admins_from_sql(&pool).await {
+                        *state.cached_admins.write().await = fresh;
+                    }
+                }
+                state
+                    .broadcast_event(
+                        "admin:mutation",
+                        json!({ "action": "save", "admin": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "deleteAdmin" => {
+                if let Some(pool) = state.db_pool.read().await.clone() {
+                    if let Ok(fresh) = load_admins_from_sql(&pool).await {
+                        *state.cached_admins.write().await = fresh;
+                    }
+                }
+                state
+                    .broadcast_event(
+                        "admin:mutation",
+                        json!({ "action": "delete", "id": payload.get("id").and_then(|v| v.as_str()).unwrap_or("") }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "addBan" | "updateBan" => {
+                state
+                    .broadcast_event(
+                        "ban:mutation",
+                        json!({ "action": "save", "ban": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "removeBan" | "unbanPlayer" => {
+                state
+                    .broadcast_event(
+                        "ban:mutation",
+                        json!({ "action": "unban", "ban": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "resetPlayerBansCount" => {
+                state
+                    .broadcast_event(
+                        "ban:mutation",
+                        json!({ "action": "reset", "payload": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "deleteSingleBanFromHistory" => {
+                state
+                    .broadcast_event(
+                        "ban:mutation",
+                        json!({ "action": "deleteHistory", "payload": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "addComment" => {
+                state
+                    .broadcast_event(
+                        "comment:mutation",
+                        json!({ "action": "save", "comment": payload }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "deleteComment" => {
+                state
+                    .broadcast_event(
+                        "comment:mutation",
+                        json!({ "action": "delete", "id": payload.get("id").and_then(|v| v.as_str()).unwrap_or("") }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "deleteChatLog" => {
+                state
+                    .broadcast_event(
+                        "chat:mutation",
+                        json!({ "action": "deleteChat", "id": payload.get("id").and_then(|v| v.as_str()).unwrap_or("") }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            "clearChatLogs" | "purgeChat" => {
+                state
+                    .broadcast_event(
+                        "chat:mutation",
+                        json!({ "action": "clearChats", "serverId": payload.get("serverId").and_then(|v| v.as_str()).unwrap_or("") }),
+                        json!({ "admin": admin.nickname }),
+                    )
+                    .await;
+            }
+            _ => {}
+        }
+
         if action == "addBan" {
             let p_name = payload.get("playerName").and_then(|v| v.as_str()).unwrap_or("Игрок");
             let p_guid = payload.get("targetGuid").and_then(|v| v.as_str()).unwrap_or("—");
@@ -995,7 +1224,7 @@ async fn mysql_mutate_handler(
                 ),
                 0xEF4444,
             );
-        } else if action == "unbanPlayer" {
+        } else if action == "unbanPlayer" || action == "removeBan" {
             let p_name = payload.get("playerName").and_then(|v| v.as_str()).unwrap_or("Игрок");
             let reason = payload.get("unbanReason").and_then(|v| v.as_str()).unwrap_or("Снят администратором");
             webhooks::dispatch_webhook_event(
@@ -1007,7 +1236,11 @@ async fn mysql_mutate_handler(
             );
         } else if action == "addComment" {
             let p_name = payload.get("playerName").and_then(|v| v.as_str()).unwrap_or("Игрок");
-            let text = payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let text = payload
+                .get("comment")
+                .or_else(|| payload.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let cat = payload.get("category").and_then(|v| v.as_str()).unwrap_or("info");
             if !text.trim().is_empty() {
                 webhooks::dispatch_webhook_event(
@@ -1059,7 +1292,17 @@ async fn add_server_handler(
         Ok(a) => a,
         Err((c, m)) => return (c, Json(json!({ "success": false, "error": m }))).into_response(),
     };
-    Json(mutate_mariadb(&state, "saveServer", &body, &admin).await).into_response()
+    let res = mutate_mariadb(&state, "saveServer", &body, &admin).await;
+    if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state
+            .broadcast_event(
+                "server:mutation",
+                json!({ "action": "save", "server": body, "isExplicitAdminSave": true }),
+                json!({ "admin": admin.nickname }),
+            )
+            .await;
+    }
+    Json(res).into_response()
 }
 
 async fn update_server_handler(
@@ -1075,7 +1318,17 @@ async fn update_server_handler(
     if let Some(obj) = body.as_object_mut() {
         obj.insert("id".into(), json!(server_id));
     }
-    Json(mutate_mariadb(&state, "saveServer", &body, &admin).await).into_response()
+    let res = mutate_mariadb(&state, "saveServer", &body, &admin).await;
+    if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state
+            .broadcast_event(
+                "server:mutation",
+                json!({ "action": "save", "server": body, "isExplicitAdminSave": true }),
+                json!({ "admin": admin.nickname }),
+            )
+            .await;
+    }
+    Json(res).into_response()
 }
 
 async fn delete_server_handler(
@@ -1089,8 +1342,17 @@ async fn delete_server_handler(
     };
     state.persistent_rcon.write().await.remove(&server_id);
     state.live_sessions.write().await.remove(&server_id);
-    Json(mutate_mariadb(&state, "deleteServer", &json!({ "id": server_id }), &admin).await)
-        .into_response()
+    let res = mutate_mariadb(&state, "deleteServer", &json!({ "id": server_id }), &admin).await;
+    if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state
+            .broadcast_event(
+                "server:mutation",
+                json!({ "action": "delete", "id": server_id }),
+                json!({ "admin": admin.nickname }),
+            )
+            .await;
+    }
+    Json(res).into_response()
 }
 
 async fn reorder_servers_handler(
@@ -1102,7 +1364,17 @@ async fn reorder_servers_handler(
         Ok(a) => a,
         Err((c, m)) => return (c, Json(json!({ "success": false, "error": m }))).into_response(),
     };
-    Json(mutate_mariadb(&state, "saveServerOrder", &body, &admin).await).into_response()
+    let res = mutate_mariadb(&state, "saveServerOrder", &body, &admin).await;
+    if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
+        state
+            .broadcast_event(
+                "server:mutation",
+                json!({ "action": "reorder", "order": body }),
+                json!({ "admin": admin.nickname }),
+            )
+            .await;
+    }
+    Json(res).into_response()
 }
 
 async fn rcon_connect_and_query_handler(
@@ -1290,15 +1562,77 @@ async fn rcon_broadcast_event_handler(
 // BattlEye MODERATION, AUDIT LOGS & CHAT VISIBILITY FILTER
 // ============================================================================
 
+fn deep_merge_json(dst: &mut Value, src: &Value) {
+    match (dst, src) {
+        (Value::Object(dst_map), Value::Object(src_map)) => {
+            for (k, v) in src_map {
+                if let Some(existing) = dst_map.get_mut(k) {
+                    deep_merge_json(existing, v);
+                } else {
+                    dst_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (dst_slot, src_val) => {
+            *dst_slot = src_val.clone();
+        }
+    }
+}
+
+fn extract_moderation_profiles_from_json(cfg: &Value) -> HashMap<String, ModerationProfile> {
+    let mut map = HashMap::new();
+    if let Some(g) = cfg.get("global") {
+        if let Ok(prof) = serde_json::from_value::<ModerationProfile>(g.clone()) {
+            map.insert("global".to_string(), prof);
+        }
+    }
+    if let Some(ov) = cfg.get("perServerOverrides").and_then(|v| v.as_object()) {
+        for (srv_id, v) in ov {
+            if let Ok(prof) = serde_json::from_value::<ModerationProfile>(v.clone()) {
+                map.insert(srv_id.clone(), prof);
+            }
+        }
+    }
+    if let Some(profs) = cfg.get("profiles").and_then(|v| v.as_object()) {
+        for (srv_id, v) in profs {
+            if let Ok(prof) = serde_json::from_value::<ModerationProfile>(v.clone()) {
+                map.entry(srv_id.clone()).or_insert(prof);
+            }
+        }
+    }
+    map
+}
+
+fn build_mobile_profiles_map(cfg: &Value) -> Value {
+    let mut profiles = serde_json::Map::new();
+    if let Some(g) = cfg.get("global") {
+        profiles.insert("global".to_string(), g.clone());
+    }
+    if let Some(ov) = cfg.get("perServerOverrides").and_then(|v| v.as_object()) {
+        for (srv_id, v) in ov {
+            let mut merged = cfg.get("global").cloned().unwrap_or_else(|| json!({}));
+            deep_merge_json(&mut merged, v);
+            profiles.insert(srv_id.clone(), merged);
+        }
+    }
+    if let Some(profs) = cfg.get("profiles").and_then(|v| v.as_object()) {
+        for (srv_id, v) in profs {
+            profiles.entry(srv_id.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    Value::Object(profiles)
+}
+
 async fn get_moderation_config_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err((c, m)) = require_admin(&state, &headers, None).await {
         return (c, Json(json!({ "success": false, "error": m }))).into_response();
     }
-    let profiles = state.moderation_profiles.read().await.clone();
+    let cfg = state.moderation_config_json.read().await.clone();
+    let profiles = build_mobile_profiles_map(&cfg);
     let audit_logs = state.moderation_engine.read().await.audit_logs();
     Json(json!({
         "success": true,
-        "config": { "profiles": profiles },
+        "config": cfg,
         "profiles": profiles,
         "auditLogs": audit_logs,
     }))
@@ -1310,22 +1644,67 @@ async fn update_moderation_config_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err((c, m)) = require_admin(&state, &headers, None).await {
-        return (c, Json(json!({ "success": false, "error": m }))).into_response();
+    let admin = match require_admin(&state, &headers, None).await {
+        Ok(a) => a,
+        Err((c, m)) => return (c, Json(json!({ "success": false, "error": m }))).into_response(),
+    };
+
+    let mut current = state.moderation_config_json.read().await.clone();
+    if !current.is_object() {
+        current = json!({ "global": {}, "perServerOverrides": {} });
     }
-    let raw_profiles = body.get("profiles").cloned().unwrap_or_else(|| {
-        body.pointer("/config/profiles").cloned().unwrap_or(body.clone())
-    });
-    if let Ok(parsed) = serde_json::from_value::<HashMap<String, ModerationProfile>>(raw_profiles.clone()) {
-        *state.moderation_profiles.write().await = parsed;
+
+    if let Some(incoming_cfg) = body.get("config") {
+        deep_merge_json(&mut current, incoming_cfg);
+    } else if let Some(incoming_profiles) = body.get("profiles").and_then(|v| v.as_object()) {
+        // Mobile client sent { profiles: { srvId: {...} } } -> sync into global / perServerOverrides
+        if !current.get("perServerOverrides").map(|v| v.is_object()).unwrap_or(false) {
+            if let Some(obj) = current.as_object_mut() {
+                obj.insert("perServerOverrides".to_string(), json!({}));
+            }
+        }
+        for (srv_id, prof_val) in incoming_profiles {
+            if srv_id == "global" {
+                let g = current.as_object_mut().unwrap().entry("global").or_insert_with(|| json!({}));
+                deep_merge_json(g, prof_val);
+            } else if let Some(ov) = current.get_mut("perServerOverrides").and_then(|v| v.as_object_mut()) {
+                let entry = ov.entry(srv_id.clone()).or_insert_with(|| json!({}));
+                deep_merge_json(entry, prof_val);
+            }
+        }
+    } else {
+        deep_merge_json(&mut current, &body);
     }
+
+    *state.moderation_config_json.write().await = current.clone();
+    let parsed_profiles = extract_moderation_profiles_from_json(&current);
+    if !parsed_profiles.is_empty() {
+        *state.moderation_profiles.write().await = parsed_profiles;
+    }
+
     if let Some(pool) = state.db_pool.read().await.clone() {
-        let _ = save_kv_json(&pool, "battleye_moderation_config", &body).await;
+        let _ = save_kv_json(&pool, "battleye_moderation_config", &current).await;
     }
+
+    let mobile_profiles = build_mobile_profiles_map(&current);
     state
-        .broadcast_event("moderation:config_updated", json!({ "config": body }), json!({}))
+        .broadcast_event(
+            "moderation:config_updated",
+            json!({
+                "config": current,
+                "profiles": mobile_profiles,
+                "updatedBy": admin.nickname,
+            }),
+            json!({}),
+        )
         .await;
-    Json(json!({ "success": true })).into_response()
+
+    Json(json!({
+        "success": true,
+        "config": current,
+        "profiles": mobile_profiles,
+    }))
+    .into_response()
 }
 
 async fn clear_moderation_audit_logs_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1347,7 +1726,12 @@ async fn moderation_test_rss_handler(
     if let Err((c, m)) = require_admin(&state, &headers, None).await {
         return (c, Json(json!({ "success": false, "error": m }))).into_response();
     }
-    let url = body.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let url = body
+        .get("feedUrl")
+        .or_else(|| body.get("url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
     if url.is_empty() {
         return Json(json!({ "success": false, "error": "Укажите URL RSS-ленты" })).into_response();
     }
@@ -1355,13 +1739,14 @@ async fn moderation_test_rss_handler(
         Ok(resp) if resp.status().is_success() => {
             let text = resp.text().await.unwrap_or_default();
             let title_re = regex::Regex::new(r"(?s)<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>").unwrap();
-            let titles: Vec<String> = title_re
+            let items: Vec<Value> = title_re
                 .captures_iter(&text)
                 .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
                 .filter(|s| !s.is_empty())
                 .take(8)
+                .map(|t| json!({ "title": t }))
                 .collect();
-            Json(json!({ "success": true, "items": titles, "count": titles.len() })).into_response()
+            Json(json!({ "success": true, "items": items, "count": items.len() })).into_response()
         }
         Ok(resp) => Json(json!({ "success": false, "error": format!("RSS HTTP {}", resp.status()) })).into_response(),
         Err(e) => Json(json!({ "success": false, "error": e.to_string() })).into_response(),
@@ -1483,6 +1868,31 @@ async fn handle_ws_client(state: AppState, mut socket: WebSocket) {
                     Some(Ok(Message::Ping(p))) => {
                         let _ = socket.send(Message::Pong(p)).await;
                     }
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                                "PING" => {
+                                    let _ = socket
+                                        .send(Message::Text(
+                                            json!({ "type": "PONG", "timestamp": Utc::now().timestamp_millis() })
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                }
+                                "AUTH" => {
+                                    let _ = socket
+                                        .send(Message::Text(
+                                            json!({ "type": "AUTH_ACK", "ok": true })
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => {}
                 }
@@ -1531,6 +1941,7 @@ pub async fn run_server_with_shutdown(
 
     let session_secret = AppState::load_or_create_session_secret(&data_dir);
     let mut sql_cfg = AppState::load_persisted_sql_config(&data_dir);
+    let mut initial_runtime_json = AppState::load_persisted_runtime_config(&data_dir, port);
     let http_client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(6))
         .timeout(std::time::Duration::from_secs(15))
@@ -1539,6 +1950,7 @@ pub async fn run_server_with_shutdown(
 
     let mut initial_pool = None;
     let mut initial_admins = Vec::new();
+    let mut initial_moderation_json: Value = json!({ "global": {}, "perServerOverrides": {} });
     let mut initial_moderation_profiles: HashMap<String, ModerationProfile> = HashMap::new();
     let mut initial_err = None;
 
@@ -1553,14 +1965,11 @@ pub async fn run_server_with_shutdown(
                     let _ = db::ensure_mariadb_schema(&pool).await;
                     initial_admins = load_admins_from_sql(&pool).await.unwrap_or_default();
                     if let Some(mod_val) = load_kv_json(&pool, "battleye_moderation_config").await {
-                        let raw_p = mod_val
-                            .get("profiles")
-                            .or_else(|| mod_val.pointer("/config/profiles"))
-                            .cloned()
-                            .unwrap_or(mod_val);
-                        if let Ok(parsed) = serde_json::from_value(raw_p) {
-                            initial_moderation_profiles = parsed;
-                        }
+                        initial_moderation_json = mod_val.clone();
+                        initial_moderation_profiles = extract_moderation_profiles_from_json(&mod_val);
+                    }
+                    if let Some(rt_val) = load_kv_json(&pool, "server_runtime_config").await {
+                        deep_merge_json(&mut initial_runtime_json, &rt_val);
                     }
                     initial_pool = Some(pool);
                     info!("Connected to MariaDB via DATABASE_URL");
@@ -1578,14 +1987,11 @@ pub async fn run_server_with_shutdown(
             Ok(pool) => {
                 initial_admins = load_admins_from_sql(&pool).await.unwrap_or_default();
                 if let Some(mod_val) = load_kv_json(&pool, "battleye_moderation_config").await {
-                    let raw_p = mod_val
-                        .get("profiles")
-                        .or_else(|| mod_val.pointer("/config/profiles"))
-                        .cloned()
-                        .unwrap_or(mod_val);
-                    if let Ok(parsed) = serde_json::from_value(raw_p) {
-                        initial_moderation_profiles = parsed;
-                    }
+                    initial_moderation_json = mod_val.clone();
+                    initial_moderation_profiles = extract_moderation_profiles_from_json(&mod_val);
+                }
+                if let Some(rt_val) = load_kv_json(&pool, "server_runtime_config").await {
+                    deep_merge_json(&mut initial_runtime_json, &rt_val);
                 }
                 initial_pool = Some(pool);
                 info!("Connected to MariaDB from persisted server-sql-config.json");
@@ -1627,7 +2033,9 @@ pub async fn run_server_with_shutdown(
         db_pool: Arc::new(RwLock::new(initial_pool)),
         last_mysql_error: Arc::new(RwLock::new(initial_err)),
         cached_admins: Arc::new(RwLock::new(initial_admins)),
+        moderation_config_json: Arc::new(RwLock::new(initial_moderation_json)),
         moderation_profiles: Arc::new(RwLock::new(initial_moderation_profiles)),
+        server_runtime_json: Arc::new(RwLock::new(initial_runtime_json)),
         moderation_engine: Arc::new(RwLock::new(ModerationRuntimeEngine::default())),
         persistent_rcon: Arc::new(RwLock::new(HashMap::new())),
         live_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -1707,7 +2115,12 @@ pub async fn run_server_with_shutdown(
         .route("/api/rcon/command", post(rcon_command_handler))
         .route("/api/rcon/peek-events", get(rcon_peek_events_handler).post(rcon_peek_events_handler))
         .route("/api/rcon/broadcast-event", post(rcon_broadcast_event_handler))
-        .route("/api/moderation/config", get(get_moderation_config_handler).post(update_moderation_config_handler))
+        .route(
+            "/api/moderation/config",
+            get(get_moderation_config_handler)
+                .post(update_moderation_config_handler)
+                .put(update_moderation_config_handler),
+        )
         .route("/api/moderation/audit-logs/clear", post(clear_moderation_audit_logs_handler))
         .route("/api/moderation/test-rss", post(moderation_test_rss_handler))
         .route(
@@ -1757,6 +2170,7 @@ pub async fn run_server_with_shutdown(
         .route("/api/events/stream", get(sse_events_handler))
         .route("/api/rcon/events-stream", get(sse_events_handler))
         .route("/ws", get(ws_handler))
+        .route("/ws/events", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
 

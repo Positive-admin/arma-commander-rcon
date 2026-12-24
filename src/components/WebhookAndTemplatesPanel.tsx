@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BellRing,
   Send,
@@ -46,35 +46,94 @@ export const WebhookAndTemplatesPanel: React.FC<{
   const [newTplDuration, setNewTplDuration] = useState('24 часа');
   const [savingTpl, setSavingTpl] = useState(false);
 
+  const latestCfgRef = useRef<WebhookConfig>(webhookCfg);
+  const latestKeywordsRef = useRef<string>(keywordsText);
+  const isDirtyRef = useRef<boolean>(false);
+  latestCfgRef.current = webhookCfg;
+  latestKeywordsRef.current = keywordsText;
+
+  const parseKeywords = (raw: string) =>
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const persistWebhookPatch = useCallback(
+    async (nextCfg: WebhookConfig, toastMsg?: string) => {
+      const payload: WebhookConfig = {
+        ...nextCfg,
+        reportKeywords: parseKeywords(latestKeywordsRef.current),
+      };
+      latestCfgRef.current = payload;
+      setWebhookCfg(payload);
+      setSavingWebhook(true);
+      try {
+        const res = await saveWebhookConfig(payload);
+        if (res.success) {
+          isDirtyRef.current = false;
+          if (res.config) {
+            setWebhookCfg(res.config);
+            latestCfgRef.current = res.config;
+          }
+          if (toastMsg) onShowToast(toastMsg);
+        } else {
+          onShowToast(`Ошибка сохранения вебхуков: ${res.error || 'проверьте права'}`);
+        }
+      } finally {
+        setSavingWebhook(false);
+      }
+    },
+    [onShowToast]
+  );
+
   useEffect(() => {
     if (!isMasterOrSenior) return;
     setLoadingWebhook(true);
     void fetchWebhookConfig()
       .then((cfg) => {
         setWebhookCfg(cfg);
+        latestCfgRef.current = cfg;
         setKeywordsText((cfg.reportKeywords || []).join(', '));
+        isDirtyRef.current = false;
       })
       .finally(() => setLoadingWebhook(false));
   }, [isMasterOrSenior]);
 
-  const handleSaveWebhooks = async () => {
-    setSavingWebhook(true);
-    try {
-      const kws = keywordsText
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const nextCfg: WebhookConfig = { ...webhookCfg, reportKeywords: kws };
-      setWebhookCfg(nextCfg);
-      const res = await saveWebhookConfig(nextCfg);
-      if (res.success) {
-        onShowToast('Настройки Discord / Telegram вебхуков сохранены на сервере 24/7');
-      } else {
-        onShowToast(`Ошибка сохранения вебхуков: ${res.error || 'проверьте права'}`);
+  // Real-time synchronization across ALL connected admin clients when any admin changes webhook settings
+  useEffect(() => {
+    if (!isMasterOrSenior || typeof window === 'undefined') return;
+    const onRealtime = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail?.config || isDirtyRef.current) return;
+      const merged = { ...DEFAULT_WEBHOOK_CONFIG, ...detail.config };
+      setWebhookCfg(merged);
+      latestCfgRef.current = merged;
+      if (Array.isArray(merged.reportKeywords)) {
+        setKeywordsText(merged.reportKeywords.join(', '));
       }
-    } finally {
-      setSavingWebhook(false);
-    }
+    };
+    window.addEventListener('arma:webhooks_realtime', onRealtime);
+    return () => window.removeEventListener('arma:webhooks_realtime', onRealtime);
+  }, [isMasterOrSenior]);
+
+  // Flush unsaved webhook edits on unmount so switching tabs never loses changes
+  useEffect(() => {
+    return () => {
+      if (isMasterOrSenior && isDirtyRef.current) {
+        const payload: WebhookConfig = {
+          ...latestCfgRef.current,
+          reportKeywords: parseKeywords(latestKeywordsRef.current),
+        };
+        void saveWebhookConfig(payload);
+      }
+    };
+  }, [isMasterOrSenior]);
+
+  const handleSaveWebhooks = async () => {
+    await persistWebhookPatch(
+      latestCfgRef.current,
+      'Настройки ВКонтакте / Telegram / Discord вебхуков сохранены и синхронизированы (24/7)'
+    );
   };
 
   const handleTestWebhooks = async () => {
@@ -171,8 +230,17 @@ export const WebhookAndTemplatesPanel: React.FC<{
             </div>
             <button
               type="button"
-              onClick={() => setWebhookCfg((prev) => ({ ...prev, enabled: !prev.enabled }))}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border cursor-pointer ${
+              disabled={savingWebhook}
+              onClick={() => {
+                const nextEnabled = !webhookCfg.enabled;
+                void persistWebhookPatch(
+                  { ...webhookCfg, enabled: nextEnabled },
+                  nextEnabled
+                    ? 'Вебхуки включены и синхронизированы на сервере 24/7'
+                    : 'Вебхуки отключены и синхронизированы'
+                );
+              }}
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border cursor-pointer disabled:opacity-60 ${
                 webhookCfg.enabled
                   ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                   : 'bg-slate-950 text-slate-400 border-slate-700'
@@ -192,9 +260,10 @@ export const WebhookAndTemplatesPanel: React.FC<{
                   <input
                     type="password"
                     value={webhookCfg.discordWebhookUrl}
-                    onChange={(e) =>
-                      setWebhookCfg((p) => ({ ...p, discordWebhookUrl: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      isDirtyRef.current = true;
+                      setWebhookCfg((p) => ({ ...p, discordWebhookUrl: e.target.value }));
+                    }}
                     placeholder="https://discord.com/api/webhooks/..."
                     className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-indigo-400"
                   />
@@ -204,9 +273,10 @@ export const WebhookAndTemplatesPanel: React.FC<{
                   <input
                     type="password"
                     value={webhookCfg.telegramBotToken}
-                    onChange={(e) =>
-                      setWebhookCfg((p) => ({ ...p, telegramBotToken: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      isDirtyRef.current = true;
+                      setWebhookCfg((p) => ({ ...p, telegramBotToken: e.target.value }));
+                    }}
                     placeholder="Токен бота от @BotFather"
                     className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-sky-400"
                   />
@@ -216,9 +286,10 @@ export const WebhookAndTemplatesPanel: React.FC<{
                   <input
                     type="text"
                     value={webhookCfg.telegramChatId}
-                    onChange={(e) =>
-                      setWebhookCfg((p) => ({ ...p, telegramChatId: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      isDirtyRef.current = true;
+                      setWebhookCfg((p) => ({ ...p, telegramChatId: e.target.value }));
+                    }}
                     placeholder="Например: -1001234567890"
                     className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-sky-400"
                   />
@@ -233,16 +304,26 @@ export const WebhookAndTemplatesPanel: React.FC<{
                   </div>
                   <button
                     type="button"
-                    onClick={() =>
-                      setWebhookCfg((p) => ({ ...p, vkWallPostEnabled: !p.vkWallPostEnabled }))
-                    }
-                    className={`px-2.5 py-1 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                    disabled={savingWebhook}
+                    onClick={() => {
+                      const nextWall = !webhookCfg.vkWallPostEnabled;
+                      void persistWebhookPatch(
+                        { ...webhookCfg, vkWallPostEnabled: nextWall },
+                        nextWall
+                          ? 'Публикация на стене группы ВК включена'
+                          : 'Публикация на стене группы ВК отключена (сообщения идут только в беседу админов)'
+                      );
+                    }}
+                    title="Для отправки уведомлений в беседу админов оставьте ВЫКЛ. Включайте только если хотите дополнительно публиковать посты на открытой стене сообщества."
+                    className={`px-2.5 py-1 rounded-lg border text-[10px] font-bold cursor-pointer disabled:opacity-60 ${
                       webhookCfg.vkWallPostEnabled
                         ? 'bg-sky-500/20 border-sky-400 text-sky-200'
                         : 'bg-slate-900 border-slate-700 text-slate-400'
                     }`}
                   >
-                    {webhookCfg.vkWallPostEnabled ? 'Стена группы: ВКЛ' : 'Стена группы: ВЫКЛ'}
+                    {webhookCfg.vkWallPostEnabled
+                      ? 'Стена группы (посты): ВКЛ'
+                      : 'Стена группы (посты): ВЫКЛ'}
                   </button>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -253,9 +334,10 @@ export const WebhookAndTemplatesPanel: React.FC<{
                     <input
                       type="password"
                       value={webhookCfg.vkGroupToken}
-                      onChange={(e) =>
-                        setWebhookCfg((p) => ({ ...p, vkGroupToken: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        isDirtyRef.current = true;
+                        setWebhookCfg((p) => ({ ...p, vkGroupToken: e.target.value }));
+                      }}
                       placeholder="vk1.a.... (ключ доступа сообщества ВК)"
                       className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-sky-400"
                     />
@@ -297,7 +379,10 @@ export const WebhookAndTemplatesPanel: React.FC<{
                     <input
                       type="text"
                       value={webhookCfg.vkPeerId}
-                      onChange={(e) => setWebhookCfg((p) => ({ ...p, vkPeerId: e.target.value }))}
+                      onChange={(e) => {
+                        isDirtyRef.current = true;
+                        setWebhookCfg((p) => ({ ...p, vkPeerId: e.target.value }));
+                      }}
                       placeholder="2000000001 (или выберите кнопкой выше)"
                       className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-sky-400"
                     />
@@ -310,8 +395,10 @@ export const WebhookAndTemplatesPanel: React.FC<{
                         key={c.peerId}
                         type="button"
                         onClick={() => {
-                          setWebhookCfg((p) => ({ ...p, vkPeerId: c.peerId, enabled: true }));
-                          onShowToast(`Выбрана беседа ВК: ${c.title} (${c.peerId})`);
+                          void persistWebhookPatch(
+                            { ...webhookCfg, vkPeerId: c.peerId, enabled: true },
+                            `Беседа ВК «${c.title}» (${c.peerId}) выбрана и сохранена`
+                          );
                         }}
                         className={`px-2.5 py-1 rounded-lg border text-[10px] font-bold cursor-pointer ${
                           webhookCfg.vkPeerId === c.peerId
@@ -370,8 +457,11 @@ export const WebhookAndTemplatesPanel: React.FC<{
                     <button
                       key={ev.key}
                       type="button"
-                      onClick={() => setWebhookCfg((p) => ({ ...p, [ev.key]: !active }))}
-                      className={`px-2.5 py-2 rounded-xl border text-[11px] font-bold cursor-pointer ${
+                      disabled={savingWebhook}
+                      onClick={() => {
+                        void persistWebhookPatch({ ...webhookCfg, [ev.key]: !active });
+                      }}
+                      className={`px-2.5 py-2 rounded-xl border text-[11px] font-bold cursor-pointer disabled:opacity-60 ${
                         active
                           ? 'bg-indigo-500/20 border-indigo-400 text-indigo-200'
                           : 'bg-slate-950 border-slate-800 text-slate-500'
@@ -391,7 +481,10 @@ export const WebhookAndTemplatesPanel: React.FC<{
                   <input
                     type="text"
                     value={keywordsText}
-                    onChange={(e) => setKeywordsText(e.target.value)}
+                    onChange={(e) => {
+                      isDirtyRef.current = true;
+                      setKeywordsText(e.target.value);
+                    }}
                     placeholder="!report, !admin, !жалоба"
                     className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
                   />

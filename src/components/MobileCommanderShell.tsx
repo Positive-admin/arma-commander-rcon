@@ -376,9 +376,13 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     return { startDate: '', endDate: '' };
   }, []);
 
-  // Load real chat archive from MariaDB
+  // Load real chat archive from MariaDB with request sequence guard to prevent stale filter races
+  const mobileChatReqSeqRef = useRef(0);
+  const [dbChatCursorId, setDbChatCursorId] = useState<string>('');
+
   const loadChatsFromDb = useCallback(
     async (append: boolean) => {
+      const seq = append ? mobileChatReqSeqRef.current : ++mobileChatReqSeqRef.current;
       setDbChatLoading(true);
       try {
         const targetServerId =
@@ -387,6 +391,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
         const { startDate, endDate } = getDateRange(chatDatePreset);
         const res = await fetchChatWindowChunkFromMariaDB({
           cursor: append ? dbChatCursor : 0,
+          cursorId: append ? dbChatCursorId : '',
           pageSize: 80,
           direction: 'older',
           serverId: targetServerId,
@@ -397,6 +402,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           endDate,
           excludeAdminHub: true,
         });
+        if (seq !== mobileChatReqSeqRef.current) return;
         const items = Array.isArray(res?.items) ? res.items : [];
         if (append) {
           setDbChats((prev) => {
@@ -407,12 +413,17 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           setDbChats(items);
         }
         setDbChatHasMore(Boolean(res?.hasMoreOlder));
-        setDbChatTotal(Number(res?.totalCount || items.length));
-        const oldestTs =
-          items.length > 0 ? Number(items[items.length - 1].timestamp || 0) : 0;
-        if (oldestTs > 0) setDbChatCursor(oldestTs);
+        setDbChatTotal(Number(res?.totalCount >= 0 ? res.totalCount : items.length));
+        const oldestItem = items.length > 0 ? items[items.length - 1] : null;
+        const oldestTs = oldestItem ? Number(oldestItem.timestamp || 0) : 0;
+        if (oldestTs > 0) {
+          setDbChatCursor(oldestTs);
+          setDbChatCursorId(oldestItem?.id || '');
+        }
       } finally {
-        setDbChatLoading(false);
+        if (seq === mobileChatReqSeqRef.current) {
+          setDbChatLoading(false);
+        }
       }
     },
     [
@@ -423,6 +434,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
       chatChannelFilter,
       chatSearchQuery,
       dbChatCursor,
+      dbChatCursorId,
       getDateRange,
     ]
   );
@@ -432,7 +444,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     if (tab !== 'chat' || subScreen !== null) return;
     const t = setTimeout(() => {
       void loadChatsFromDb(false);
-    }, 180);
+    }, 120);
     return () => clearTimeout(t);
   }, [tab, subScreen, chatServerFilter, chatChannelFilter, chatDatePreset, chatSearchQuery, currentServer?.id]);
 
@@ -441,6 +453,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     if (tab !== 'chat' || subScreen !== null) return;
     if (chatDatePreset !== 'all' && chatDatePreset !== 'today') return;
     const timer = setInterval(async () => {
+      const seq = mobileChatReqSeqRef.current;
       try {
         const targetServerId =
           chatServerFilter === 'active' ? currentServer?.id || 'all' : chatServerFilter;
@@ -457,7 +470,9 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           startDate,
           endDate,
           excludeAdminHub: true,
+          includeBounds: false,
         });
+        if (seq !== mobileChatReqSeqRef.current) return;
         const freshItems = Array.isArray(res?.items) ? res.items : [];
         if (freshItems.length > 0) {
           setDbChats((prev) => {
@@ -631,7 +646,9 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
       const resp = await fetch(buildClientServerApiUrl('/api/moderation/config'), { headers });
       if (resp.ok) {
         const data = await resp.json();
-        setModConfig(data?.config || { profiles: data?.profiles || {} });
+        const fullCfg = data?.config || {};
+        const profiles = data?.profiles || fullCfg.profiles || {};
+        setModConfig({ ...fullCfg, profiles });
         setModAuditLogs(Array.isArray(data?.auditLogs) ? data.auditLogs : []);
       }
     } catch {
@@ -648,6 +665,21 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     }
   }, [subScreen, currentServer?.id, modServerId, loadModerationConfig]);
 
+  // Real-time moderation sync on Mobile when any admin updates settings on PC or another phone
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onModRealtime = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.type === 'moderation:config_updated' && detail?.data) {
+        const fullCfg = detail.data.config || {};
+        const profiles = detail.data.profiles || fullCfg.profiles || {};
+        setModConfig({ ...fullCfg, profiles });
+      }
+    };
+    window.addEventListener('arma:moderation_realtime', onModRealtime);
+    return () => window.removeEventListener('arma:moderation_realtime', onModRealtime);
+  }, []);
+
   const toggleModerationRule = async (
     srvId: string,
     section: string | null,
@@ -655,7 +687,8 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   ) => {
     if (!modConfig || modSaving) return;
     const profiles = { ...(modConfig.profiles || {}) };
-    const prevProf = { ...(profiles[srvId] || { enabled: false }) };
+    const globalBase = modConfig.global || {};
+    const prevProf = { ...globalBase, ...(profiles[srvId] || {}) };
     if (section === null) {
       prevProf.enabled = nextVal;
     } else {
@@ -668,11 +701,15 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     try {
       const headers = { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() };
       const resp = await fetch(buildClientServerApiUrl('/api/moderation/config'), {
-        method: 'POST',
+        method: 'PUT',
         headers,
-        body: JSON.stringify(nextConfig),
+        body: JSON.stringify({ profiles: { [srvId]: prevProf } }),
       });
-      if (resp.ok) {
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.success) {
+        if (data.config || data.profiles) {
+          setModConfig({ ...(data.config || {}), profiles: data.profiles || profiles });
+        }
         onShowToast('Настройки BattlEye модерации сохранены и синхронизированы');
       } else {
         onShowToast('Ошибка сохранения настроек модерации');

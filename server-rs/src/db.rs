@@ -905,6 +905,7 @@ async fn load_chat_json(pool: &MySqlPool, limit: i64) -> Result<Vec<Value>, Stri
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
+        let ts = r.try_get::<i64, _>("timestamp_ms").unwrap_or(0);
         out.push(json!({
             "id": r.try_get::<String, _>("id").unwrap_or_default(),
             "serverId": r.try_get::<String, _>("server_id").unwrap_or_default(),
@@ -913,7 +914,8 @@ async fn load_chat_json(pool: &MySqlPool, limit: i64) -> Result<Vec<Value>, Stri
             "senderName": r.try_get::<String, _>("sender_name").unwrap_or_default(),
             "senderGuid": r.try_get::<String, _>("sender_guid").unwrap_or_default(),
             "message": r.try_get::<String, _>("message").unwrap_or_default(),
-            "timestampMs": r.try_get::<i64, _>("timestamp_ms").unwrap_or(0),
+            "timestamp": ts,
+            "timestampMs": ts,
         }));
     }
     Ok(out)
@@ -923,7 +925,7 @@ async fn load_tasks_json(pool: &MySqlPool) -> Result<Vec<Value>, String> {
     let rows = sqlx::query(
         "SELECT `id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`,
                 `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `last_executed`,
-                `execution_count`, `created_by`
+                `execution_count`, `created_by`, `schedule_meta_json`
          FROM `scheduled_rcon_tasks` ORDER BY `id` ASC",
     )
     .fetch_all(pool)
@@ -932,7 +934,14 @@ async fn load_tasks_json(pool: &MySqlPool) -> Result<Vec<Value>, String> {
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        out.push(json!({
+        let mode_str = r.try_get::<String, _>("schedule_mode").unwrap_or_else(|_| "interval".into());
+        let meta: Value = r
+            .try_get::<Option<String>, _>("schedule_meta_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        let mut obj = json!({
             "id": r.try_get::<String, _>("id").unwrap_or_default(),
             "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_else(|| "all".into()),
             "serverName": r.try_get::<Option<String>, _>("server_name").ok().flatten().unwrap_or_default(),
@@ -940,14 +949,21 @@ async fn load_tasks_json(pool: &MySqlPool) -> Result<Vec<Value>, String> {
             "title": r.try_get::<String, _>("title").unwrap_or_default(),
             "content": r.try_get::<String, _>("content").unwrap_or_default(),
             "channel": r.try_get::<Option<String>, _>("channel").ok().flatten().unwrap_or_else(|| "global".into()),
-            "mode": r.try_get::<String, _>("schedule_mode").unwrap_or_else(|_| "interval".into()),
+            "mode": mode_str.clone(),
+            "scheduleMode": mode_str,
             "intervalMinutes": r.try_get::<Option<i32>, _>("interval_minutes").ok().flatten(),
             "exactTime": r.try_get::<Option<String>, _>("exact_time").ok().flatten(),
             "enabled": r.try_get::<i8, _>("enabled").unwrap_or(1) != 0,
             "lastExecuted": r.try_get::<Option<String>, _>("last_executed").ok().flatten(),
             "executionCount": r.try_get::<i32, _>("execution_count").unwrap_or(0),
             "createdBy": r.try_get::<Option<String>, _>("created_by").ok().flatten().unwrap_or_default(),
-        }));
+        });
+        if let (Some(map), Some(meta_map)) = (obj.as_object_mut(), meta.as_object()) {
+            for (k, v) in meta_map {
+                map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        out.push(obj);
     }
     Ok(out)
 }
@@ -1281,7 +1297,12 @@ pub async fn mutate_mariadb(
                     let s = str_field("id");
                     if s.is_empty() { format!("chat-{}", Utc::now().timestamp_millis()) } else { s }
                 };
-                let ts = payload.get("timestampMs").and_then(|v| v.as_i64()).unwrap_or_else(|| Utc::now().timestamp_millis());
+                let ts = payload
+                    .get("timestampMs")
+                    .or_else(|| payload.get("timestamp"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| Utc::now().timestamp_millis());
                 sqlx::query(
                     "INSERT IGNORE INTO `game_chat_logs` (`id`, `server_id`, `server_name`, `channel`, `sender_name`, `sender_guid`, `message`, `timestamp_ms`)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1327,65 +1348,270 @@ pub async fn mutate_mariadb(
             }
         }
         "fetchChatsByCursor" => {
+            let load_all = payload.get("loadAll").and_then(|v| v.as_bool()).unwrap_or(false);
+            let max_limit = if load_all { 50000 } else { 2000 };
             let page_size = payload
                 .get("pageSize")
                 .or_else(|| payload.get("limit"))
                 .and_then(|v| v.as_i64())
                 .unwrap_or(100)
-                .clamp(1, 1000);
+                .clamp(1, max_limit);
             let cursor_ts = payload
                 .get("cursor")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            let server_id = str_field("serverId");
-            let channel = str_field("channel");
+            let cursor_id = str_field("cursorId").trim().to_string();
+            let direction = payload
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("older")
+                .to_ascii_lowercase();
+            let jump_to_oldest = payload
+                .get("jumpToOldest")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let include_bounds = payload
+                .get("includeBounds")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let server_id = str_field("serverId").trim().to_string();
+            let server_name = str_field("serverName").trim().to_string();
+            let server_ids: Vec<String> = payload
+                .get("serverIds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty() && s != "all")
+                        .collect()
+                })
+                .unwrap_or_default();
+            let server_names: Vec<String> = payload
+                .get("serverNames")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let channel = str_field("channel").trim().to_string();
+            let exclude_channels: Vec<String> = payload
+                .get("excludeChannels")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let search = str_field("search").trim().to_string();
+            let start_date = str_field("startDate").trim().to_string();
+            let end_date = str_field("endDate").trim().to_string();
+            let player_guid = str_field("playerGuid").trim().to_string();
+            let player_names: Vec<String> = payload
+                .get("playerNames")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let exclude_admin = payload
                 .get("excludeAdminHub")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let mut sql = String::from(
-                "SELECT `id`, `server_id`, `server_name`, `channel`, `sender_name`, `sender_guid`, `message`, `timestamp_ms`
-                 FROM `game_chat_logs` WHERE 1=1",
-            );
-            if cursor_ts > 0 {
-                sql.push_str(" AND `timestamp_ms` < ?");
+            // Parse Moscow (+03:00) calendar date boundaries YYYY-MM-DD into Unix epoch ms
+            let parse_msk_date_ms = |date_str: &str, end_of_day: bool| -> Option<i64> {
+                let trimmed = date_str.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let iso = if end_of_day {
+                    format!("{trimmed}T23:59:59.999+03:00")
+                } else {
+                    format!("{trimmed}T00:00:00.000+03:00")
+                };
+                chrono::DateTime::parse_from_rfc3339(&iso)
+                    .ok()
+                    .map(|dt| dt.timestamp_millis())
+            };
+            let start_ts_ms = parse_msk_date_ms(&start_date, false);
+            let end_ts_ms = parse_msk_date_ms(&end_date, true);
+
+            let mut base_where = String::from(" WHERE 1=1");
+            enum SqlBind {
+                Str(String),
+                I64(i64),
             }
-            if !server_id.is_empty() && server_id != "all" {
-                sql.push_str(" AND `server_id` = ?");
+            let mut base_binds: Vec<SqlBind> = Vec::new();
+
+            if let Some(s_ms) = start_ts_ms {
+                base_where.push_str(" AND `timestamp_ms` >= ?");
+                base_binds.push(SqlBind::I64(s_ms));
             }
+            if let Some(e_ms) = end_ts_ms {
+                base_where.push_str(" AND `timestamp_ms` <= ?");
+                base_binds.push(SqlBind::I64(e_ms));
+            }
+
+            if !server_ids.is_empty() || !server_names.is_empty() {
+                let mut srv_parts: Vec<String> = Vec::new();
+                if !server_ids.is_empty() {
+                    let ph = vec!["?"; server_ids.len()].join(",");
+                    srv_parts.push(format!("`server_id` IN ({ph})"));
+                    for sid in &server_ids {
+                        base_binds.push(SqlBind::Str(sid.clone()));
+                    }
+                }
+                if !server_names.is_empty() {
+                    let ph = vec!["?"; server_names.len()].join(",");
+                    srv_parts.push(format!("`server_name` IN ({ph})"));
+                    for sn in &server_names {
+                        base_binds.push(SqlBind::Str(sn.clone()));
+                    }
+                }
+                base_where.push_str(&format!(" AND ({})", srv_parts.join(" OR ")));
+            } else if !server_id.is_empty() && !server_id.eq_ignore_ascii_case("all") {
+                if !server_name.is_empty() {
+                    base_where.push_str(" AND (`server_id` = ? OR `server_name` = ?)");
+                    base_binds.push(SqlBind::Str(server_id.clone()));
+                    base_binds.push(SqlBind::Str(server_name.clone()));
+                } else {
+                    base_where.push_str(" AND `server_id` = ?");
+                    base_binds.push(SqlBind::Str(server_id.clone()));
+                }
+            }
+
             if !channel.is_empty() && !channel.eq_ignore_ascii_case("all") {
-                sql.push_str(" AND LOWER(`channel`) = LOWER(?)");
+                if channel.eq_ignore_ascii_case("players_only") {
+                    base_where.push_str(" AND LOWER(`channel`) NOT IN ('system', 'auto_message', 'admin_team', 'admin_dm')");
+                } else {
+                    base_where.push_str(" AND LOWER(`channel`) = LOWER(?)");
+                    base_binds.push(SqlBind::Str(channel.clone()));
+                }
             } else if exclude_admin {
-                sql.push_str(" AND `channel` NOT IN ('admin_team', 'admin_dm')");
+                base_where.push_str(" AND LOWER(`channel`) NOT IN ('admin_team', 'admin_dm')");
             }
+
+            if !exclude_channels.is_empty() {
+                let ph = vec!["?"; exclude_channels.len()].join(",");
+                base_where.push_str(&format!(" AND LOWER(`channel`) NOT IN ({ph})"));
+                for ec in &exclude_channels {
+                    base_binds.push(SqlBind::Str(ec.clone()));
+                }
+            }
+
+            if !player_guid.is_empty() || !player_names.is_empty() {
+                let mut p_parts: Vec<String> = Vec::new();
+                if !player_guid.is_empty() {
+                    p_parts.push("LOWER(`sender_guid`) = LOWER(?)".to_string());
+                    base_binds.push(SqlBind::Str(player_guid.clone()));
+                }
+                if !player_names.is_empty() {
+                    let ph = vec!["?"; player_names.len()].join(",");
+                    p_parts.push(format!("`sender_name` IN ({ph})"));
+                    for pn in &player_names {
+                        base_binds.push(SqlBind::Str(pn.clone()));
+                    }
+                }
+                base_where.push_str(&format!(" AND ({})", p_parts.join(" OR ")));
+            }
+
             if !search.is_empty() {
-                sql.push_str(" AND (`message` LIKE ? OR `sender_name` LIKE ? OR `sender_guid` LIKE ?)");
+                let pattern = format!("%{search}%");
+                base_where.push_str(" AND (`message` LIKE ? OR `sender_name` LIKE ? OR `sender_guid` LIKE ?)");
+                base_binds.push(SqlBind::Str(pattern.clone()));
+                base_binds.push(SqlBind::Str(pattern.clone()));
+                base_binds.push(SqlBind::Str(pattern));
             }
-            sql.push_str(" ORDER BY `timestamp_ms` DESC LIMIT ?");
+
+            let (total_count, oldest_db_ts, newest_db_ts) = if include_bounds {
+                let bounds_sql = format!(
+                    "SELECT COUNT(*) AS cnt, MIN(`timestamp_ms`) AS min_ts, MAX(`timestamp_ms`) AS max_ts FROM `game_chat_logs`{base_where}"
+                );
+                let mut bq = sqlx::query(&bounds_sql);
+                for b in &base_binds {
+                    bq = match b {
+                        SqlBind::Str(s) => bq.bind(s),
+                        SqlBind::I64(n) => bq.bind(*n),
+                    };
+                }
+                match bq.fetch_one(&pool).await {
+                    Ok(row) => {
+                        let cnt: i64 = row.try_get("cnt").unwrap_or(0);
+                        let min_ts: Option<i64> = row.try_get("min_ts").ok().flatten();
+                        let max_ts: Option<i64> = row.try_get("max_ts").ok().flatten();
+                        (cnt, min_ts, max_ts)
+                    }
+                    Err(_) => (-1, None, None),
+                }
+            } else {
+                (-1, None, None)
+            };
+
+            let is_newer = direction == "newer" && !jump_to_oldest;
+            let mut sql = format!(
+                "SELECT `id`, `server_id`, `server_name`, `channel`, `sender_name`, `sender_guid`, `message`, `timestamp_ms`
+                 FROM `game_chat_logs`{base_where}"
+            );
+            let mut cursor_binds: Vec<SqlBind> = Vec::new();
+
+            if jump_to_oldest {
+                sql.push_str(" ORDER BY `timestamp_ms` ASC, `id` ASC LIMIT ?");
+            } else if is_newer {
+                if cursor_ts > 0 {
+                    if !cursor_id.is_empty() {
+                        sql.push_str(" AND (`timestamp_ms` > ? OR (`timestamp_ms` = ? AND `id` > ?))");
+                        cursor_binds.push(SqlBind::I64(cursor_ts));
+                        cursor_binds.push(SqlBind::I64(cursor_ts));
+                        cursor_binds.push(SqlBind::Str(cursor_id.clone()));
+                    } else {
+                        sql.push_str(" AND `timestamp_ms` > ?");
+                        cursor_binds.push(SqlBind::I64(cursor_ts));
+                    }
+                }
+                sql.push_str(" ORDER BY `timestamp_ms` ASC, `id` ASC LIMIT ?");
+            } else {
+                if cursor_ts > 0 {
+                    if !cursor_id.is_empty() {
+                        sql.push_str(" AND (`timestamp_ms` < ? OR (`timestamp_ms` = ? AND `id` < ?))");
+                        cursor_binds.push(SqlBind::I64(cursor_ts));
+                        cursor_binds.push(SqlBind::I64(cursor_ts));
+                        cursor_binds.push(SqlBind::Str(cursor_id.clone()));
+                    } else {
+                        sql.push_str(" AND `timestamp_ms` < ?");
+                        cursor_binds.push(SqlBind::I64(cursor_ts));
+                    }
+                }
+                sql.push_str(" ORDER BY `timestamp_ms` DESC, `id` DESC LIMIT ?");
+            }
 
             let mut q = sqlx::query(&sql);
-            if cursor_ts > 0 {
-                q = q.bind(cursor_ts);
+            for b in &base_binds {
+                q = match b {
+                    SqlBind::Str(s) => q.bind(s),
+                    SqlBind::I64(n) => q.bind(*n),
+                };
             }
-            if !server_id.is_empty() && server_id != "all" {
-                q = q.bind(&server_id);
-            }
-            if !channel.is_empty() && !channel.eq_ignore_ascii_case("all") {
-                q = q.bind(&channel);
-            }
-            let pattern = format!("%{search}%");
-            if !search.is_empty() {
-                q = q.bind(&pattern).bind(&pattern).bind(&pattern);
+            for b in &cursor_binds {
+                q = match b {
+                    SqlBind::Str(s) => q.bind(s),
+                    SqlBind::I64(n) => q.bind(*n),
+                };
             }
             q = q.bind(page_size + 1);
 
             q.fetch_all(&pool)
                 .await
                 .map(|rows| {
-                    let has_more = rows.len() as i64 > page_size;
-                    let items: Vec<Value> = rows
+                    let has_more_in_dir = rows.len() as i64 > page_size;
+                    let mut items: Vec<Value> = rows
                         .into_iter()
                         .take(page_size as usize)
                         .map(|r| {
@@ -1403,17 +1629,50 @@ pub async fn mutate_mariadb(
                             })
                         })
                         .collect();
-                    let next_cursor = items
-                        .last()
-                        .and_then(|m| m.get("timestampMs").and_then(|v| v.as_i64()))
-                        .unwrap_or(0);
+
+                    if jump_to_oldest || is_newer {
+                        items.reverse();
+                    }
+
+                    let newest_item = items.first();
+                    let oldest_item = items.last();
+
+                    let next_cursor = oldest_item
+                        .and_then(|m| m.get("timestampMs").and_then(|v| v.as_i64()));
+                    let next_cursor_id = oldest_item
+                        .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+                        .map(|s| s.to_string());
+                    let prev_cursor = newest_item
+                        .and_then(|m| m.get("timestampMs").and_then(|v| v.as_i64()));
+                    let prev_cursor_id = newest_item
+                        .and_then(|m| m.get("id").and_then(|v| v.as_str()))
+                        .map(|s| s.to_string());
+
+                    let (has_more_older, has_more_newer, is_first_reached, is_newest_reached) =
+                        if jump_to_oldest {
+                            (false, has_more_in_dir, true, !has_more_in_dir)
+                        } else if is_newer {
+                            (cursor_ts > 0, has_more_in_dir, cursor_ts == 0, !has_more_in_dir)
+                        } else {
+                            (has_more_in_dir, cursor_ts > 0, !has_more_in_dir, cursor_ts == 0)
+                        };
+
                     json!({
                         "success": true,
                         "items": items,
                         "chatLogs": items,
-                        "hasMore": has_more,
-                        "hasMoreOlder": has_more,
+                        "hasMore": has_more_older,
+                        "hasMoreOlder": has_more_older,
+                        "hasMoreNewer": has_more_newer,
+                        "isFirstMessageReached": is_first_reached,
+                        "isNewestReached": is_newest_reached,
                         "nextCursor": next_cursor,
+                        "nextCursorId": next_cursor_id,
+                        "prevCursor": prev_cursor,
+                        "prevCursorId": prev_cursor_id,
+                        "oldestDbTimestamp": oldest_db_ts,
+                        "newestDbTimestamp": newest_db_ts,
+                        "totalCount": total_count,
                     })
                 })
                 .map_err(|e| e.to_string())
@@ -1540,20 +1799,28 @@ pub async fn mutate_mariadb(
                 if s.is_empty() { format!("task-{}", Utc::now().timestamp_millis()) } else { s }
             };
             let enabled = if payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) { 1i8 } else { 0i8 };
+            let schedule_mode = payload
+                .get("scheduleMode")
+                .or_else(|| payload.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("interval");
+            let meta_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
             sqlx::query(
                 "INSERT INTO `scheduled_rcon_tasks`
-                 (`id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`, `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `created_by`)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 (`id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`, `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `created_by`, `schedule_meta_json`)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON DUPLICATE KEY UPDATE
                    `server_id` = VALUES(`server_id`),
                    `server_name` = VALUES(`server_name`),
                    `type` = VALUES(`type`),
                    `title` = VALUES(`title`),
                    `content` = VALUES(`content`),
+                   `channel` = VALUES(`channel`),
                    `schedule_mode` = VALUES(`schedule_mode`),
                    `interval_minutes` = VALUES(`interval_minutes`),
                    `exact_time` = VALUES(`exact_time`),
-                   `enabled` = VALUES(`enabled`)",
+                   `enabled` = VALUES(`enabled`),
+                   `schedule_meta_json` = VALUES(`schedule_meta_json`)",
             )
             .bind(&id)
             .bind(payload.get("serverId").and_then(|v| v.as_str()).unwrap_or("all"))
@@ -1562,11 +1829,12 @@ pub async fn mutate_mariadb(
             .bind(str_field("title"))
             .bind(str_field("content"))
             .bind(payload.get("channel").and_then(|v| v.as_str()).unwrap_or("global"))
-            .bind(payload.get("mode").and_then(|v| v.as_str()).unwrap_or("interval"))
+            .bind(schedule_mode)
             .bind(payload.get("intervalMinutes").and_then(|v| v.as_i64()).map(|n| n as i32))
             .bind(payload.get("exactTime").and_then(|v| v.as_str()))
             .bind(enabled)
             .bind(&viewer.nickname)
+            .bind(&meta_json)
             .execute(&pool)
             .await
             .map(|_| json!({ "success": true, "id": id }))
