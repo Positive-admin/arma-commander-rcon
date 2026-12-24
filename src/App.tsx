@@ -9234,9 +9234,15 @@ export default function App() {
     updatesDir?: string;
     clientVersion?: string;
     serverVersion?: string;
+    androidVersion?: string;
+    clientReady?: boolean;
+    serverReady?: boolean;
+    androidReady?: boolean;
+    readyForClient?: boolean;
+    readyForServer?: boolean;
     readyForClientDelta?: boolean;
     readyForServerDelta?: boolean;
-    files?: Array<{ name: string; size: number; updatedAt: string }>;
+    files?: Array<{ name: string; size: number; updatedAt?: string; modifiedAt?: string }>;
   } | null>(null);
   const [isLoadingServerUpdatesStatus, setIsLoadingServerUpdatesStatus] = useState(false);
   const [isUploadingUpdateAsset, setIsUploadingUpdateAsset] = useState(false);
@@ -9295,7 +9301,7 @@ export default function App() {
           setServerUpdatesStatus(data);
           okCount += 1;
         }
-        showToast(`✅ Загружено файлов обновления на сервер: ${okCount}. Клиенты готовы к дельта-обновлению без VPN!`);
+        showToast(`✅ Загружено файлов обновления на сервер: ${okCount}. Клиенты готовы к автообновлению без VPN!`);
       } catch (err: any) {
         showToast(`❌ ${err?.message || 'Ошибка загрузки файлов обновления'}`);
       } finally {
@@ -26472,11 +26478,11 @@ export default function App() {
                                 >
                                   {isUploadingUpdateAsset
                                     ? updateUploadStatusText || 'Загрузка...'
-                                    : '⬆️ Загрузить файлы релиза (.exe / .blockmap / .yml)'}
+                                    : '⬆️ Загрузить файлы релиза (.exe / .apk / .yml)'}
                                   <input
                                     type="file"
                                     multiple
-                                    accept=".exe,.blockmap,.yml"
+                                    accept=".exe,.apk,.yml,.msi"
                                     className="hidden"
                                     onChange={(e) => {
                                       void handleUploadUpdateAssets(e.target.files);
@@ -26505,15 +26511,25 @@ export default function App() {
                             <div className="flex flex-wrap items-center gap-2 text-[11px]">
                               <span
                                 className={`px-2 py-0.5 rounded-md font-bold ${
-                                  serverUpdatesStatus?.readyForClientDelta
+                                  (serverUpdatesStatus?.clientReady || serverUpdatesStatus?.readyForClient || serverUpdatesStatus?.readyForClientDelta)
                                     ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                                     : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                                 }`}
                               >
-                                {serverUpdatesStatus?.readyForClientDelta
-                                  ? `✅ Клиент v${serverUpdatesStatus.clientVersion} готов к дельта-обновлению (.blockmap)`
-                                  : '⚠️ Загрузите Arma-Commander-Setup-<версия>.exe и .exe.blockmap (latest.yml создастся сам)'}
+                                {(serverUpdatesStatus?.clientReady || serverUpdatesStatus?.readyForClient || serverUpdatesStatus?.readyForClientDelta)
+                                  ? `✅ Клиент v${serverUpdatesStatus?.clientVersion || ''} готов к автообновлению (latest.yml формируется автоматически)`
+                                  : '⚠️ Загрузите Arma-Commander-Setup-<версия>.exe (latest.yml создастся сам, .blockmap в Tauri 2 больше не нужен)'}
                               </span>
+                              {(serverUpdatesStatus?.serverReady || serverUpdatesStatus?.readyForServer) && (
+                                <span className="px-2 py-0.5 rounded-md font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                                  ✅ Сервер v{serverUpdatesStatus?.serverVersion || ''}
+                                </span>
+                              )}
+                              {serverUpdatesStatus?.androidReady && (
+                                <span className="px-2 py-0.5 rounded-md font-bold bg-violet-500/15 text-violet-300 border border-violet-500/30">
+                                  📱 Android v{serverUpdatesStatus?.androidVersion || ''}
+                                </span>
+                              )}
                             </div>
 
                             {Array.isArray(serverUpdatesStatus?.files) && serverUpdatesStatus.files.length > 0 && (

@@ -58,6 +58,7 @@ fn extract_semver_from_filename(name: &str) -> Option<String> {
         let cleaned = seg
             .trim_end_matches(".exe")
             .trim_end_matches(".msi")
+            .trim_end_matches(".apk")
             .trim_end_matches(".blockmap");
         let nums: Vec<&str> = cleaned.split('.').collect();
         if nums.len() == 3
@@ -117,8 +118,10 @@ fn collect_status_json(dir: &Path) -> serde_json::Value {
     let mut has_client_blockmap = false;
     let mut has_server_installer = false;
     let mut has_server_blockmap = false;
+    let mut has_android_apk = false;
     let mut client_version = String::new();
     let mut server_version = String::new();
+    let mut android_version = String::new();
 
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
@@ -142,6 +145,11 @@ fn collect_status_json(dir: &Path) -> serde_json::Value {
                         if let Some(v) = extract_semver_from_filename(&name) {
                             client_version = v;
                         }
+                    }
+                } else if lower.ends_with(".apk") {
+                    has_android_apk = true;
+                    if let Some(v) = extract_semver_from_filename(&name) {
+                        android_version = v;
                     }
                 } else if lower.ends_with(".blockmap") {
                     if lower.contains("server") {
@@ -167,14 +175,21 @@ fn collect_status_json(dir: &Path) -> serde_json::Value {
 
     json!({
         "success": true,
+        "updatesDir": dir.to_string_lossy().to_string(),
         "files": files,
-        "ready": has_client_installer || has_server_installer,
+        "ready": has_client_installer || has_server_installer || has_android_apk,
         "clientReady": has_client_installer,
+        "readyForClient": has_client_installer,
+        "readyForClientDelta": has_client_installer,
         "clientDeltaReady": has_client_installer && has_client_blockmap,
         "clientVersion": client_version,
         "serverReady": has_server_installer,
+        "readyForServer": has_server_installer,
+        "readyForServerDelta": has_server_installer,
         "serverDeltaReady": has_server_installer && has_server_blockmap,
         "serverVersion": server_version,
+        "androidReady": has_android_apk,
+        "androidVersion": android_version,
     })
 }
 
