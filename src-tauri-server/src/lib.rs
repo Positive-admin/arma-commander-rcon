@@ -44,21 +44,44 @@ fn spawn_embedded_server(
     data_dir: PathBuf,
     bind_error: Arc<Mutex<String>>,
 ) -> watch::Sender<bool> {
-    let (tx, rx) = watch::channel(false);
+    let (tx, mut rx) = watch::channel(false);
     let updates_dir = data_dir.join("updates-storage");
-    let opts = ServerLaunchOptions {
-        port,
-        data_dir,
-        updates_dir,
-    };
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = run_server_with_shutdown(opts, rx).await {
-            if let Ok(mut g) = bind_error.lock() {
-                // If port is already bound by our own Windows Service, treat gracefully
-                if err.contains("10048") || err.to_ascii_lowercase().contains("in use") {
+        loop {
+            if *rx.borrow() {
+                break;
+            }
+            // If Windows Service took over the port, wait cleanly without exiting the supervisor
+            let svc = winservice::query_windows_service_status();
+            if svc.running {
+                if let Ok(mut g) = bind_error.lock() {
                     *g = String::new();
-                } else {
-                    *g = err;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => continue,
+                    _ = rx.changed() => break,
+                }
+            }
+            let opts = ServerLaunchOptions {
+                port,
+                data_dir: data_dir.clone(),
+                updates_dir: updates_dir.clone(),
+            };
+            match run_server_with_shutdown(opts, rx.clone()).await {
+                Ok(()) => break,
+                Err(err) => {
+                    if let Ok(mut g) = bind_error.lock() {
+                        if err.contains("10048") || err.to_ascii_lowercase().contains("in use") {
+                            *g = String::new();
+                        } else {
+                            *g = err;
+                        }
+                    }
+                    // Retry binding every 4 seconds (e.g. if an old server process was closing on port 3000)
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(4)) => continue,
+                        _ = rx.changed() => break,
+                    }
                 }
             }
         }

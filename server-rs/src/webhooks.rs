@@ -346,8 +346,22 @@ async fn send_webhook_payload(
                         .pointer("/error/error_msg")
                         .and_then(|v| v.as_str())
                         .unwrap_or("VK API error");
-                    warn!("VK messages.send error: {msg}");
-                    vk_chat_res = Some(format!("VK: {msg}"));
+                    let code = body
+                        .pointer("/error/error_code")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    warn!("VK messages.send error ({code}): {msg}");
+                    let friendly = if msg.to_ascii_lowercase().contains("chat was disabled")
+                        || code == 945
+                        || code == 917
+                    {
+                        format!(
+                            "VK ({code}): {msg} — проверьте Peer ID (нажмите «Найти беседы ВК») и убедитесь, что в группе ВК включены «Сообщения сообщества → Возможности ботов → Разрешить добавлять в беседы», а бот добавлен в беседу админов с правами администратора."
+                        )
+                    } else {
+                        format!("VK ({code}): {msg}")
+                    };
+                    vk_chat_res = Some(friendly);
                 } else {
                     vk_chat_res = Some("OK".to_string());
                 }
@@ -515,6 +529,107 @@ pub async fn test_webhooks_handler(
         }
     }))
     .into_response()
+}
+
+pub async fn list_vk_chats_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let admin = match require_admin(&state, &headers, None).await {
+        Ok(a) => a,
+        Err((c, m)) => return (c, Json(json!({ "success": false, "error": m }))).into_response(),
+    };
+    if !admin.is_master_or_senior() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "success": false, "error": "Только для Мастер-Администратора" })),
+        )
+            .into_response();
+    }
+    let token = body
+        .get("vkGroupToken")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::new());
+    let token = if token.is_empty() {
+        state.webhook_config.read().await.vk_group_token.trim().to_string()
+    } else {
+        token
+    };
+    if token.is_empty() {
+        return Json(json!({ "success": false, "error": "Сначала вставьте токен сообщества ВК" }))
+            .into_response();
+    }
+
+    let form_params = [
+        ("count", "20".to_string()),
+        ("filter", "all".to_string()),
+        ("access_token", token),
+        ("v", "5.199".to_string()),
+    ];
+    match state
+        .http_client
+        .post("https://api.vk.com/method/messages.getConversations")
+        .form(&form_params)
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            if let Some(err) = val.get("error") {
+                let msg = err
+                    .get("error_msg")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("VK API error");
+                let code = err.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                return Json(json!({
+                    "success": false,
+                    "error": format!("VK ({code}): {msg}")
+                }))
+                .into_response();
+            }
+            let items = val
+                .pointer("/response/items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let chats: Vec<Value> = items
+                .iter()
+                .filter_map(|it| {
+                    let conv = it.get("conversation")?;
+                    let peer = conv.get("peer")?;
+                    let peer_id = peer.get("id")?.as_i64()?;
+                    let peer_type = peer.get("type").and_then(|v| v.as_str()).unwrap_or("user");
+                    let title = conv
+                        .pointer("/chat_settings/title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| {
+                            if peer_type == "chat" {
+                                format!("Беседа #{peer_id}")
+                            } else {
+                                format!("Диалог #{peer_id}")
+                            }
+                        });
+                    let can_write = conv
+                        .pointer("/can_write/allowed")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    Some(json!({
+                        "peerId": peer_id.to_string(),
+                        "type": peer_type,
+                        "title": title,
+                        "canWrite": can_write,
+                    }))
+                })
+                .collect();
+            Json(json!({ "success": true, "chats": chats })).into_response()
+        }
+        Err(e) => Json(json!({ "success": false, "error": format!("Ошибка сети VK: {e}") }))
+            .into_response(),
+    }
 }
 
 pub async fn get_quick_templates_handler(

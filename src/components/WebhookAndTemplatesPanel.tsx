@@ -17,8 +17,10 @@ import {
   fetchWebhookConfig,
   saveWebhookConfig,
   testWebhookConfig,
+  fetchVkChats,
   saveTeamQuickTemplates,
   type WebhookConfig,
+  type VkChatCandidate,
   type TeamQuickTemplates,
   type QuickTemplateItem,
 } from '../services/teamTemplatesService';
@@ -35,6 +37,8 @@ export const WebhookAndTemplatesPanel: React.FC<{
   const [savingWebhook, setSavingWebhook] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [vkChats, setVkChats] = useState<VkChatCandidate[]>([]);
+  const [loadingVkChats, setLoadingVkChats] = useState(false);
 
   const [newTplCategory, setNewTplCategory] = useState<'banReasons' | 'kickReasons' | 'chatReplies'>('banReasons');
   const [newTplLabel, setNewTplLabel] = useState('');
@@ -257,18 +261,72 @@ export const WebhookAndTemplatesPanel: React.FC<{
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[11px] font-bold text-slate-300">
-                      ID беседы админов ВК (Peer ID, напр. 2000000001)
-                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-bold text-slate-300">
+                        ID беседы админов ВК (Peer ID)
+                      </label>
+                      <button
+                        type="button"
+                        disabled={loadingVkChats}
+                        onClick={async () => {
+                          setLoadingVkChats(true);
+                          setTestResult(null);
+                          try {
+                            const r = await fetchVkChats(webhookCfg.vkGroupToken);
+                            if (r.success) {
+                              setVkChats(r.chats);
+                              if (r.chats.length === 0) {
+                                setTestResult(
+                                  'Бот ВК не видит ни одной беседы. Добавьте сообщество в беседу админов ВК и выдайте ему права администратора беседы (или напишите боту в ЛС).'
+                                );
+                              } else {
+                                onShowToast(`Найдено бесед/диалогов ВК: ${r.chats.length}`);
+                              }
+                            } else {
+                              setTestResult(r.error || 'Не удалось получить список бесед ВК');
+                            }
+                          } finally {
+                            setLoadingVkChats(false);
+                          }
+                        }}
+                        className="px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-[10px] font-bold text-sky-200 cursor-pointer disabled:opacity-50"
+                      >
+                        {loadingVkChats ? 'Поиск...' : '🔍 Найти беседы ВК'}
+                      </button>
+                    </div>
                     <input
                       type="text"
                       value={webhookCfg.vkPeerId}
                       onChange={(e) => setWebhookCfg((p) => ({ ...p, vkPeerId: e.target.value }))}
-                      placeholder="2000000001 (или ID пользователя)"
+                      placeholder="2000000001 (или выберите кнопкой выше)"
                       className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-sky-400"
                     />
                   </div>
                 </div>
+                {vkChats.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {vkChats.map((c) => (
+                      <button
+                        key={c.peerId}
+                        type="button"
+                        onClick={() => {
+                          setWebhookCfg((p) => ({ ...p, vkPeerId: c.peerId, enabled: true }));
+                          onShowToast(`Выбрана беседа ВК: ${c.title} (${c.peerId})`);
+                        }}
+                        className={`px-2.5 py-1 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                          webhookCfg.vkPeerId === c.peerId
+                            ? 'bg-sky-500 text-slate-950 border-sky-300'
+                            : c.canWrite
+                            ? 'bg-slate-900 border-sky-500/35 text-sky-200 hover:bg-sky-500/20'
+                            : 'bg-slate-900 border-rose-500/35 text-rose-300 opacity-70'
+                        }`}
+                        title={c.canWrite ? 'Бот может писать сюда' : 'Запись в эту беседу запрещена'}
+                      >
+                        {c.type === 'chat' ? '💬' : '👤'} {c.title} ({c.peerId}){c.canWrite ? '' : ' 🔒'}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {webhookCfg.vkWallPostEnabled && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1 border-t border-slate-800">
                     <input

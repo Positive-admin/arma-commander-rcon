@@ -173,6 +173,33 @@ export async function testWebhookConfig(
   }
 }
 
+export interface VkChatCandidate {
+  peerId: string;
+  type: string;
+  title: string;
+  canWrite: boolean;
+}
+
+export async function fetchVkChats(
+  vkGroupToken: string
+): Promise<{ success: boolean; chats: VkChatCandidate[]; error?: string }> {
+  try {
+    const resp = await fetch(buildClientServerApiUrl('/api/webhooks/vk-chats'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getActiveAdminAuthHeaders() },
+      body: JSON.stringify({ vkGroupToken }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    return {
+      success: Boolean(data?.success),
+      chats: Array.isArray(data?.chats) ? data.chats : [],
+      error: data?.error,
+    };
+  } catch (e: any) {
+    return { success: false, chats: [], error: e?.message || 'Ошибка сети' };
+  }
+}
+
 /**
  * Fires a native system/Android notification + haptic vibration when permitted.
  */

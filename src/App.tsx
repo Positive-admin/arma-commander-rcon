@@ -5040,9 +5040,9 @@ export default function App() {
         if (cfg.upnp) setUpnpLiveStatus(cfg.upnp);
         if (currentUser?.role === 'master' || currentUser?.role === 'senior') {
           setMasterServerConfig(cfg);
-          if (!isServerRuntimeDraftDirtyRef.current) {
+          if (!isServerRuntimeDraftDirtyRef.current && cfg.runtime) {
             setServerRuntimeDraft({ ...cfg.runtime });
-            setAdditionalUpnpPortsInput((cfg.runtime.upnpAdditionalPorts || []).join(', '));
+            setAdditionalUpnpPortsInput((cfg.runtime?.upnpAdditionalPorts || []).join(', '));
           }
         }
       }
@@ -5779,14 +5779,18 @@ export default function App() {
         fetchServersFromServer(true).catch(() => {});
         syncWithMariaDB({ forcePushLocal: false }).catch(() => {});
         showToast(`Автоматическое переподключение: ${res.account.nickname}`);
-      } else if (res.challengeRequired) {
+      } else if (
+        res.challengeRequired ||
+        /недействительн|устарел|отклон|401|403|unauthorized|заблокир/i.test(String(res.error || ''))
+      ) {
         clearRememberedAdminSession();
         setRememberedServerSession(null);
         setLoginInput(savedSession.login);
         setPasswordInput('');
         setAutoReconnectCountdown(null);
+        autoReconnectCancelledRef.current = true;
         setSecurityChallengeNotice(
-          res.error || 'Сервер отклонил автоматический вход. Подтвердите логин и пароль.'
+          res.error || 'Сохранённая сессия устарела. Подтвердите логин и пароль.'
         );
       } else {
         setAuthError(res.error || 'Управляющий сервер пока недоступен');
@@ -15115,8 +15119,10 @@ export default function App() {
         setMasterServerConfig(cfg);
         if (force || !isServerRuntimeDraftDirtyRef.current) {
           isServerRuntimeDraftDirtyRef.current = false;
-          setServerRuntimeDraft({ ...cfg.runtime });
-          setAdditionalUpnpPortsInput((cfg.runtime.upnpAdditionalPorts || []).join(', '));
+          if (cfg.runtime) {
+            setServerRuntimeDraft({ ...cfg.runtime });
+            setAdditionalUpnpPortsInput((cfg.runtime?.upnpAdditionalPorts || []).join(', '));
+          }
           setServerSqlDraft({
             host: cfg.sql?.host || '',
             port: Number(cfg.sql?.port) || 3306,
@@ -15295,18 +15301,24 @@ export default function App() {
 
       if (res && res.success) {
         isServerRuntimeDraftDirtyRef.current = false;
-        setMasterServerConfig(res);
-        setServerRuntimeDraft({ ...res.runtime });
-        setAdditionalUpnpPortsInput((res.runtime.upnpAdditionalPorts || []).join(', '));
+        const safeRuntime = res.runtime || runtimePayload;
+        setMasterServerConfig({ ...res, runtime: safeRuntime });
+        setServerRuntimeDraft({ ...safeRuntime });
+        setAdditionalUpnpPortsInput((safeRuntime?.upnpAdditionalPorts || []).join(', '));
         if (res.upnp) setUpnpLiveStatus(res.upnp);
         if (serverSqlDraft) {
           setServerSqlDraft(prev => (prev ? { ...prev, password: '' } : prev));
         }
-        showToast(
-          res.restartRequiredForPort
-            ? `✅ Конфигурация Сервера сохранена! Для смены порта прослушивания (${res.runtime.listenPort}) перезапустите серверное приложение.`
-            : '✅ Полная конфигурация Сервера сохранена и применена на сервере (Приоритет 5)!'
-        );
+        const mysqlErrMsg = (res as any).mysqlError;
+        if (mysqlErrMsg) {
+          showToast(`⚠️ Настройки сохранены, но MySQL вернул ошибку: ${mysqlErrMsg}`);
+        } else {
+          showToast(
+            res.restartRequiredForPort
+              ? `✅ Конфигурация Сервера сохранена! Для смены порта прослушивания (${safeRuntime.listenPort}) перезапустите серверное приложение.`
+              : '✅ Полная конфигурация Сервера сохранена и применена на сервере (Приоритет 5)!'
+          );
+        }
       } else {
         showToast(`Ошибка сохранения конфигурации сервера: ${res?.error || 'неизвестная ошибка'}`);
       }
@@ -25921,7 +25933,7 @@ export default function App() {
                         value={mysqlConfig.user}
                         onChange={e => {
                           isMysqlDraftDirtyRef.current = true;
-                          setMysqlConfig({ ...mysqlConfig, user: e.target.value });
+                          setMysqlConfig({ ...mysqlConfig, user: e.target.value, encryptedUser: undefined });
                         }}
                         placeholder="Сохранён на сервере (оставьте пустым)"
                         className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono focus:border-amber-500"
@@ -25934,7 +25946,7 @@ export default function App() {
                         value={mysqlConfig.password || ''}
                         onChange={e => {
                           isMysqlDraftDirtyRef.current = true;
-                          setMysqlConfig({ ...mysqlConfig, password: e.target.value });
+                          setMysqlConfig({ ...mysqlConfig, password: e.target.value, encryptedPassword: undefined });
                         }}
                         placeholder="Сохранён на сервере (оставьте пустым)"
                         className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono focus:border-amber-500"

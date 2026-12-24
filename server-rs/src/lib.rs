@@ -166,13 +166,15 @@ async fn get_server_config_handler(State(state): State<AppState>, headers: Heade
         "success": true,
         "runtime": {
             "port": state.listening_port,
+            "listenPort": state.listening_port,
             "engine": "rust-native-v2",
+            "upnpAdditionalPorts": [],
         },
         "sql": {
             "host": cfg.host,
             "port": cfg.port,
             "database": cfg.database,
-            "user": "",
+            "user": cfg.user,
             "hasUser": !cfg.user.is_empty(),
             "hasPassword": !cfg.password.is_empty(),
             "allowLocalOfflineMode": cfg.allow_local_offline_mode,
@@ -282,10 +284,48 @@ async fn update_server_config_handler(
         )
         .await;
 
+    let upnp = state.upnp_state.read().await.clone();
+    let sessions = state.live_sessions.read().await.len();
+    let extra_ports = body
+        .pointer("/runtime/upnpAdditionalPorts")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
     Json(json!({
         "success": true,
         "mysqlConnected": mysql_connected,
-        "mysqlError": mysql_err
+        "mysqlError": mysql_err,
+        "runtime": {
+            "port": state.listening_port,
+            "listenPort": state.listening_port,
+            "engine": "rust-native-v2",
+            "upnpAdditionalPorts": extra_ports,
+        },
+        "sql": {
+            "host": cfg.host,
+            "port": cfg.port,
+            "database": cfg.database,
+            "user": cfg.user,
+            "hasUser": !cfg.user.is_empty(),
+            "hasPassword": !cfg.password.is_empty(),
+            "allowLocalOfflineMode": cfg.allow_local_offline_mode,
+            "forceLocalOfflineMode": cfg.force_local_offline_mode,
+            "updateSourceType": cfg.update_source_type,
+            "githubReleaseUrl": cfg.github_release_url,
+            "updateServerUrl": cfg.update_server_url,
+            "backupDatabases": [],
+        },
+        "upnp": upnp,
+        "metrics": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "platform": std::env::consts::OS,
+            "uptimeSec": (Utc::now() - state.started_at).num_seconds(),
+            "listeningPort": state.listening_port,
+            "localIp": upnp.local_ip,
+            "externalIp": upnp.external_ip,
+            "activeSessions": sessions,
+        }
     }))
     .into_response()
 }
@@ -581,14 +621,25 @@ async fn auth_verify_session_handler(
 
     if let Some(rem) = body.get("rememberToken").and_then(|v| v.as_str()) {
         if !rem.is_empty() {
-            if let Some(acc) = state
+            let mut found_acc = state
                 .cached_admins
                 .read()
                 .await
                 .iter()
                 .find(|a| a.is_active && a.remember_token.as_deref() == Some(rem))
-                .cloned()
-            {
+                .cloned();
+            if found_acc.is_none() {
+                if let Some(pool) = state.db_pool.read().await.clone() {
+                    if let Ok(fresh) = load_admins_from_sql(&pool).await {
+                        found_acc = fresh
+                            .iter()
+                            .find(|a| a.is_active && a.remember_token.as_deref() == Some(rem))
+                            .cloned();
+                        *state.cached_admins.write().await = fresh;
+                    }
+                }
+            }
+            if let Some(acc) = found_acc {
                 let session_token = issue_session_token(&acc, &state.session_secret);
                 return Json(json!({
                     "success": true,
@@ -603,7 +654,11 @@ async fn auth_verify_session_handler(
 
     (
         StatusCode::UNAUTHORIZED,
-        Json(json!({ "success": false, "error": "Сессия недействительна" })),
+        Json(json!({
+            "success": false,
+            "challengeRequired": true,
+            "error": "Сессия недействительна или устарела — введите логин и пароль заново"
+        })),
     )
         .into_response()
 }
@@ -822,18 +877,28 @@ async fn save_personal_prefs_handler(
 // ============================================================================
 
 async fn mysql_test_handler(State(state): State<AppState>, Json(body): Json<Value>) -> Json<Value> {
+    let saved = state.sql_config.read().await.clone();
+    let sql_node = body.get("sql").unwrap_or(&body);
+    let req_host = sql_node.get("host").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let req_user = sql_node.get("user").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let req_pass = sql_node.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let req_db = sql_node.get("database").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+
     let cfg = SqlConnectionConfig {
-        host: body.get("host").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
-        port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(3306) as u16,
-        user: body.get("user").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
-        password: body.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        database: body
-            .get("database")
-            .and_then(|v| v.as_str())
-            .unwrap_or("arma_commander")
-            .trim()
-            .to_string(),
-        ..Default::default()
+        host: if req_host.is_empty() { saved.host.clone() } else { req_host },
+        port: sql_node
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .map(|p| p as u16)
+            .unwrap_or(if saved.port == 0 { 3306 } else { saved.port }),
+        user: if req_user.is_empty() { saved.user.clone() } else { req_user },
+        password: if req_pass.is_empty() { saved.password.clone() } else { req_pass },
+        database: if req_db.is_empty() {
+            if saved.database.is_empty() { "arma_commander".to_string() } else { saved.database.clone() }
+        } else {
+            req_db
+        },
+        ..saved
     };
     let started = std::time::Instant::now();
     match connect_mysql_pool(&cfg).await {
@@ -1654,6 +1719,7 @@ pub async fn run_server_with_shutdown(
             get(webhooks::get_webhooks_config_handler).post(webhooks::save_webhooks_config_handler),
         )
         .route("/api/webhooks/test", post(webhooks::test_webhooks_handler))
+        .route("/api/webhooks/vk-chats", post(webhooks::list_vk_chats_handler))
         .route(
             "/api/team/quick-templates",
             get(webhooks::get_quick_templates_handler).post(webhooks::save_quick_templates_handler),

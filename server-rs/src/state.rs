@@ -273,10 +273,19 @@ pub struct AppState {
 
 impl AppState {
     pub fn load_persisted_sql_config(data_dir: &PathBuf) -> SqlConnectionConfig {
-        let path = data_dir.join("server-sql-config.json");
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<SqlConnectionConfig>(&raw) {
-                return cfg;
+        let mut candidates = vec![data_dir.join("server-sql-config.json")];
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                candidates.push(exe_dir.join("server-sql-config.json"));
+            }
+        }
+        for path in candidates {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(cfg) = serde_json::from_str::<SqlConnectionConfig>(&raw) {
+                    if !cfg.host.trim().is_empty() || !cfg.user.trim().is_empty() {
+                        return cfg;
+                    }
+                }
             }
         }
         SqlConnectionConfig::default()

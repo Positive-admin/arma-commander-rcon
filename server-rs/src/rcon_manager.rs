@@ -53,11 +53,25 @@ pub async fn ensure_persistent_session(
         }
     }
 
-    let addr: SocketAddr = format!("{}:{}", srv.ip.trim(), srv.rcon_port).parse().ok()?;
-    let (session, mut rx) = match PersistentBattlEyeSession::connect(addr, &srv.rcon_password, 3500).await {
-        Ok(pair) => pair,
-        Err(_) => return None,
-    };
+    let mut candidate_ports = vec![srv.rcon_port];
+    if srv.port > 0 && srv.port != srv.rcon_port {
+        candidate_ports.push(srv.port);
+    }
+    let mut connected_pair = None;
+    for rport in candidate_ports {
+        if let Ok(addr) = format!("{}:{}", srv.ip.trim(), rport).parse::<SocketAddr>() {
+            match PersistentBattlEyeSession::connect(addr, &srv.rcon_password, 3500).await {
+                Ok(pair) => {
+                    connected_pair = Some(pair);
+                    break;
+                }
+                Err(e) => {
+                    warn!("BattlEye RCON connect failed for [{}] ({addr}): {e}", srv.name);
+                }
+            }
+        }
+    }
+    let (session, mut rx) = connected_pair?;
 
     let session_arc = Arc::new(session);
     state
@@ -462,7 +476,7 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
         if let Ok(addr) = format!("{}:{}", srv.ip.trim(), candidate_port).parse::<SocketAddr>() {
             if let Ok(info_res) = query_a2s_info(addr, 2200).await {
                 latency_ms = info_res.ping_ms;
-                if is_reforger {
+                if is_reforger || info_res.players > 0 {
                     if let Ok(pl) = query_a2s_players(addr, 2200).await {
                         a2s_players = pl;
                     }
@@ -513,7 +527,8 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                         "id": p.slot_id,
                         "slotId": p.slot_id,
                         "name": p.name,
-                        "ip": p.ip,
+                        "ip": p.ip.clone(),
+                        "ipAddress": p.ip,
                         "ping": p.ping,
                         "guid": p.guid,
                         "verified": p.verified,
@@ -558,13 +573,15 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
         }
     }
 
-    if is_reforger && players_json.is_empty() && !a2s_players.is_empty() {
+    // Fallback to Steam A2S_PLAYER list if BattlEye RCON did not return players (Reforger or temporary RCON error)
+    if players_json.is_empty() && !a2s_players.is_empty() && (!rcon_authenticated || is_reforger) {
         for p in &a2s_players {
             players_json.push(json!({
                 "id": p.index,
                 "slotId": p.index,
                 "name": p.name,
                 "ip": "",
+                "ipAddress": "",
                 "ping": 0,
                 "guid": "",
                 "verified": false,
@@ -711,6 +728,7 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
     json!({
         "success": is_online,
         "rconAuthenticated": rcon_authenticated,
+        "isAuthoritativePlayers": rcon_authenticated,
         "a2sSuccess": a2s_info.is_some(),
         "rconError": rcon_error,
         "serverId": srv.id,

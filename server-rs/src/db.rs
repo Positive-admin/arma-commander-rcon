@@ -497,6 +497,53 @@ pub async fn upsert_live_player_dossier(
     Ok(())
 }
 
+/// Decodes legacy `ENCv2:` / `ENCv1:` vault-obfuscated strings stored by v1.0.x clients,
+/// leaving plaintext strings untouched.
+pub fn unwrap_legacy_vault(raw: &str) -> String {
+    use base64::Engine;
+    let mut cur = raw.trim().to_string();
+    let key_bytes = b"ARMA_COMMANDER_AES256_VAULT_KEY_V1";
+    let salt_bytes = b"ArmaCommander_Vault_v1_Salt";
+    for _ in 0..3 {
+        if let Some(payload) = cur.strip_prefix("ENCv2:") {
+            let norm = payload.trim().replace('-', "+").replace('_', "/");
+            let pad = (4 - (norm.len() % 4)) % 4;
+            let padded = format!("{norm}{}", "=".repeat(pad));
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&padded) {
+                let mut out = Vec::with_capacity(bytes.len());
+                for (i, b) in bytes.iter().enumerate() {
+                    let k = key_bytes[(i * 11 + 19) % key_bytes.len()];
+                    let s = salt_bytes[(i * 7 + 5) % salt_bytes.len()];
+                    let mask = k ^ s ^ (((i * 37 + 23) & 0xff) as u8);
+                    out.push(b ^ mask);
+                }
+                if let Ok(decoded) = String::from_utf8(out) {
+                    cur = decoded;
+                    continue;
+                }
+            }
+        } else if let Some(payload) = cur.strip_prefix("ENCv1:") {
+            let norm = payload.trim().replace('-', "+").replace('_', "/");
+            let pad = (4 - (norm.len() % 4)) % 4;
+            let padded = format!("{norm}{}", "=".repeat(pad));
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&padded) {
+                let mut out = Vec::with_capacity(bytes.len());
+                for (i, b) in bytes.iter().enumerate() {
+                    let k = key_bytes[(i * 7 + 13) % key_bytes.len()];
+                    let mask = k ^ (((i * 31 + 17) & 0xff) as u8);
+                    out.push(b ^ mask);
+                }
+                if let Ok(decoded) = String::from_utf8(out) {
+                    cur = decoded;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    cur
+}
+
 pub async fn load_servers_from_sql(pool: &MySqlPool) -> Result<Vec<FullServerRecord>, String> {
     let rows = sqlx::query(
         "SELECT `id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`,
@@ -514,10 +561,15 @@ pub async fn load_servers_from_sql(pool: &MySqlPool) -> Result<Vec<FullServerRec
         out.push(FullServerRecord {
             id: r.try_get("id").unwrap_or_default(),
             name: r.try_get("name").unwrap_or_default(),
-            ip: r.try_get("ip").unwrap_or_default(),
+            ip: unwrap_legacy_vault(&r.try_get::<String, _>("ip").unwrap_or_default()),
             port: r.try_get::<i32, _>("port").unwrap_or(2302) as u16,
             rcon_port: r.try_get::<i32, _>("rcon_port").unwrap_or(2306) as u16,
-            rcon_password: r.try_get::<Option<String>, _>("rcon_password").ok().flatten().unwrap_or_default(),
+            rcon_password: unwrap_legacy_vault(
+                &r.try_get::<Option<String>, _>("rcon_password")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+            ),
             game_type: r.try_get::<Option<String>, _>("game_type").ok().flatten().unwrap_or_else(|| "Arma 3".into()),
             current_map: r.try_get::<Option<String>, _>("current_map").ok().flatten().unwrap_or_default(),
             mission: r.try_get::<Option<String>, _>("mission").ok().flatten().unwrap_or_default(),
@@ -610,12 +662,50 @@ pub async fn sync_mariadb(state: &AppState, viewer_is_master: bool) -> Value {
         .await
         .unwrap_or_else(|_| "MariaDB".into());
 
+    let total_dossiers_db: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `arma_player_dossiers`")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(dossiers_json.len() as i64);
+    let total_bans_db: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `player_bans`")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(bans_json.len() as i64);
+    let total_comments_db: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM `player_comments`")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(comments_json.len() as i64);
+    let total_chats_db: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM `game_chat_logs` WHERE `channel` NOT IN ('admin_team', 'admin_dm')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap_or(chat_json.len() as i64);
+
+    let mut chat_counts_by_server = serde_json::Map::new();
+    if let Ok(rows) = sqlx::query(
+        "SELECT `server_id`, COUNT(*) AS cnt FROM `game_chat_logs`
+         WHERE `channel` NOT IN ('admin_team', 'admin_dm')
+         GROUP BY `server_id`",
+    )
+    .fetch_all(&pool)
+    .await
+    {
+        for r in rows {
+            let sid: String = r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_default();
+            let cnt: i64 = r.try_get("cnt").unwrap_or(0);
+            if !sid.trim().is_empty() {
+                chat_counts_by_server.insert(sid, json!(cnt));
+            }
+        }
+    }
+
     let counts = json!({
         "servers": servers_json.len(),
-        "dossiers": dossiers_json.len(),
-        "bans": bans_json.len(),
-        "comments": comments_json.len(),
-        "chatLogs": chat_json.len(),
+        "dossiers": total_dossiers_db.max(dossiers_json.len() as i64),
+        "bans": total_bans_db.max(bans_json.len() as i64),
+        "comments": total_comments_db.max(comments_json.len() as i64),
+        "chatLogs": total_chats_db.max(chat_json.len() as i64),
+        "chatCountsByServer": Value::Object(chat_counts_by_server),
         "scheduledTasks": tasks_json.len(),
         "admins": admins_json.len(),
     });
@@ -699,6 +789,7 @@ async fn load_dossiers_json(pool: &MySqlPool, limit: i64) -> Result<Vec<Value>, 
         let guid: String = r.try_get("player_guid").unwrap_or_default();
         out.push(json!({
             "id": r.try_get::<Option<String>, _>("id").ok().flatten().unwrap_or_else(|| guid.clone()),
+            "playerGuid": guid.clone(),
             "guid": guid,
             "steamId": r.try_get::<Option<String>, _>("steam_id").ok().flatten().unwrap_or_default(),
             "currentNickname": r.try_get::<String, _>("current_nickname").unwrap_or_default(),
@@ -998,25 +1089,37 @@ pub async fn mutate_mariadb(
                 .map_err(|e| e.to_string())
         }
         "searchDossiersSql" => {
-            let q = str_field("search").trim().to_string();
+            let q = {
+                let s = str_field("search").trim().to_string();
+                if s.is_empty() {
+                    str_field("query").trim().to_string()
+                } else {
+                    s
+                }
+            };
             let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100).clamp(1, 500);
+            let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
             if q.is_empty() {
                 load_dossiers_json(&pool, limit)
                     .await
-                    .map(|items| json!({ "success": true, "dossiers": items, "total": items.len() }))
+                    .map(|items| json!({ "success": true, "dossiers": items, "total": items.len(), "totalMatching": items.len() }))
             } else {
                 let pattern = format!("%{q}%");
                 let rows_res = sqlx::query(
-                    "SELECT `player_guid`, `current_nickname`, `last_ip`, `total_bans`, `total_sessions`, `all_nicknames_json`
+                    "SELECT `player_guid`, `steam_id`, `current_nickname`, `last_ip`, `country`,
+                            CAST(`first_seen` AS CHAR) AS first_seen_s,
+                            CAST(`last_seen` AS CHAR) AS last_seen_s,
+                            `total_bans`, `total_sessions`, `total_play_minutes`, `all_nicknames_json`, `all_ips_json`
                      FROM `arma_player_dossiers`
                      WHERE `current_nickname` LIKE ? OR `player_guid` LIKE ? OR `last_ip` LIKE ? OR `all_nicknames_json` LIKE ?
-                     ORDER BY `last_seen` DESC LIMIT ?",
+                     ORDER BY `last_seen` DESC LIMIT ? OFFSET ?",
                 )
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(&pattern)
                 .bind(limit)
+                .bind(offset)
                 .fetch_all(&pool)
                 .await
                 .map_err(|e| e.to_string());
@@ -1025,17 +1128,37 @@ pub async fn mutate_mariadb(
                         .iter()
                         .map(|r| {
                             let guid: String = r.try_get("player_guid").unwrap_or_default();
+                            let nicks: Value = r
+                                .try_get::<Option<String>, _>("all_nicknames_json")
+                                .ok()
+                                .flatten()
+                                .and_then(|s| serde_json::from_str(&s).ok())
+                                .unwrap_or_else(|| json!([]));
+                            let ips: Value = r
+                                .try_get::<Option<String>, _>("all_ips_json")
+                                .ok()
+                                .flatten()
+                                .and_then(|s| serde_json::from_str(&s).ok())
+                                .unwrap_or_else(|| json!([]));
                             json!({
-                                "id": guid,
+                                "id": guid.clone(),
+                                "playerGuid": guid.clone(),
                                 "guid": guid,
+                                "steamId": r.try_get::<Option<String>, _>("steam_id").ok().flatten().unwrap_or_default(),
                                 "currentNickname": r.try_get::<String, _>("current_nickname").unwrap_or_default(),
                                 "lastIp": r.try_get::<String, _>("last_ip").unwrap_or_default(),
+                                "country": r.try_get::<Option<String>, _>("country").ok().flatten().unwrap_or_default(),
+                                "firstSeen": r.try_get::<Option<String>, _>("first_seen_s").ok().flatten().unwrap_or_default(),
+                                "lastSeen": r.try_get::<Option<String>, _>("last_seen_s").ok().flatten().unwrap_or_default(),
                                 "totalBans": r.try_get::<i32, _>("total_bans").unwrap_or(0),
                                 "totalSessions": r.try_get::<i32, _>("total_sessions").unwrap_or(1),
+                                "totalPlayMinutes": r.try_get::<i32, _>("total_play_minutes").unwrap_or(0),
+                                "allNicknames": nicks,
+                                "allIps": ips,
                             })
                         })
                         .collect();
-                    json!({ "success": true, "dossiers": items, "total": items.len() })
+                    json!({ "success": true, "dossiers": items, "total": items.len(), "totalMatching": items.len() })
                 })
             }
         }

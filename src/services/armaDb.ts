@@ -433,14 +433,16 @@ export function packAdminAccountForVault(a: AdminAccount): AdminAccount {
 
 export function unpackMySQLConfigFromVault(rawCfg: any): MySQLConfig {
   if (!rawCfg || typeof rawCfg !== 'object') return { ...DEFAULT_MYSQL_CONFIG };
-  const plainUser = decryptLocalVaultData(rawCfg.encryptedUser || rawCfg.user || DEFAULT_MYSQL_CONFIG.user);
-  const plainPass = decryptLocalVaultData(
-    rawCfg.encryptedPassword !== undefined
-      ? rawCfg.encryptedPassword
-      : rawCfg.password !== undefined
-      ? rawCfg.password
-      : DEFAULT_MYSQL_CONFIG.password
-  );
+  const rawPlainUser = typeof rawCfg.user === 'string' ? rawCfg.user.trim() : '';
+  const rawEncUser = typeof rawCfg.encryptedUser === 'string' ? decryptLocalVaultData(rawCfg.encryptedUser).trim() : '';
+  const plainUser = rawPlainUser || rawEncUser || DEFAULT_MYSQL_CONFIG.user;
+
+  const rawPlainPass = typeof rawCfg.password === 'string' ? rawCfg.password : '';
+  const rawEncPass =
+    typeof rawCfg.encryptedPassword === 'string' && rawCfg.encryptedPassword.length > 0
+      ? decryptLocalVaultData(rawCfg.encryptedPassword)
+      : '';
+  const plainPass = rawPlainPass || rawEncPass || DEFAULT_MYSQL_CONFIG.password;
   const rawBackups = Array.isArray(rawCfg.backupDatabases) ? rawCfg.backupDatabases : [];
   const unpackedBackups: MySQLBackupNode[] = rawBackups.map((b: any, idx: number) => {
     const bUser = decryptLocalVaultData(b?.encryptedUser || b?.user || '');
@@ -5657,7 +5659,14 @@ export async function testRealMySQLConnection(config: MySQLConfig): Promise<{
   isBackupNode?: boolean;
   backupNodesStatus?: MariaSyncStatus['backupNodesStatus'];
 }> {
-  activeMySQLConfig = unpackMySQLConfigFromVault({ ...activeMySQLConfig, ...config });
+  const mergedRaw: any = { ...activeMySQLConfig, ...config };
+  if (typeof config.user === 'string' && config.user.trim()) {
+    delete mergedRaw.encryptedUser;
+  }
+  if (typeof config.password === 'string' && config.password.length > 0) {
+    delete mergedRaw.encryptedPassword;
+  }
+  activeMySQLConfig = unpackMySQLConfigFromVault(mergedRaw);
   saveCachedMySQLConfig(activeMySQLConfig);
 
   const testRes = await callRconBridge('/api/mysql/test', {
