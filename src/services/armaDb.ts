@@ -7829,19 +7829,44 @@ export function subscribeToScheduledTasks(callback: (tasks: ScheduledTask[]) => 
 }
 
 export async function saveScheduledTask(task: ScheduledTask) {
+  const explicitIds = Array.isArray(task.targetServerIds)
+    ? Array.from(new Set(task.targetServerIds.map(s => String(s || '').trim()).filter(Boolean)))
+    : [];
+  const isMulti = task.serverId !== 'all' && explicitIds.length > 1;
   const matchedSrv =
-    task.serverId && task.serverId !== 'all'
+    !isMulti && task.serverId && task.serverId !== 'all'
       ? resolveConfiguredServerForTaskOrChat(task.serverId, task.serverName, mariaStore.servers)
       : null;
+
+  let resolvedServerId = task.serverId;
+  let resolvedServerName = task.serverName;
+  if (task.serverId === 'all') {
+    resolvedServerId = 'all';
+    resolvedServerName = 'Все серверы';
+  } else if (isMulti) {
+    const joined = explicitIds.join(',');
+    resolvedServerId = joined.length <= 64 ? joined : 'multi';
+    const names = explicitIds
+      .map(id => mariaStore.servers.find(s => s.id === id)?.name || id)
+      .filter(Boolean);
+    resolvedServerName = names.length > 0 ? names.join(', ') : task.serverName || `Серверов: ${explicitIds.length}`;
+  } else if (matchedSrv) {
+    resolvedServerId = matchedSrv.id;
+    resolvedServerName = matchedSrv.name;
+  }
+
   const normalizedTask: ScheduledTask = {
     ...task,
-    serverId: task.serverId === 'all' ? 'all' : matchedSrv ? matchedSrv.id : task.serverId,
-    serverName:
+    serverId: resolvedServerId,
+    serverName: resolvedServerName,
+    targetServerIds:
       task.serverId === 'all'
-        ? 'Все серверы'
-        : matchedSrv
-        ? matchedSrv.name
-        : task.serverName,
+        ? undefined
+        : explicitIds.length > 0
+        ? explicitIds
+        : resolvedServerId && resolvedServerId !== 'multi'
+        ? [resolvedServerId]
+        : undefined,
   };
 
   recentlyDeletedTaskIds.delete(normalizedTask.id);

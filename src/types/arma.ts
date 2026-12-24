@@ -372,6 +372,8 @@ export interface ScheduledTask {
   id: string;
   serverId: string;
   serverName?: string;
+  /** Список ID целевых серверов для выборочного запуска (если пусто — используется serverId) */
+  targetServerIds?: string[];
   type: ScheduledItemType;
   title: string;
   content: string;

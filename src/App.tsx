@@ -5475,11 +5475,18 @@ export default function App() {
     const isReforgerServer = (s: ArmaServer | null | undefined) =>
       String(s?.gameType || '').toLowerCase().includes('reforger') ||
       String(s?.name || '').toLowerCase().includes('reforger');
+    const explicitTargetIds: string[] = Array.isArray(task.targetServerIds) && task.targetServerIds.length > 0
+      ? task.targetServerIds
+      : task.serverId && task.serverId !== 'all' && task.serverId.includes(',')
+      ? task.serverId.split(',').map(s => s.trim()).filter(Boolean)
+      : [];
     const targetServers: ArmaServer[] =
       task.serverId === 'all'
         ? (allServers.length > 0 ? allServers : activeSrv ? [activeSrv] : []).filter(
             s => isCommand || !isReforgerServer(s)
           )
+        : explicitTargetIds.length > 0
+        ? allServers.filter(s => explicitTargetIds.includes(s.id))
         : (() => {
             const matched =
               resolveConfiguredServerForTaskOrChat(task.serverId, task.serverName, allServers) ||
@@ -8639,6 +8646,8 @@ export default function App() {
   const [showAddTaskModal, setShowAddTaskModal] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [taskServerId, setTaskServerId] = useState<string>('server-altis-1');
+  const [taskSelectedServerIds, setTaskSelectedServerIds] = useState<string[]>([]);
+  const [taskSelectAllServers, setTaskSelectAllServers] = useState<boolean>(false);
   const [taskTitle, setTaskTitle] = useState('');
   const [taskContent, setTaskContent] = useState('');
   const [taskType, setTaskType] = useState<ScheduledItemType>('message');
@@ -8797,7 +8806,15 @@ export default function App() {
 
   const openAddScheduledTaskModal = () => {
     setEditingTaskId(null);
-    setTaskServerId(currentServer?.id || accessibleServers[0]?.id || 'all');
+    const defaultId = currentServer?.id || accessibleServers[0]?.id || 'all';
+    setTaskServerId(defaultId);
+    if (defaultId === 'all') {
+      setTaskSelectAllServers(true);
+      setTaskSelectedServerIds((currentUser?.role === 'master' ? servers : accessibleServers).map(s => s.id));
+    } else {
+      setTaskSelectAllServers(false);
+      setTaskSelectedServerIds([defaultId]);
+    }
     setTaskTitle('');
     setTaskContent('');
     setTaskType('message');
@@ -8815,11 +8832,32 @@ export default function App() {
 
   const openEditScheduledTaskModal = (task: ScheduledTask) => {
     setEditingTaskId(task.id);
-    const matchedSrv =
-      task.serverId && task.serverId !== 'all'
-        ? resolveConfiguredServerForTaskOrChat(task.serverId, task.serverName, servers)
-        : null;
-    setTaskServerId(matchedSrv?.id || task.serverId || currentServer?.id || 'all');
+    const selectable = currentUser?.role === 'master' ? servers : accessibleServers;
+    if (task.serverId === 'all') {
+      setTaskServerId('all');
+      setTaskSelectAllServers(true);
+      setTaskSelectedServerIds(selectable.map(s => s.id));
+    } else {
+      const explicitIds = Array.isArray(task.targetServerIds) && task.targetServerIds.length > 0
+        ? task.targetServerIds
+        : task.serverId && task.serverId.includes(',')
+        ? task.serverId.split(',').map(s => s.trim()).filter(Boolean)
+        : [];
+      if (explicitIds.length > 0) {
+        setTaskSelectAllServers(false);
+        setTaskSelectedServerIds(explicitIds);
+        setTaskServerId(explicitIds.length === 1 ? explicitIds[0] : explicitIds.join(','));
+      } else {
+        const matchedSrv =
+          task.serverId
+            ? resolveConfiguredServerForTaskOrChat(task.serverId, task.serverName, servers)
+            : null;
+        const resolvedId = matchedSrv?.id || task.serverId || currentServer?.id || selectable[0]?.id || 'all';
+        setTaskSelectAllServers(resolvedId === 'all');
+        setTaskSelectedServerIds(resolvedId === 'all' ? selectable.map(s => s.id) : [resolvedId]);
+        setTaskServerId(resolvedId);
+      }
+    }
     setTaskTitle(task.title || '');
     setTaskContent(task.content || '');
     setTaskType(task.type || 'message');
@@ -8844,6 +8882,12 @@ export default function App() {
       if (scheduleServerFilter === 'active_only') {
         if (task.serverId === 'all') return true;
         if (!currentServer) return false;
+        if (Array.isArray(task.targetServerIds) && task.targetServerIds.length > 0) {
+          return task.targetServerIds.includes(currentServer.id);
+        }
+        if (task.serverId && task.serverId.includes(',')) {
+          return task.serverId.split(',').map(s => s.trim()).includes(currentServer.id);
+        }
         if (task.serverId === currentServer.id) return true;
         const matched = resolveConfiguredServerForTaskOrChat(task.serverId, task.serverName, servers);
         return matched?.id === currentServer.id;
@@ -14446,8 +14490,35 @@ export default function App() {
     e.preventDefault();
     if (!taskTitle.trim() || !taskContent.trim()) return;
 
-    const targetServer = servers.find(s => s.id === taskServerId);
-    const assignedServerName = targetServer ? targetServer.name : (taskServerId === 'all' ? 'Все серверы' : 'Arma Server');
+    const selectable = currentUser?.role === 'master' ? servers : accessibleServers;
+    const validSelectedIds = taskSelectedServerIds.filter(id => selectable.some(s => s.id === id));
+    if (!taskSelectAllServers && validSelectedIds.length === 0) {
+      showToast('Выберите хотя бы один сервер для выполнения задачи');
+      return;
+    }
+
+    let resolvedServerId: string;
+    let resolvedTargetIds: string[] | undefined;
+    let assignedServerName: string;
+
+    if (taskSelectAllServers) {
+      resolvedServerId = 'all';
+      resolvedTargetIds = undefined;
+      assignedServerName = 'Все серверы';
+    } else if (validSelectedIds.length === 1) {
+      resolvedServerId = validSelectedIds[0];
+      resolvedTargetIds = [validSelectedIds[0]];
+      const srv = servers.find(s => s.id === validSelectedIds[0]);
+      assignedServerName = srv ? srv.name : 'Arma Server';
+    } else {
+      const joined = validSelectedIds.join(',');
+      resolvedServerId = joined.length <= 64 ? joined : 'multi';
+      resolvedTargetIds = validSelectedIds;
+      assignedServerName = validSelectedIds
+        .map(id => servers.find(s => s.id === id)?.name || id)
+        .join(', ');
+    }
+
     const computedIntervalMinutes = Math.max(1, Math.min(1440, taskIntervalHours * 60 + taskIntervalMinsPart || Number(taskIntervalMinutes) || 15));
 
     const existingTask = editingTaskId ? scheduledTasks.find(t => t.id === editingTaskId) : null;
@@ -14455,8 +14526,9 @@ export default function App() {
 
     const taskToSave: ScheduledTask = {
       id: existingTask ? existingTask.id : `task-${Date.now()}`,
-      serverId: taskServerId,
+      serverId: resolvedServerId,
       serverName: assignedServerName,
+      targetServerIds: resolvedTargetIds,
       type: taskType,
       title: taskTitle.trim(),
       content: taskContent.trim(),
@@ -23470,12 +23542,43 @@ export default function App() {
                       }`}
                     >
                       <div>
-                        {/* Server Assignment Badge (Always uses admin-assigned short server name) */}
-                        <div className="mb-2.5 flex items-center justify-between gap-2">
-                          <span className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-slate-950 border border-slate-800 text-amber-300 flex items-center space-x-1.5 w-fit">
-                            <Server className="w-3 h-3 text-amber-400" />
-                            <span>Сервер: {resolveAdminAssignedServerName(task.serverId, task.serverName, servers)}</span>
-                          </span>
+                        {/* Server Assignment Badge (Single, Multi-Server chips, or Global All) */}
+                        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {(() => {
+                              const explicitIds =
+                                task.serverId !== 'all'
+                                  ? Array.isArray(task.targetServerIds) && task.targetServerIds.length > 0
+                                    ? task.targetServerIds
+                                    : task.serverId && task.serverId.includes(',')
+                                    ? task.serverId.split(',').map(s => s.trim()).filter(Boolean)
+                                    : []
+                                  : [];
+                              if (explicitIds.length > 1) {
+                                return explicitIds.map(sid => {
+                                  const sObj = servers.find(s => s.id === sid);
+                                  return (
+                                    <span
+                                      key={sid}
+                                      className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-slate-950 border border-amber-500/35 text-amber-300 flex items-center space-x-1"
+                                    >
+                                      <Server className="w-2.5 h-2.5 text-amber-400" />
+                                      <span>{sObj ? sObj.name : sid}</span>
+                                    </span>
+                                  );
+                                });
+                              }
+                              return (
+                                <span className="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-slate-950 border border-slate-800 text-amber-300 flex items-center space-x-1.5 w-fit">
+                                  <Server className="w-3 h-3 text-amber-400" />
+                                  <span>
+                                    Сервер:{' '}
+                                    {resolveAdminAssignedServerName(task.serverId, task.serverName, servers)}
+                                  </span>
+                                </span>
+                              );
+                            })()}
+                          </div>
                           <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-lg">
                             {nextRunText}
                           </span>
@@ -33021,34 +33124,117 @@ function createWindow() {
             </div>
 
             <form onSubmit={handleCreateScheduledTask} className="space-y-4 text-xs">
-              {/* Target Server Selector */}
-              <div className="space-y-1">
-                <label className="text-slate-300 font-semibold uppercase tracking-wider text-[11px]">
-                  Целевой сервер для выполнения:
-                </label>
+              {/* Target Servers Multi-Selector */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-slate-300 font-semibold uppercase tracking-wider text-[11px]">
+                    Целевые серверы для выполнения ({taskSelectAllServers ? 'Все глобально' : `выбрано: ${taskSelectedServerIds.length}`}):
+                  </label>
+                  {(() => {
+                    const selectableServers = currentUser?.role === 'master' ? servers : accessibleServers;
+                    const nonReforgerIds = selectableServers
+                      .filter(
+                        s =>
+                          !String(s.gameType || '').toLowerCase().includes('reforger') &&
+                          !String(s.name || '').toLowerCase().includes('reforger')
+                      )
+                      .map(s => s.id);
+                    return (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTaskSelectAllServers(true);
+                            setTaskSelectedServerIds(selectableServers.map(s => s.id));
+                            setTaskServerId('all');
+                          }}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer transition-colors ${
+                            taskSelectAllServers
+                              ? 'bg-amber-500 text-slate-950 border-amber-400'
+                              : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-amber-500/50'
+                          }`}
+                        >
+                          ★ Все глобально
+                        </button>
+                        {nonReforgerIds.length > 0 && nonReforgerIds.length < selectableServers.length && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTaskSelectAllServers(false);
+                              setTaskSelectedServerIds(nonReforgerIds);
+                              setTaskServerId(nonReforgerIds.join(','));
+                            }}
+                            className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-900 text-sky-300 border border-sky-500/35 hover:bg-sky-500/15 cursor-pointer"
+                          >
+                            Кроме Reforger
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTaskSelectAllServers(false);
+                            setTaskSelectedServerIds([]);
+                            setTaskServerId('');
+                          }}
+                          className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-900 text-slate-400 border border-slate-700 hover:text-white cursor-pointer"
+                        >
+                          Снять все
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </div>
+
                 {(() => {
                   const selectableServers = currentUser?.role === 'master' ? servers : accessibleServers;
-                  const effectiveTaskServerId =
-                    selectableServers.some(s => s.id === taskServerId) || taskServerId === 'all'
-                      ? taskServerId
-                      : selectableServers[0]?.id || 'all';
                   return (
-                    <select
-                      value={effectiveTaskServerId}
-                      onChange={e => setTaskServerId(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-white font-medium focus:outline-none focus:border-amber-500"
-                    >
-                      {selectableServers.map(s => (
-                        <option key={s.id} value={s.id}>
-                          {s.name} [Карта: {s.currentMap}]
-                        </option>
-                      ))}
-                      <option value="all">★ Все подключенные серверы (Глобально)</option>
-                    </select>
+                    <div className="p-2 rounded-xl bg-slate-950 border border-slate-800 space-y-1 max-h-40 overflow-y-auto">
+                      {selectableServers.map(s => {
+                        const checked = taskSelectAllServers || taskSelectedServerIds.includes(s.id);
+                        return (
+                          <label
+                            key={s.id}
+                            className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors ${
+                              checked
+                                ? 'bg-amber-500/10 border-amber-500/40 text-white'
+                                : 'bg-slate-900/60 border-slate-800/80 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  const base = taskSelectAllServers
+                                    ? selectableServers.map(x => x.id)
+                                    : [...taskSelectedServerIds];
+                                  const next = base.includes(s.id)
+                                    ? base.filter(id => id !== s.id)
+                                    : [...base, s.id];
+                                  setTaskSelectAllServers(false);
+                                  setTaskSelectedServerIds(next);
+                                  setTaskServerId(next.length === 1 ? next[0] : next.join(','));
+                                }}
+                                className="rounded border-slate-600 accent-amber-500 cursor-pointer shrink-0"
+                              />
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  s.isOnline ? 'bg-emerald-400' : 'bg-slate-600'
+                                }`}
+                              />
+                              <span className="font-semibold truncate">{s.name}</span>
+                            </div>
+                            <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                              {s.currentMap || s.gameType || 'Arma'}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
                   );
                 })()}
                 <span className="text-[10px] text-slate-500 block">
-                  Задача и её логи будут привязаны к выбранному серверу.
+                  Отметьте нужные серверы галочками — задача будет выполняться только на выбранных серверах (синхронизируется через БД).
                 </span>
               </div>
 

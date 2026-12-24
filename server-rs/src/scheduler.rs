@@ -32,15 +32,28 @@ pub fn spawn_scheduled_tasks_runner(state: AppState) {
                 }
             }
 
-            let Ok(rows) = sqlx::query(
+            let (rows, has_meta_col) = match sqlx::query(
                 "SELECT `id`, `server_id`, `type`, `title`, `content`, `schedule_mode`,
-                        `interval_minutes`, `exact_time`, `last_executed`, `execution_count`
+                        `interval_minutes`, `exact_time`, `last_executed`, `execution_count`, `schedule_meta_json`
                  FROM `scheduled_rcon_tasks` WHERE `enabled` = 1",
             )
             .fetch_all(&pool)
             .await
-            else {
-                continue;
+            {
+                Ok(r) => (r, true),
+                Err(_) => {
+                    let Ok(r) = sqlx::query(
+                        "SELECT `id`, `server_id`, `type`, `title`, `content`, `schedule_mode`,
+                                `interval_minutes`, `exact_time`, `last_executed`, `execution_count`
+                         FROM `scheduled_rcon_tasks` WHERE `enabled` = 1",
+                    )
+                    .fetch_all(&pool)
+                    .await
+                    else {
+                        continue;
+                    };
+                    (r, false)
+                }
             };
 
             if rows.is_empty() {
@@ -113,6 +126,24 @@ pub fn spawn_scheduled_tasks_runner(state: AppState) {
                     format!("say -1 {}", content.trim())
                 };
 
+                let target_ids_from_meta: Vec<String> = if has_meta_col {
+                    r.try_get::<Option<String>, _>("schedule_meta_json")
+                        .ok()
+                        .flatten()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .and_then(|v| {
+                            v.get("targetServerIds").and_then(|arr| arr.as_array()).map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
                 let targets: Vec<_> = if server_id == "all" {
                     all_servers
                         .iter()
@@ -121,6 +152,19 @@ pub fn spawn_scheduled_tasks_runner(state: AppState) {
                                 && (is_command
                                     || !is_reforger_server_descriptor(Some(&s.game_type), Some(&s.name)))
                         })
+                        .cloned()
+                        .collect()
+                } else if !target_ids_from_meta.is_empty() {
+                    all_servers
+                        .iter()
+                        .filter(|s| s.enabled && target_ids_from_meta.iter().any(|tid| tid == &s.id))
+                        .cloned()
+                        .collect()
+                } else if server_id.contains(',') {
+                    let csv_ids: Vec<&str> = server_id.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    all_servers
+                        .iter()
+                        .filter(|s| s.enabled && csv_ids.iter().any(|tid| *tid == s.id))
                         .cloned()
                         .collect()
                 } else {

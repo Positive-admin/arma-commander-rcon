@@ -244,6 +244,22 @@ pub async fn ensure_mariadb_schema(pool: &MySqlPool) -> Result<(), String> {
         }
     }
 
+    // Safe additive column migrations for pre-existing databases (silently ignored if column exists or no ALTER privilege)
+    let migrations = [
+        "ALTER TABLE `scheduled_rcon_tasks` ADD COLUMN `schedule_meta_json` TEXT NULL",
+        "ALTER TABLE `scheduled_rcon_tasks` ADD COLUMN `channel` VARCHAR(32) DEFAULT 'global'",
+        "ALTER TABLE `scheduled_rcon_tasks` ADD COLUMN `server_name` VARCHAR(255) DEFAULT ''",
+        "ALTER TABLE `scheduled_rcon_tasks` ADD COLUMN `created_by` VARCHAR(128) DEFAULT ''",
+        "ALTER TABLE `arma_servers` ADD COLUMN `enabled` TINYINT(1) NOT NULL DEFAULT 1",
+        "ALTER TABLE `arma_servers` ADD COLUMN `order_index` INT DEFAULT 0",
+        "ALTER TABLE `arma_player_dossiers` ADD COLUMN `ban_count_reset_at` VARCHAR(64) DEFAULT ''",
+        "ALTER TABLE `arma_player_dossiers` ADD COLUMN `ban_history_json` LONGTEXT NULL",
+        "ALTER TABLE `arma_admins` ADD COLUMN `permissions_json` LONGTEXT NULL",
+    ];
+    for m_sql in migrations {
+        let _ = sqlx::query(m_sql).execute(pool).await;
+    }
+
     // Auto-purge legacy Arma Reforger RCON spam in game_chat_logs
     let _ = sqlx::query(
         "DELETE FROM `game_chat_logs` WHERE `message` LIKE 'unknown command %' OR `message` LIKE 'Found % mission(s) matching filter%' OR `message` LIKE '{%}Missions/%.conf%'",
@@ -922,25 +938,46 @@ async fn load_chat_json(pool: &MySqlPool, limit: i64) -> Result<Vec<Value>, Stri
 }
 
 async fn load_tasks_json(pool: &MySqlPool) -> Result<Vec<Value>, String> {
-    let rows = sqlx::query(
+    let rows_res = sqlx::query(
         "SELECT `id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`,
-                `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `last_executed`,
+                `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`,
+                CAST(`last_executed` AS CHAR) AS last_executed_s,
                 `execution_count`, `created_by`, `schedule_meta_json`
          FROM `scheduled_rcon_tasks` ORDER BY `id` ASC",
     )
     .fetch_all(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
+
+    let (rows, has_meta_col) = match rows_res {
+        Ok(r) => (r, true),
+        Err(first_err) => {
+            warn!("load_tasks_json with schedule_meta_json failed ({first_err}), falling back to legacy columns");
+            let fallback = sqlx::query(
+                "SELECT `id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`,
+                        `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`,
+                        CAST(`last_executed` AS CHAR) AS last_executed_s,
+                        `execution_count`, `created_by`
+                 FROM `scheduled_rcon_tasks` ORDER BY `id` ASC",
+            )
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            (fallback, false)
+        }
+    };
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let mode_str = r.try_get::<String, _>("schedule_mode").unwrap_or_else(|_| "interval".into());
-        let meta: Value = r
-            .try_get::<Option<String>, _>("schedule_meta_json")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}));
+        let meta: Value = if has_meta_col {
+            r.try_get::<Option<String>, _>("schedule_meta_json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}))
+        } else {
+            json!({})
+        };
         let mut obj = json!({
             "id": r.try_get::<String, _>("id").unwrap_or_default(),
             "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_else(|| "all".into()),
@@ -954,7 +991,7 @@ async fn load_tasks_json(pool: &MySqlPool) -> Result<Vec<Value>, String> {
             "intervalMinutes": r.try_get::<Option<i32>, _>("interval_minutes").ok().flatten(),
             "exactTime": r.try_get::<Option<String>, _>("exact_time").ok().flatten(),
             "enabled": r.try_get::<i8, _>("enabled").unwrap_or(1) != 0,
-            "lastExecuted": r.try_get::<Option<String>, _>("last_executed").ok().flatten(),
+            "lastExecuted": r.try_get::<Option<String>, _>("last_executed_s").ok().flatten(),
             "executionCount": r.try_get::<i32, _>("execution_count").unwrap_or(0),
             "createdBy": r.try_get::<Option<String>, _>("created_by").ok().flatten().unwrap_or_default(),
         });
@@ -1932,8 +1969,17 @@ pub async fn mutate_mariadb(
                 .or_else(|| payload.get("mode"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("interval");
+            let server_id_val = payload.get("serverId").and_then(|v| v.as_str()).unwrap_or("all");
+            let server_name_val = str_field("serverName");
+            let type_val = payload.get("type").and_then(|v| v.as_str()).unwrap_or("message");
+            let title_val = str_field("title");
+            let content_val = str_field("content");
+            let channel_val = payload.get("channel").and_then(|v| v.as_str()).unwrap_or("global");
+            let interval_val = payload.get("intervalMinutes").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let exact_val = payload.get("exactTime").and_then(|v| v.as_str());
             let meta_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
-            sqlx::query(
+
+            let primary_res = sqlx::query(
                 "INSERT INTO `scheduled_rcon_tasks`
                  (`id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`, `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `created_by`, `schedule_meta_json`)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1951,22 +1997,59 @@ pub async fn mutate_mariadb(
                    `schedule_meta_json` = VALUES(`schedule_meta_json`)",
             )
             .bind(&id)
-            .bind(payload.get("serverId").and_then(|v| v.as_str()).unwrap_or("all"))
-            .bind(str_field("serverName"))
-            .bind(payload.get("type").and_then(|v| v.as_str()).unwrap_or("message"))
-            .bind(str_field("title"))
-            .bind(str_field("content"))
-            .bind(payload.get("channel").and_then(|v| v.as_str()).unwrap_or("global"))
+            .bind(server_id_val)
+            .bind(&server_name_val)
+            .bind(type_val)
+            .bind(&title_val)
+            .bind(&content_val)
+            .bind(channel_val)
             .bind(schedule_mode)
-            .bind(payload.get("intervalMinutes").and_then(|v| v.as_i64()).map(|n| n as i32))
-            .bind(payload.get("exactTime").and_then(|v| v.as_str()))
+            .bind(interval_val)
+            .bind(exact_val)
             .bind(enabled)
             .bind(&viewer.nickname)
             .bind(&meta_json)
             .execute(&pool)
-            .await
-            .map(|_| json!({ "success": true, "id": id }))
-            .map_err(|e| e.to_string())
+            .await;
+
+            match primary_res {
+                Ok(_) => Ok(json!({ "success": true, "id": id })),
+                Err(first_err) => {
+                    warn!("saveTask with schedule_meta_json failed ({first_err}), retrying legacy 12-column insert");
+                    sqlx::query(
+                        "INSERT INTO `scheduled_rcon_tasks`
+                         (`id`, `server_id`, `server_name`, `type`, `title`, `content`, `channel`, `schedule_mode`, `interval_minutes`, `exact_time`, `enabled`, `created_by`)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON DUPLICATE KEY UPDATE
+                           `server_id` = VALUES(`server_id`),
+                           `server_name` = VALUES(`server_name`),
+                           `type` = VALUES(`type`),
+                           `title` = VALUES(`title`),
+                           `content` = VALUES(`content`),
+                           `channel` = VALUES(`channel`),
+                           `schedule_mode` = VALUES(`schedule_mode`),
+                           `interval_minutes` = VALUES(`interval_minutes`),
+                           `exact_time` = VALUES(`exact_time`),
+                           `enabled` = VALUES(`enabled`)",
+                    )
+                    .bind(&id)
+                    .bind(server_id_val)
+                    .bind(&server_name_val)
+                    .bind(type_val)
+                    .bind(&title_val)
+                    .bind(&content_val)
+                    .bind(channel_val)
+                    .bind(schedule_mode)
+                    .bind(interval_val)
+                    .bind(exact_val)
+                    .bind(enabled)
+                    .bind(&viewer.nickname)
+                    .execute(&pool)
+                    .await
+                    .map(|_| json!({ "success": true, "id": id }))
+                    .map_err(|e| e.to_string())
+                }
+            }
         }
         "deleteTask" => {
             sqlx::query("DELETE FROM `scheduled_rcon_tasks` WHERE `id` = ?")
