@@ -42,12 +42,18 @@ pub fn parse_incoming_chat_line(raw: &str) -> Option<ParsedChatLine> {
     }
     static RE_CHAT: OnceLock<Regex> = OnceLock::new();
     let re = RE_CHAT.get_or_init(|| {
-        Regex::new(r"(?s)^\((Global|Side|Command|Group|Vehicle|Direct|System|RCon)\)\s+([^:]+):\s*(.+)$")
+        Regex::new(r"(?is)^\((Global|Side|Command|Group|Vehicle|Direct|System|RCon|Unknown)\)\s+([^:]+):\s*(.+)$")
             .expect("valid chat regex")
     });
     let caps = re.captures(trimmed)?;
+    let raw_ch = caps[1].to_ascii_lowercase();
+    let normalized_ch = if raw_ch == "unknown" {
+        "Global".to_string()
+    } else {
+        caps[1].to_string()
+    };
     Some(ParsedChatLine {
-        channel: caps[1].to_string(),
+        channel: normalized_ch,
         sender: caps[2].trim().to_string(),
         message: caps[3].trim().to_string(),
     })

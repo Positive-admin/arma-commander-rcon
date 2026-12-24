@@ -4707,7 +4707,16 @@ export default function App() {
       );
 
       if (event.type === 'chat:message' && event.data) {
-        const chat = event.data;
+        const rawChat = event.data;
+        const resolvedTs =
+          Number(rawChat.timestamp || rawChat.timestampMs) ||
+          (rawChat.createdAt ? new Date(rawChat.createdAt).getTime() : 0) ||
+          Date.now();
+        const chat: ChatMessage = {
+          ...rawChat,
+          timestamp: resolvedTs,
+          createdAt: rawChat.createdAt || new Date(resolvedTs).toISOString(),
+        };
         const wasInjected = injectRealtimeChatEvent(chat);
         if (wasInjected) {
           setChatLogs(prev => {
@@ -4718,6 +4727,14 @@ export default function App() {
             const keptGame = next.filter(m => m?.channel !== 'admin_team' && m?.channel !== 'admin_dm').slice(0, 250);
             return [...keptGame, ...keptAdmin];
           });
+          // CRITICAL: Also inject live message straight into historyWindowRawMessages so Desktop chat updates in real time!
+          if (chat.channel !== 'admin_team' && chat.channel !== 'admin_dm') {
+            setHistoryWindowRawMessages(prev => {
+              if (prev.some(m => m.id === chat.id)) return prev;
+              const next = [chat, ...prev];
+              return next.length > 600 ? next.slice(0, 600) : next;
+            });
+          }
         }
 
         if (
@@ -5316,6 +5333,8 @@ export default function App() {
           onlineCount++;
         }
       }
+      // Also refresh newest chat messages from MariaDB immediately
+      void handleLoadChatIntervalFromDbRef.current(chatStartDate, chatEndDate, false);
       showToast(`Опрос завершён: работает ${onlineCount} из ${servers.length} серверов`);
     } catch (err: any) {
       showToast(`Ошибка при опросе серверов: ${err?.message || 'нет связи'}`);
@@ -5334,6 +5353,8 @@ export default function App() {
         showToast('Запрос к серверу уже выполняется...');
         return;
       }
+      // Refresh latest chat messages from MariaDB on manual server query too
+      void handleLoadChatIntervalFromDbRef.current(chatStartDate, chatEndDate, false);
       const { server: updated, inspect } = res;
       const endpointLabel = formatProtectedServerEndpoint(updated, currentUser?.role === 'master');
       if (inspect.rconAuthenticated) {

@@ -436,6 +436,62 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     return () => clearTimeout(t);
   }, [tab, subScreen, chatServerFilter, chatChannelFilter, chatDatePreset, chatSearchQuery, currentServer?.id]);
 
+  // Silent 6-second auto-sync for newest chat messages on Android/mobile while viewing Chat tab
+  useEffect(() => {
+    if (tab !== 'chat' || subScreen !== null) return;
+    if (chatDatePreset !== 'all' && chatDatePreset !== 'today') return;
+    const timer = setInterval(async () => {
+      try {
+        const targetServerId =
+          chatServerFilter === 'active' ? currentServer?.id || 'all' : chatServerFilter;
+        const targetSrv = servers.find((s) => s.id === targetServerId);
+        const { startDate, endDate } = getDateRange(chatDatePreset);
+        const res = await fetchChatWindowChunkFromMariaDB({
+          cursor: 0,
+          pageSize: 40,
+          direction: 'older',
+          serverId: targetServerId,
+          serverName: targetSrv?.name || '',
+          channel: chatChannelFilter === 'ALL' ? 'all' : chatChannelFilter,
+          search: chatSearchQuery.trim(),
+          startDate,
+          endDate,
+          excludeAdminHub: true,
+        });
+        const freshItems = Array.isArray(res?.items) ? res.items : [];
+        if (freshItems.length > 0) {
+          setDbChats((prev) => {
+            const byId = new Map<string, ChatMessage>();
+            for (const m of freshItems) byId.set(m.id, m);
+            for (const m of prev) {
+              if (!byId.has(m.id)) byId.set(m.id, m);
+            }
+            return Array.from(byId.values())
+              .sort(
+                (a, b) =>
+                  Number(b.timestamp || (b as any).timestampMs || 0) -
+                  Number(a.timestamp || (a as any).timestampMs || 0)
+              )
+              .slice(0, 400);
+          });
+        }
+      } catch {
+        // silent background refresh
+      }
+    }, 6000);
+    return () => clearInterval(timer);
+  }, [
+    tab,
+    subScreen,
+    chatServerFilter,
+    chatChannelFilter,
+    chatDatePreset,
+    chatSearchQuery,
+    currentServer?.id,
+    servers,
+    getDateRange,
+  ]);
+
   // Load real bans from MariaDB
   const loadBansFromDb = useCallback(
     async (append: boolean) => {
@@ -626,12 +682,14 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     }
   };
 
-  // Merge DB archive chats + fresh RAM chats (deduplicated)
+  // Merge DB archive chats + fresh RAM chats (deduplicated, timestamp/timestampMs safe)
   const mergedChats = useMemo(() => {
     const targetId = chatServerFilter === 'active' ? currentServer?.id : chatServerFilter;
+    const normalizeTs = (m: any) =>
+      Number(m.timestamp || m.timestampMs) || (m.createdAt ? new Date(m.createdAt).getTime() : 0);
     const map = new Map<string, ChatMessage>();
     for (const m of dbChats) {
-      map.set(m.id, m);
+      map.set(m.id, { ...m, timestamp: normalizeTs(m) });
     }
     // Also merge brand-new incoming RAM messages when no search/old-date filter is active
     if (!chatSearchQuery.trim() && (chatDatePreset === 'all' || chatDatePreset === 'today')) {
@@ -639,10 +697,12 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
         if (m.channel === 'admin_team' || m.channel === 'admin_dm') continue;
         if (targetId && targetId !== 'all' && m.serverId !== targetId) continue;
         if (chatChannelFilter !== 'ALL' && String(m.channel).toLowerCase() !== chatChannelFilter.toLowerCase()) continue;
-        if (!map.has(m.id)) map.set(m.id, m);
+        if (!map.has(m.id)) {
+          map.set(m.id, { ...m, timestamp: normalizeTs(m) });
+        }
       }
     }
-    return Array.from(map.values()).sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
+    return Array.from(map.values()).sort((a, b) => normalizeTs(b) - normalizeTs(a));
   }, [dbChats, chatLogs, chatServerFilter, currentServer?.id, chatSearchQuery, chatDatePreset, chatChannelFilter]);
 
   const effectiveBans = dbBans.length > 0 || banSearch.trim() ? dbBans : bans.filter((b) => !banActiveOnly || b.active !== false);

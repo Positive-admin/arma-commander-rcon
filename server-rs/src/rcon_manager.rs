@@ -264,7 +264,15 @@ pub async fn ensure_persistent_session(
                         .await;
                     }
 
+                    // Update live session last_message_at so peek-events fallback sees new chat immediately
+                    if let Some(snap) = st.live_sessions.write().await.get_mut(&srv_clone.id) {
+                        snap.last_message_at = now_ms;
+                        snap.pending_messages_count = snap.pending_messages_count.saturating_add(1);
+                    }
+
                     // Broadcast live chat message to all connected clients via WebSocket/SSE
+                    // (include timestamp, timestampMs & createdAt for full Desktop + Android compatibility)
+                    let created_at_iso = Utc::now().to_rfc3339();
                     st.broadcast_event(
                         "chat:message",
                         json!({
@@ -275,7 +283,9 @@ pub async fn ensure_persistent_session(
                             "senderName": sender_name,
                             "senderGuid": sender_guid,
                             "message": message_body,
+                            "timestamp": now_ms,
                             "timestampMs": now_ms,
+                            "createdAt": created_at_iso,
                         }),
                         json!({ "serverId": srv_clone.id }),
                     )

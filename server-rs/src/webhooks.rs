@@ -563,8 +563,59 @@ pub async fn list_vk_chats_handler(
             .into_response();
     }
 
+    let mut chats: Vec<Value> = Vec::new();
+    let mut last_err: Option<String> = None;
+
+    // 1. Probe group chats via messages.getConversationsById (VK API does NOT return group chats in getConversations for community tokens)
+    let peer_ids_csv = (1..=30)
+        .map(|n| format!("{}", 2_000_000_000i64 + n))
+        .collect::<Vec<_>>()
+        .join(",");
+    let by_id_params = [
+        ("peer_ids", peer_ids_csv),
+        ("access_token", token.clone()),
+        ("v", "5.199".to_string()),
+    ];
+    if let Ok(resp) = state
+        .http_client
+        .post("https://api.vk.com/method/messages.getConversationsById")
+        .form(&by_id_params)
+        .send()
+        .await
+    {
+        if let Ok(val) = resp.json::<Value>().await {
+            if let Some(items) = val.pointer("/response/items").and_then(|v| v.as_array()) {
+                for conv in items {
+                    let Some(peer_id) = conv.pointer("/peer/id").and_then(|v| v.as_i64()) else {
+                        continue;
+                    };
+                    let can_write = conv
+                        .pointer("/can_write/allowed")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let title = conv
+                        .pointer("/chat_settings/title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("Беседа #{peer_id}"));
+                    chats.push(json!({
+                        "peerId": peer_id.to_string(),
+                        "type": "chat",
+                        "title": title,
+                        "canWrite": can_write,
+                    }));
+                }
+            } else if let Some(err) = val.get("error") {
+                let msg = err.get("error_msg").and_then(|v| v.as_str()).unwrap_or("VK API error");
+                let code = err.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                last_err = Some(format!("VK ({code}): {msg}"));
+            }
+        }
+    }
+
+    // 2. Also include recent user DMs via messages.getConversations
     let form_params = [
-        ("count", "20".to_string()),
+        ("count", "10".to_string()),
         ("filter", "all".to_string()),
         ("access_token", token),
         ("v", "5.199".to_string()),
@@ -579,29 +630,28 @@ pub async fn list_vk_chats_handler(
         Ok(resp) => {
             let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if let Some(err) = val.get("error") {
-                let msg = err
-                    .get("error_msg")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("VK API error");
-                let code = err.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
-                return Json(json!({
-                    "success": false,
-                    "error": format!("VK ({code}): {msg}")
-                }))
-                .into_response();
+                if chats.is_empty() {
+                    let msg = err
+                        .get("error_msg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("VK API error");
+                    let code = err.get("error_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                    return Json(json!({
+                        "success": false,
+                        "error": format!("VK ({code}): {msg}")
+                    }))
+                    .into_response();
+                }
             }
-            let items = val
-                .pointer("/response/items")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let chats: Vec<Value> = items
-                .iter()
-                .filter_map(|it| {
-                    let conv = it.get("conversation")?;
-                    let peer = conv.get("peer")?;
-                    let peer_id = peer.get("id")?.as_i64()?;
-                    let peer_type = peer.get("type").and_then(|v| v.as_str()).unwrap_or("user");
+            if let Some(items) = val.pointer("/response/items").and_then(|v| v.as_array()) {
+                for it in items {
+                    let Some(conv) = it.get("conversation") else { continue };
+                    let Some(peer_id) = conv.pointer("/peer/id").and_then(|v| v.as_i64()) else { continue };
+                    let peer_str = peer_id.to_string();
+                    if chats.iter().any(|c| c.get("peerId").and_then(|v| v.as_str()) == Some(&peer_str)) {
+                        continue;
+                    }
+                    let peer_type = conv.pointer("/peer/type").and_then(|v| v.as_str()).unwrap_or("user");
                     let title = conv
                         .pointer("/chat_settings/title")
                         .and_then(|v| v.as_str())
@@ -617,18 +667,24 @@ pub async fn list_vk_chats_handler(
                         .pointer("/can_write/allowed")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                    Some(json!({
-                        "peerId": peer_id.to_string(),
+                    chats.push(json!({
+                        "peerId": peer_str,
                         "type": peer_type,
                         "title": title,
                         "canWrite": can_write,
-                    }))
-                })
-                .collect();
+                    }));
+                }
+            }
             Json(json!({ "success": true, "chats": chats })).into_response()
         }
-        Err(e) => Json(json!({ "success": false, "error": format!("Ошибка сети VK: {e}") }))
-            .into_response(),
+        Err(e) => {
+            if !chats.is_empty() {
+                Json(json!({ "success": true, "chats": chats })).into_response()
+            } else {
+                Json(json!({ "success": false, "error": last_err.unwrap_or_else(|| format!("Ошибка сети VK: {e}")) }))
+                    .into_response()
+            }
+        }
     }
 }
 
