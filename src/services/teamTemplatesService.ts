@@ -36,6 +36,9 @@ export interface WebhookConfig {
   onModeration: boolean;
   onPlayerReport: boolean;
   reportKeywords: string[];
+  serverDownFailThreshold: number;
+  serverDownMinSec: number;
+  serverStatusCooldownSec: number;
 }
 
 export const DEFAULT_TEAM_QUICK_TEMPLATES: TeamQuickTemplates = {
@@ -79,6 +82,9 @@ export const DEFAULT_WEBHOOK_CONFIG: WebhookConfig = {
   onModeration: true,
   onPlayerReport: true,
   reportKeywords: ['!report', '!admin', '!жалоба'],
+  serverDownFailThreshold: 4,
+  serverDownMinSec: 45,
+  serverStatusCooldownSec: 120,
 };
 
 export async function fetchTeamQuickTemplates(): Promise<TeamQuickTemplates> {

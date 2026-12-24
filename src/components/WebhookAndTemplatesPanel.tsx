@@ -473,6 +473,69 @@ export const WebhookAndTemplatesPanel: React.FC<{
                 })}
               </div>
 
+              {/* Anti-flap Server Status Filter */}
+              <div className="p-3 rounded-xl bg-slate-950/80 border border-amber-500/30 space-y-2">
+                <div className="text-xs font-bold text-amber-300">
+                  🛡️ Фильтр статуса серверов (защита от ложных срабатываний при краткой потере пакета)
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Уведомление «Сервер недоступен» отправится только после серии подряд идущих ошибок и заданного времени простоя, а «Восстановлен» — после 2 стабильных ответов подряд.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-300">
+                      Ошибок подряд до тревоги (2–30)
+                    </label>
+                    <input
+                      type="number"
+                      min={2}
+                      max={30}
+                      value={webhookCfg.serverDownFailThreshold ?? 4}
+                      onChange={(e) => {
+                        const v = Math.max(2, Math.min(30, Number(e.target.value) || 4));
+                        isDirtyRef.current = true;
+                        setWebhookCfg((p) => ({ ...p, serverDownFailThreshold: v }));
+                      }}
+                      className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-300">
+                      Мин. время недоступности (сек)
+                    </label>
+                    <input
+                      type="number"
+                      min={10}
+                      max={1800}
+                      value={webhookCfg.serverDownMinSec ?? 45}
+                      onChange={(e) => {
+                        const v = Math.max(10, Math.min(1800, Number(e.target.value) || 45));
+                        isDirtyRef.current = true;
+                        setWebhookCfg((p) => ({ ...p, serverDownMinSec: v }));
+                      }}
+                      className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-300">
+                      Пауза между повторами (сек)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={7200}
+                      value={webhookCfg.serverStatusCooldownSec ?? 120}
+                      onChange={(e) => {
+                        const v = Math.max(0, Math.min(7200, Number(e.target.value) || 0));
+                        isDirtyRef.current = true;
+                        setWebhookCfg((p) => ({ ...p, serverStatusCooldownSec: v }));
+                      }}
+                      className="w-full px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                    />
+                  </div>
+                </div>
+              </div>
+
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
                 <div className="flex-1 space-y-1">
                   <label className="text-[11px] font-bold text-slate-300">

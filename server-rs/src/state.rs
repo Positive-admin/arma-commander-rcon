@@ -243,6 +243,16 @@ pub struct UpnpState {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ServerStatusAlertState {
+    pub confirmed_online: Option<bool>,
+    pub consecutive_failures: u32,
+    pub first_failure_at_ms: Option<i64>,
+    pub consecutive_successes: u32,
+    pub last_down_alert_at_ms: i64,
+    pub last_up_alert_at_ms: i64,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub started_at: DateTime<Utc>,
@@ -267,7 +277,7 @@ pub struct AppState {
     pub geoip_cache: Arc<RwLock<HashMap<String, serde_json::Value>>>,
     pub upnp_state: Arc<RwLock<UpnpState>>,
     pub webhook_config: Arc<RwLock<crate::webhooks::WebhookConfig>>,
-    pub last_online_state: Arc<RwLock<HashMap<String, bool>>>,
+    pub last_online_state: Arc<RwLock<HashMap<String, ServerStatusAlertState>>>,
     pub presence_map: Arc<RwLock<HashMap<String, crate::team_ops::AdminPresenceEntry>>>,
     pub low_fps_tracker: Arc<RwLock<HashMap<String, (u32, i64)>>>,
     pub sse_tx: broadcast::Sender<String>,

@@ -56,10 +56,28 @@ pub struct WebhookConfig {
     pub on_player_report: bool,
     #[serde(default = "default_report_keywords")]
     pub report_keywords: Vec<String>,
+    #[serde(default = "default_down_fail_threshold")]
+    pub server_down_fail_threshold: u32,
+    #[serde(default = "default_down_min_sec")]
+    pub server_down_min_sec: u64,
+    #[serde(default = "default_status_cooldown_sec")]
+    pub server_status_cooldown_sec: u64,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_down_fail_threshold() -> u32 {
+    4
+}
+
+fn default_down_min_sec() -> u64 {
+    45
+}
+
+fn default_status_cooldown_sec() -> u64 {
+    120
 }
 
 fn default_report_keywords() -> Vec<String> {
@@ -92,6 +110,9 @@ impl Default for WebhookConfig {
             on_moderation: true,
             on_player_report: true,
             report_keywords: default_report_keywords(),
+            server_down_fail_threshold: default_down_fail_threshold(),
+            server_down_min_sec: default_down_min_sec(),
+            server_status_cooldown_sec: default_status_cooldown_sec(),
         }
     }
 }

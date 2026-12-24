@@ -4770,7 +4770,7 @@ export default function App() {
             steamId: rp.steamId || '',
             ipAddress: rp.ipAddress || rp.ip || '0.0.0.0',
             ping: Number(rp.ping) || 40,
-            connectionState: rp.status === 'Lobby' ? 'lobby' : 'in_game',
+            connectionState: rp.connectionState || (rp.inLobby || rp.status === 'Lobby' ? 'lobby' : 'in_game'),
             score: 0,
             deaths: 0,
             isAlive: true,
@@ -4854,7 +4854,7 @@ export default function App() {
               steamId: rp.steamId || '',
               ipAddress: rp.ipAddress || rp.ip || '0.0.0.0',
               ping: Number(rp.ping) || 40,
-              connectionState: rp.status === 'Lobby' ? 'lobby' : 'in_game',
+              connectionState: rp.connectionState || (rp.inLobby || rp.status === 'Lobby' ? 'lobby' : 'in_game'),
               score: 0,
               deaths: 0,
               isAlive: true,
@@ -5161,7 +5161,7 @@ export default function App() {
                   steamId: rp.steamId || '',
                   ipAddress: rp.ipAddress || rp.ip || '0.0.0.0',
                   ping: Number(rp.ping) || 40,
-                  connectionState: rp.status === 'Lobby' ? 'lobby' : 'in_game',
+                  connectionState: rp.connectionState || (rp.inLobby || rp.status === 'Lobby' ? 'lobby' : 'in_game'),
                   score: 0,
                   deaths: 0,
                   isAlive: true,
@@ -18874,8 +18874,9 @@ export default function App() {
                               {(() => {
                                 const connState =
                                   player.connectionState ||
+                                  ((player as any).inLobby ? 'lobby' : undefined) ||
                                   pDos?.connectionState ||
-                                  (player.isAlive ? 'in_game' : 'lobby');
+                                  'in_game';
                                 const isLobby = connState === 'lobby';
                                 const isConnecting = connState === 'connecting';
                                 return (

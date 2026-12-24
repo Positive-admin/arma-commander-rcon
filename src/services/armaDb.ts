@@ -3858,7 +3858,26 @@ export async function detectServerConfigViaRcon(
     serverFps: 50,
     version: data.version || 'BattlEye RCON',
     battlEyeEnabled: true,
-    players: Array.isArray(data.players) ? data.players : [],
+    players: Array.isArray(data.players)
+      ? data.players.map((p: any) => {
+          const isLobby = Boolean(
+            p?.inLobby ||
+              p?.connectionState === 'lobby' ||
+              String(p?.status || '').toLowerCase() === 'lobby'
+          );
+          const connState: 'in_game' | 'lobby' | 'connecting' =
+            p?.connectionState === 'connecting'
+              ? 'connecting'
+              : isLobby
+              ? 'lobby'
+              : 'in_game';
+          return {
+            ...p,
+            connectionState: connState,
+            isAlive: typeof p?.isAlive === 'boolean' ? p.isAlive : !isLobby,
+          };
+        })
+      : [],
     isAuthoritativePlayers: Boolean(data.isAuthoritativePlayers),
     playerEvents: Array.isArray(data.playerEvents) ? data.playerEvents : [],
     availableMissions: Array.isArray(data.availableMissions) ? data.availableMissions : [],

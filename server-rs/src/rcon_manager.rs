@@ -543,6 +543,9 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                         "guid": p.guid,
                         "verified": p.verified,
                         "inLobby": p.in_lobby,
+                        "status": if p.in_lobby { "Lobby" } else { "In Game" },
+                        "connectionState": if p.in_lobby { "lobby" } else { "in_game" },
+                        "isAlive": !p.in_lobby,
                         "serverId": srv.id,
                     }));
                 }
@@ -596,6 +599,9 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                 "guid": "",
                 "verified": false,
                 "inLobby": false,
+                "status": "In Game",
+                "connectionState": "in_game",
+                "isAlive": true,
                 "serverId": srv.id,
             }));
         }
@@ -664,26 +670,78 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
         .await;
     }
 
-    // Detect online/offline transitions for Discord/Telegram server status alerts
+    // Anti-flap debounced online/offline status filter for VK/Telegram/Discord alerts:
+    // Prevents false-alarm spam on brief 1-2s UDP packet loss; fires ONLY on sustained server outage.
     {
+        let wh_cfg = state.webhook_config.read().await.clone();
+        let fail_threshold = wh_cfg.server_down_fail_threshold.clamp(2, 30);
+        let min_down_ms = (wh_cfg.server_down_min_sec.clamp(10, 1800) as i64) * 1000;
+        let cooldown_ms = (wh_cfg.server_status_cooldown_sec.min(7200) as i64) * 1000;
+
         let mut status_map = state.last_online_state.write().await;
-        if let Some(prev_online) = status_map.insert(srv.id.clone(), is_online) {
-            if prev_online && !is_online {
-                crate::webhooks::dispatch_webhook_event(
-                    state.clone(),
-                    crate::webhooks::WebhookEventKind::ServerDown,
-                    format!("🔴 Сервер недоступен: {}", srv.name),
-                    format!("Сервер {} ({}:{}) перешёл в статус ОФФЛАЙН.", srv.name, srv.ip, srv.port),
-                    0xEF4444,
-                );
-            } else if !prev_online && is_online {
-                crate::webhooks::dispatch_webhook_event(
-                    state.clone(),
-                    crate::webhooks::WebhookEventKind::ServerUp,
-                    format!("🟢 Сервер восстановлен: {}", srv.name),
-                    format!("Сервер {} ({}:{}) снова ОНЛАЙН. Карта: {}, игроков: {}/{}.", srv.name, srv.ip, srv.port, current_map, players_count, max_players),
-                    0x10B981,
-                );
+        let tracker = status_map.entry(srv.id.clone()).or_default();
+
+        if is_online {
+            tracker.consecutive_failures = 0;
+            tracker.first_failure_at_ms = None;
+            tracker.consecutive_successes = tracker.consecutive_successes.saturating_add(1);
+
+            match tracker.confirmed_online {
+                None => {
+                    tracker.confirmed_online = Some(true);
+                }
+                Some(false) => {
+                    // Confirm recovery after 2 consecutive healthy polls (anti-flap)
+                    if tracker.consecutive_successes >= 2
+                        && (cooldown_ms == 0 || now_ms - tracker.last_up_alert_at_ms >= cooldown_ms)
+                    {
+                        tracker.confirmed_online = Some(true);
+                        tracker.last_up_alert_at_ms = now_ms;
+                        crate::webhooks::dispatch_webhook_event(
+                            state.clone(),
+                            crate::webhooks::WebhookEventKind::ServerUp,
+                            format!("🟢 Сервер восстановлен: {}", srv.name),
+                            format!(
+                                "Сервер {} ({}:{}) снова ОНЛАЙН. Карта: {}, игроков: {}/{}.",
+                                srv.name, srv.ip, srv.port, current_map, players_count, max_players
+                            ),
+                            0x10B981,
+                        );
+                    }
+                }
+                Some(true) => {}
+            }
+        } else {
+            tracker.consecutive_successes = 0;
+            match tracker.confirmed_online {
+                None => {
+                    // On initial startup, remember offline servers without firing false outage alerts
+                    tracker.confirmed_online = Some(false);
+                }
+                Some(true) => {
+                    tracker.consecutive_failures = tracker.consecutive_failures.saturating_add(1);
+                    let first_fail = *tracker.first_failure_at_ms.get_or_insert(now_ms);
+                    let elapsed_ms = now_ms.saturating_sub(first_fail);
+                    if tracker.consecutive_failures >= fail_threshold
+                        && elapsed_ms >= min_down_ms
+                        && (cooldown_ms == 0 || now_ms - tracker.last_down_alert_at_ms >= cooldown_ms)
+                    {
+                        tracker.confirmed_online = Some(false);
+                        tracker.last_down_alert_at_ms = now_ms;
+                        let down_sec = (elapsed_ms / 1000).max(1);
+                        crate::webhooks::dispatch_webhook_event(
+                            state.clone(),
+                            crate::webhooks::WebhookEventKind::ServerDown,
+                            format!("🔴 Сервер недоступен: {}", srv.name),
+                            format!(
+                                "Сервер {} ({}:{}) не отвечает {} сек ({} проверок подряд) — подтверждённый ОФФЛАЙН.",
+                                srv.name, srv.ip, srv.port, down_sec, tracker.consecutive_failures
+                            ),
+                            0xEF4444,
+                        );
+                    }
+                }
+                Some(false) => {}
             }
         }
     }
