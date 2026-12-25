@@ -36,6 +36,13 @@ import {
   RotateCcw,
   Lock,
   Fingerprint,
+  Map as MapIcon,
+  Plus,
+  Play,
+  Power,
+  Unlock,
+  Megaphone,
+  AlertTriangle,
 } from 'lucide-react';
 import type {
   ArmaServer,
@@ -47,6 +54,7 @@ import type {
   ScheduledTask,
   AdminAccount,
   ServerTelemetryPoint,
+  ForbiddenNicknamesConfig,
 } from '../types/arma';
 import type { UiThemeConfig, UiAnimationsConfig } from '../services/uiThemeService';
 import {
@@ -78,6 +86,9 @@ import {
   fetchCommentsByCursorFromMariaDB,
   searchPlayerDossiersInMySQL,
   toggleScheduledTask,
+  saveScheduledTask,
+  deleteScheduledTask,
+  saveForbiddenNicknamesConfig,
   deletePlayerComment,
   logChatMessage,
 } from '../services/armaDb';
@@ -90,9 +101,12 @@ import { formatMoscowChatMessageTime, getMoscowDateKey, shiftMoscowDateKey } fro
 export type MobileTabId = 'servers' | 'players' | 'chat' | 'bans_dossiers' | 'more';
 export type MobileSubScreen =
   | null
+  | 'missions_control'
   | 'team_ops'
   | 'moderation'
   | 'schedule'
+  | 'forbidden_nicks'
+  | 'servers_admin'
   | 'comments'
   | 'stats'
   | 'admin_chat'
@@ -108,6 +122,7 @@ const CHAT_CHANNELS: { id: string; label: string; themeKey?: keyof UiThemeConfig
   { id: 'vehicle', label: 'Транспорт', themeKey: 'chatVehicleColor', defaultColor: '#f97316' },
   { id: 'direct', label: 'Прямой', themeKey: 'chatDirectColor', defaultColor: '#94a3b8' },
   { id: 'system', label: 'Система', themeKey: 'chatSystemColor', defaultColor: '#f43f5e' },
+  { id: 'auto_dispatch', label: 'Авто-сообщения', defaultColor: '#38bdf8' },
 ];
 
 const MOBILE_CHAT_COLOR_ITEMS: {
@@ -163,10 +178,31 @@ function getMobileChannelVisual(
   if (ch === 'direct' || ch === 'прямой') {
     return { label: 'Прямой', color: theme?.chatDirectColor || '#94a3b8' };
   }
-  if (ch === 'system' || ch === 'система' || ch === 'rcon' || ch === 'auto_dispatch' || ch === 'auto') {
+  if (ch === 'auto_dispatch' || ch === 'auto_message' || ch === 'auto') {
+    return { label: 'Авто', color: '#38bdf8' };
+  }
+  if (ch === 'system' || ch === 'система' || ch === 'rcon' || ch === 'admin') {
     return { label: ch === 'rcon' ? 'RCON' : 'Система', color: theme?.chatSystemColor || '#f43f5e' };
   }
   return { label: rawChannel || 'Чат', color: theme?.chatGlobalColor || '#3b82f6' };
+}
+
+function classifyMobileMessageChannelKey(m: ChatMessage): string {
+  const ch = String(m.channel || 'global').toLowerCase().trim();
+  const guid = String(m.senderGuid || '').toLowerCase();
+  const sender = String(m.senderName || '').toLowerCase();
+  if (
+    ch === 'auto_dispatch' ||
+    ch === 'auto_message' ||
+    ch === 'auto' ||
+    guid === 'auto-dispatch' ||
+    sender.includes('авто-сообщение') ||
+    sender.includes('авто-команда')
+  ) {
+    return 'auto_dispatch';
+  }
+  if (ch === 'admin' || ch === 'system' || ch === 'rcon') return 'system';
+  return ch;
 }
 
 const BUTTON_COLORS: { id: string; label: string; hex: string }[] = [
@@ -208,6 +244,21 @@ export interface MobileCommanderShellProps {
   buttonColorTheme: string;
   logFontFamily: 'mono' | 'sans' | 'consolas';
   adminNotificationSettings: any;
+  serverMissionsMap?: Record<string, string[]>;
+  forbiddenNicksConfig?: ForbiddenNicknamesConfig;
+  onFetchServerMissions?: (server: ArmaServer) => Promise<string[]>;
+  onExecuteScheduledTask?: (task: ScheduledTask) => Promise<void>;
+  onScanForbiddenOnline?: () => void;
+  onToggleServerEnabled?: (server: ArmaServer) => Promise<void>;
+  onDeleteServer?: (serverId: string, serverName: string) => void;
+  onAddServer?: (input: {
+    name: string;
+    ip: string;
+    port: number;
+    rconPort: number;
+    rconPassword: string;
+    gameType: 'Arma 2' | 'Arma 3' | 'Arma Reforger';
+  }) => Promise<void>;
   onOpenCommandPalette?: () => void;
   onTemplatesUpdated?: (next: TeamQuickTemplates) => void;
   getServerOnlineCount: (srv: ArmaServer) => number;
@@ -256,6 +307,14 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   buttonColorTheme,
   logFontFamily,
   adminNotificationSettings,
+  serverMissionsMap = {},
+  forbiddenNicksConfig,
+  onFetchServerMissions,
+  onExecuteScheduledTask,
+  onScanForbiddenOnline,
+  onToggleServerEnabled,
+  onDeleteServer,
+  onAddServer,
   onOpenCommandPalette,
   onTemplatesUpdated,
   getServerOnlineCount,
@@ -287,12 +346,62 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   const [playerQuery, setPlayerQuery] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
 
-  // Chat DB archive + filters state
-  const [chatServerFilter, setChatServerFilter] = useState<string>('active');
-  const [chatChannelFilter, setChatChannelFilter] = useState<string>('ALL');
-  const [chatDatePreset, setChatDatePreset] = useState<'all' | 'today' | 'yesterday' | '3days' | '7days'>('all');
+  // Chat DB archive + multi-select filters state (full PC parity)
+  const [chatServerMode, setChatServerMode] = useState<'active' | 'all' | 'custom'>('active');
+  const [selectedChatServerIds, setSelectedChatServerIds] = useState<string[]>([]);
+  const [disabledChatChannels, setDisabledChatChannels] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`arma_mobile_chat_disabled_ch_${currentUser?.id || 'default'}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.map(String);
+      }
+    } catch {}
+    return [];
+  });
+  const [chatDatePreset, setChatDatePreset] = useState<'all' | 'today' | 'yesterday' | '3days' | '7days' | 'custom'>('all');
+  const [chatCustomStartDate, setChatCustomStartDate] = useState('');
+  const [chatCustomEndDate, setChatCustomEndDate] = useState('');
+  const [chatSortOrder, setChatSortOrder] = useState<'newest' | 'oldest'>('newest');
   const [chatSearchQuery, setChatSearchQuery] = useState('');
   const [chatFiltersOpen, setChatFiltersOpen] = useState(false);
+
+  const toggleMobileChatChannel = useCallback(
+    (chId: string) => {
+      if (chId === 'ALL') {
+        setDisabledChatChannels([]);
+        try {
+          localStorage.setItem(`arma_mobile_chat_disabled_ch_${currentUser?.id || 'default'}`, '[]');
+        } catch {}
+        return;
+      }
+      setDisabledChatChannels((prev) => {
+        const next = prev.includes(chId) ? prev.filter((x) => x !== chId) : [...prev, chId];
+        try {
+          localStorage.setItem(
+            `arma_mobile_chat_disabled_ch_${currentUser?.id || 'default'}`,
+            JSON.stringify(next)
+          );
+        } catch {}
+        return next;
+      });
+    },
+    [currentUser?.id]
+  );
+
+  const toggleMobileChatServer = useCallback((srvId: string) => {
+    setChatServerMode('custom');
+    setSelectedChatServerIds((prev) => {
+      if (prev.includes(srvId)) {
+        const next = prev.filter((id) => id !== srvId);
+        if (next.length === 0) {
+          setChatServerMode('active');
+        }
+        return next;
+      }
+      return [...prev, srvId];
+    });
+  }, []);
   const [dbChats, setDbChats] = useState<ChatMessage[]>([]);
   const [dbChatLoading, setDbChatLoading] = useState(false);
   const [dbChatHasMore, setDbChatHasMore] = useState(false);
@@ -331,6 +440,41 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   const [modLoading, setModLoading] = useState(false);
   const [modSaving, setModSaving] = useState(false);
   const [mobileChatAnimNonce, setMobileChatAnimNonce] = useState(0);
+
+  // Missions / Map Switcher & Quick RCON Controls state
+  const [missionSearch, setMissionSearch] = useState('');
+  const [customMissionName, setCustomMissionName] = useState('');
+  const [loadingMissions, setLoadingMissions] = useState(false);
+  const [globalBroadcastText, setGlobalBroadcastText] = useState('');
+  const [sendingGlobalBroadcast, setSendingGlobalBroadcast] = useState(false);
+
+  // Mobile Auto-Message Creator state
+  const [showAddTaskForm, setShowAddTaskForm] = useState(false);
+  const [newTaskType, setNewTaskType] = useState<'message' | 'command'>('message');
+  const [newTaskTitle, setNewTaskTitle] = useState('');
+  const [newTaskContent, setNewTaskContent] = useState('');
+  const [newTaskMode, setNewTaskMode] = useState<'interval' | 'exact_time'>('interval');
+  const [newTaskIntervalMin, setNewTaskIntervalMin] = useState(30);
+  const [newTaskExactTime, setNewTaskExactTime] = useState('06:00');
+  const [newTaskDays, setNewTaskDays] = useState<number[]>([1, 2, 3, 4, 5, 6, 7]);
+  const [newTaskAllServers, setNewTaskAllServers] = useState(true);
+  const [newTaskServerIds, setNewTaskServerIds] = useState<string[]>([]);
+  const [savingTask, setSavingTask] = useState(false);
+
+  // Mobile Forbidden Nicks Creator state
+  const [newForbPattern, setNewForbPattern] = useState('');
+  const [newForbMatchType, setNewForbMatchType] = useState<'contains' | 'exact' | 'regex'>('contains');
+  const [newForbReason, setNewForbReason] = useState('');
+
+  // Mobile Server Admin Creator state
+  const [showAddSrvForm, setShowAddSrvForm] = useState(false);
+  const [newSrvName, setNewSrvName] = useState('');
+  const [newSrvIp, setNewSrvIp] = useState('');
+  const [newSrvPort, setNewSrvPort] = useState('2302');
+  const [newSrvRconPort, setNewSrvRconPort] = useState('2306');
+  const [newSrvRconPass, setNewSrvRconPass] = useState('');
+  const [newSrvGameType, setNewSrvGameType] = useState<'Arma 3' | 'Arma 2' | 'Arma Reforger'>('Arma 3');
+  const [savingSrv, setSavingSrv] = useState(false);
 
   // Pull-to-refresh state
   const mainScrollRef = useRef<HTMLElement | null>(null);
@@ -423,17 +567,44 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   );
 
   // Compute date bounds for chat DB queries
-  const getDateRange = useCallback((preset: typeof chatDatePreset) => {
-    const today = getMoscowDateKey(new Date());
-    if (preset === 'today') return { startDate: today, endDate: today };
-    if (preset === 'yesterday') {
-      const y = shiftMoscowDateKey(-1);
-      return { startDate: y, endDate: y };
+  const getDateRange = useCallback(
+    (preset: typeof chatDatePreset) => {
+      const today = getMoscowDateKey(new Date());
+      if (preset === 'today') return { startDate: today, endDate: today };
+      if (preset === 'yesterday') {
+        const y = shiftMoscowDateKey(-1);
+        return { startDate: y, endDate: y };
+      }
+      if (preset === '3days') return { startDate: shiftMoscowDateKey(-2), endDate: today };
+      if (preset === '7days') return { startDate: shiftMoscowDateKey(-6), endDate: today };
+      if (preset === 'custom') {
+        return { startDate: chatCustomStartDate.trim(), endDate: chatCustomEndDate.trim() };
+      }
+      return { startDate: '', endDate: '' };
+    },
+    [chatCustomStartDate, chatCustomEndDate]
+  );
+
+  const buildMobileChatQueryTarget = useCallback(() => {
+    if (chatServerMode === 'all') {
+      return { serverId: 'all', serverName: '', serverIds: undefined as string[] | undefined, serverNames: undefined as string[] | undefined };
     }
-    if (preset === '3days') return { startDate: shiftMoscowDateKey(-2), endDate: today };
-    if (preset === '7days') return { startDate: shiftMoscowDateKey(-6), endDate: today };
-    return { startDate: '', endDate: '' };
-  }, []);
+    if (chatServerMode === 'custom' && selectedChatServerIds.length > 0) {
+      const matched = servers.filter((s) => selectedChatServerIds.includes(s.id));
+      if (matched.length === 1) {
+        return { serverId: matched[0].id, serverName: matched[0].name, serverIds: undefined, serverNames: undefined };
+      }
+      return {
+        serverId: 'all',
+        serverName: '',
+        serverIds: matched.map((s) => s.id),
+        serverNames: matched.map((s) => s.name),
+      };
+    }
+    const activeId = currentServer?.id || 'all';
+    const activeSrv = servers.find((s) => s.id === activeId);
+    return { serverId: activeId, serverName: activeSrv?.name || '', serverIds: undefined, serverNames: undefined };
+  }, [chatServerMode, selectedChatServerIds, currentServer?.id, servers]);
 
   // Load real chat archive from MariaDB with request sequence guard to prevent stale filter races
   const mobileChatReqSeqRef = useRef(0);
@@ -444,18 +615,19 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
       const seq = append ? mobileChatReqSeqRef.current : ++mobileChatReqSeqRef.current;
       setDbChatLoading(true);
       try {
-        const targetServerId =
-          chatServerFilter === 'active' ? currentServer?.id || 'all' : chatServerFilter;
-        const targetSrv = servers.find((s) => s.id === targetServerId);
+        const srvTarget = buildMobileChatQueryTarget();
         const { startDate, endDate } = getDateRange(chatDatePreset);
         const res = await fetchChatWindowChunkFromMariaDB({
           cursor: append ? dbChatCursor : 0,
           cursorId: append ? dbChatCursorId : '',
           pageSize: 80,
           direction: 'older',
-          serverId: targetServerId,
-          serverName: targetSrv?.name || '',
-          channel: chatChannelFilter === 'ALL' ? 'all' : chatChannelFilter,
+          serverId: srvTarget.serverId,
+          serverName: srvTarget.serverName,
+          serverIds: srvTarget.serverIds,
+          serverNames: srvTarget.serverNames,
+          channel: 'all',
+          excludeChannels: disabledChatChannels.length > 0 ? disabledChatChannels : undefined,
           search: chatSearchQuery.trim(),
           startDate,
           endDate,
@@ -486,11 +658,9 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
       }
     },
     [
-      chatServerFilter,
-      currentServer?.id,
-      servers,
+      buildMobileChatQueryTarget,
       chatDatePreset,
-      chatChannelFilter,
+      disabledChatChannels,
       chatSearchQuery,
       dbChatCursor,
       dbChatCursorId,
@@ -505,26 +675,39 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
       void loadChatsFromDb(false);
     }, 120);
     return () => clearTimeout(t);
-  }, [tab, subScreen, chatServerFilter, chatChannelFilter, chatDatePreset, chatSearchQuery, currentServer?.id]);
+  }, [
+    tab,
+    subScreen,
+    chatServerMode,
+    selectedChatServerIds,
+    disabledChatChannels,
+    chatDatePreset,
+    chatCustomStartDate,
+    chatCustomEndDate,
+    chatSearchQuery,
+    currentServer?.id,
+  ]);
 
-  // Silent 6-second auto-sync for newest chat messages on Android/mobile while viewing Chat tab
+  // Silent 8-second auto-sync for newest chat messages on Android/mobile while viewing Chat tab
   useEffect(() => {
     if (tab !== 'chat' || subScreen !== null) return;
     if (chatDatePreset !== 'all' && chatDatePreset !== 'today') return;
     const timer = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const seq = mobileChatReqSeqRef.current;
       try {
-        const targetServerId =
-          chatServerFilter === 'active' ? currentServer?.id || 'all' : chatServerFilter;
-        const targetSrv = servers.find((s) => s.id === targetServerId);
+        const srvTarget = buildMobileChatQueryTarget();
         const { startDate, endDate } = getDateRange(chatDatePreset);
         const res = await fetchChatWindowChunkFromMariaDB({
           cursor: 0,
           pageSize: 40,
           direction: 'older',
-          serverId: targetServerId,
-          serverName: targetSrv?.name || '',
-          channel: chatChannelFilter === 'ALL' ? 'all' : chatChannelFilter,
+          serverId: srvTarget.serverId,
+          serverName: srvTarget.serverName,
+          serverIds: srvTarget.serverIds,
+          serverNames: srvTarget.serverNames,
+          channel: 'all',
+          excludeChannels: disabledChatChannels.length > 0 ? disabledChatChannels : undefined,
           search: chatSearchQuery.trim(),
           startDate,
           endDate,
@@ -552,17 +735,15 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
       } catch {
         // silent background refresh
       }
-    }, 6000);
+    }, 8000);
     return () => clearInterval(timer);
   }, [
     tab,
     subScreen,
-    chatServerFilter,
-    chatChannelFilter,
+    buildMobileChatQueryTarget,
+    disabledChatChannels,
     chatDatePreset,
     chatSearchQuery,
-    currentServer?.id,
-    servers,
     getDateRange,
   ]);
 
@@ -778,28 +959,48 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     }
   };
 
-  // Merge DB archive chats + fresh RAM chats (deduplicated, timestamp/timestampMs safe)
+  // Merge DB archive chats + fresh RAM chats (respecting multi-select servers & channels)
   const mergedChats = useMemo(() => {
-    const targetId = chatServerFilter === 'active' ? currentServer?.id : chatServerFilter;
+    const disabledSet = new Set(disabledChatChannels.map((c) => c.toLowerCase()));
+    const matchesServer = (srvId?: string) => {
+      if (chatServerMode === 'all') return true;
+      if (chatServerMode === 'custom' && selectedChatServerIds.length > 0) {
+        return Boolean(srvId && selectedChatServerIds.includes(srvId));
+      }
+      return !currentServer?.id || srvId === currentServer.id;
+    };
     const normalizeTs = (m: any) =>
       Number(m.timestamp || m.timestampMs) || (m.createdAt ? new Date(m.createdAt).getTime() : 0);
     const map = new Map<string, ChatMessage>();
     for (const m of dbChats) {
+      if (disabledSet.size > 0 && disabledSet.has(classifyMobileMessageChannelKey(m))) continue;
       map.set(m.id, { ...m, timestamp: normalizeTs(m) });
     }
     // Also merge brand-new incoming RAM messages when no search/old-date filter is active
     if (!chatSearchQuery.trim() && (chatDatePreset === 'all' || chatDatePreset === 'today')) {
       for (const m of chatLogs) {
         if (m.channel === 'admin_team' || m.channel === 'admin_dm') continue;
-        if (targetId && targetId !== 'all' && m.serverId !== targetId) continue;
-        if (chatChannelFilter !== 'ALL' && String(m.channel).toLowerCase() !== chatChannelFilter.toLowerCase()) continue;
+        if (!matchesServer(m.serverId)) continue;
+        if (disabledSet.size > 0 && disabledSet.has(classifyMobileMessageChannelKey(m))) continue;
         if (!map.has(m.id)) {
           map.set(m.id, { ...m, timestamp: normalizeTs(m) });
         }
       }
     }
-    return Array.from(map.values()).sort((a, b) => normalizeTs(b) - normalizeTs(a));
-  }, [dbChats, chatLogs, chatServerFilter, currentServer?.id, chatSearchQuery, chatDatePreset, chatChannelFilter]);
+    return Array.from(map.values()).sort((a, b) =>
+      chatSortOrder === 'oldest' ? normalizeTs(a) - normalizeTs(b) : normalizeTs(b) - normalizeTs(a)
+    );
+  }, [
+    dbChats,
+    chatLogs,
+    chatServerMode,
+    selectedChatServerIds,
+    currentServer?.id,
+    chatSearchQuery,
+    chatDatePreset,
+    disabledChatChannels,
+    chatSortOrder,
+  ]);
 
   const effectiveBans = dbBans.length > 0 || banSearch.trim() ? dbBans : bans.filter((b) => !banActiveOnly || b.active !== false);
   const effectiveDossiers = dbDossiers.length > 0 || banSearch.trim() ? dbDossiers : dossiers;
@@ -881,9 +1082,12 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           >
             <ArrowLeft className="w-5 h-5" />
             <span>
+              {subScreen === 'missions_control' && 'Карты, сценарии и RCON'}
               {subScreen === 'team_ops' && 'Жалобы, смена и ивенты'}
               {subScreen === 'moderation' && 'BattlEye модерация'}
-              {subScreen === 'schedule' && 'Автосообщения'}
+              {subScreen === 'schedule' && 'Автосообщения и задачи'}
+              {subScreen === 'forbidden_nicks' && 'Запрещённые никнеймы'}
+              {subScreen === 'servers_admin' && 'Управление серверами'}
               {subScreen === 'comments' && 'Заметки игроков'}
               {subScreen === 'stats' && 'Статистика серверов'}
               {subScreen === 'admin_chat' && 'Чат админов'}
@@ -958,6 +1162,290 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
           </div>
         )}
         {/* ================= NATIVE MOBILE SUB-SCREENS ================= */}
+        {subScreen === 'missions_control' && (
+          <div className="arma-tab-stage space-y-3 pb-4">
+            {/* Server Selector */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              {servers.map((srv) => {
+                const active = currentServer?.id === srv.id;
+                return (
+                  <button
+                    key={srv.id}
+                    type="button"
+                    onClick={() => onSelectServer(srv.id)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
+                      active
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-900 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    {srv.name}
+                  </button>
+                );
+              })}
+            </div>
+
+            {currentServer && (
+              <>
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white truncate">{currentServer.name}</div>
+                      <div className="text-[11px] text-slate-400 truncate">
+                        Карта: <strong className="text-amber-300">{currentServer.currentMap || '—'}</strong> •{' '}
+                        Сценарий: <strong className="text-sky-300">{currentServer.mission || '—'}</strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quick RCON Server Controls */}
+                  <div className="pt-1 space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Быстрые RCON-команды сервера
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void onSendChatOrRcon(currentServer, '#lock', true)}
+                        className="py-2 px-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] font-bold flex items-center justify-center gap-1"
+                      >
+                        <Lock className="w-3.5 h-3.5" /> #lock
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onSendChatOrRcon(currentServer, '#unlock', true)}
+                        className="py-2 px-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold flex items-center justify-center gap-1"
+                      >
+                        <Unlock className="w-3.5 h-3.5" /> #unlock
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onSendChatOrRcon(currentServer, '#missions', true)}
+                        className="py-2 px-2 rounded-xl bg-sky-500/15 border border-sky-500/40 text-sky-300 text-[11px] font-bold"
+                      >
+                        #missions
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (window.confirm(`Перезапустить миссию (#restart) на «${currentServer.name}»?`)) {
+                            void onSendChatOrRcon(currentServer, '#restart', true);
+                          }
+                        }}
+                        className="py-2 px-2 rounded-xl bg-orange-500/15 border border-orange-500/40 text-orange-300 text-[11px] font-bold"
+                      >
+                        #restart
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (window.confirm(`Вернуть всех в лобби (#reassign) на «${currentServer.name}»?`)) {
+                            void onSendChatOrRcon(currentServer, '#reassign', true);
+                          }
+                        }}
+                        className="py-2 px-2 rounded-xl bg-indigo-500/15 border border-indigo-500/40 text-indigo-300 text-[11px] font-bold"
+                      >
+                        #reassign
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (window.confirm(`Остановить/перезагрузить процесс (#shutdown) на «${currentServer.name}»?`)) {
+                            void onSendChatOrRcon(currentServer, '#shutdown', true);
+                          }
+                        }}
+                        className="py-2 px-2 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 text-[11px] font-bold"
+                      >
+                        #shutdown
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Quick Restart Warning Broadcasts */}
+                  <div className="pt-1 space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Быстрые объявления в чат
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {[
+                        { label: '📢 Рестарт 15м', text: 'Внимание! Плановый рестарт сервера через 15 минут!' },
+                        { label: '📢 Рестарт 5м', text: 'Внимание! Плановый рестарт сервера через 5 минут!' },
+                        { label: '📢 Рестарт 1м', text: 'Внимание! Рестарт сервера через 1 минуту!' },
+                        { label: '⚖️ Правила', text: 'Напоминаем: тимкилл на базе, оскорбления и саботаж запрещены!' },
+                      ].map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => void onSendChatOrRcon(currentServer, p.text, false)}
+                          className="py-2 px-2.5 rounded-xl bg-slate-950 active:bg-amber-500/20 border border-slate-800 text-[11px] font-bold text-slate-200 text-left"
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Mission / Scenario Switcher */}
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                      <MapIcon className="w-4 h-4 text-amber-400" />
+                      <span>Смена сценария / карты (#mission)</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loadingMissions || !onFetchServerMissions}
+                      onClick={async () => {
+                        if (!onFetchServerMissions) return;
+                        setLoadingMissions(true);
+                        try {
+                          const list = await onFetchServerMissions(currentServer);
+                          onShowToast(
+                            list.length > 0
+                              ? `Загружено сценариев с сервера: ${list.length}`
+                              : 'Сервер не вернул список миссий (проверьте RCON)'
+                          );
+                        } finally {
+                          setLoadingMissions(false);
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-amber-500 text-slate-950 text-[11px] font-extrabold flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingMissions ? 'animate-spin' : ''}`} />
+                      <span>Загрузить список</span>
+                    </button>
+                  </div>
+
+                  {/* Manual #mission input */}
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={customMissionName}
+                      onChange={(e) => setCustomMissionName(e.target.value)}
+                      placeholder="Имя сценария вручную (без .pbo)..."
+                      className="flex-1 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={!customMissionName.trim()}
+                      onClick={() => {
+                        const mName = customMissionName.trim();
+                        if (!mName) return;
+                        if (window.confirm(`Запустить сценарий «${mName}» на сервере «${currentServer.name}»?`)) {
+                          void onSendChatOrRcon(currentServer, `#mission ${mName}`, true);
+                          setCustomMissionName('');
+                        }
+                      }}
+                      className="px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-extrabold disabled:opacity-40 shrink-0"
+                    >
+                      Запуск
+                    </button>
+                  </div>
+
+                  {/* Loaded Server Missions List */}
+                  {(() => {
+                    const missions = serverMissionsMap[currentServer.id] || [];
+                    const filtered = missionSearch.trim()
+                      ? missions.filter((m) => m.toLowerCase().includes(missionSearch.trim().toLowerCase()))
+                      : missions;
+                    return (
+                      <div className="space-y-2">
+                        {missions.length > 0 && (
+                          <div className="relative">
+                            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={missionSearch}
+                              onChange={(e) => setMissionSearch(e.target.value)}
+                              placeholder={`Поиск среди ${missions.length} сценариев...`}
+                              className="w-full pl-8 pr-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+                            />
+                          </div>
+                        )}
+                        {filtered.length === 0 ? (
+                          <div className="text-[11px] text-slate-400 text-center py-4 bg-slate-950/60 rounded-xl border border-slate-800/70">
+                            Нажмите «Загрузить список», чтобы получить все сценарии (.pbo) с сервера по RCON.
+                          </div>
+                        ) : (
+                          <div className="max-h-72 overflow-y-auto space-y-1.5">
+                            {filtered.map((mName) => (
+                              <div
+                                key={mName}
+                                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800"
+                              >
+                                <span className="text-xs font-mono text-slate-100 truncate">{mName}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (
+                                      window.confirm(
+                                        `Сменить карту/сценарий на «${mName}» на сервере «${currentServer.name}»?`
+                                      )
+                                    ) {
+                                      void onSendChatOrRcon(currentServer, `#mission ${mName}`, true);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[11px] font-bold shrink-0"
+                                >
+                                  Выбрать
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Global Broadcast to ALL Servers */}
+                <div className="rounded-2xl bg-slate-900 border border-amber-500/30 p-3.5 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300">
+                    <Megaphone className="w-4 h-4" />
+                    <span>Объявление на ВСЕ активные серверы сразу</span>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={globalBroadcastText}
+                      onChange={(e) => setGlobalBroadcastText(e.target.value)}
+                      placeholder="Текст глобального объявления..."
+                      className="flex-1 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={sendingGlobalBroadcast || !globalBroadcastText.trim()}
+                      onClick={async () => {
+                        const txt = globalBroadcastText.trim();
+                        if (!txt) return;
+                        setSendingGlobalBroadcast(true);
+                        try {
+                          const eligible = servers.filter(
+                            (s) =>
+                              s.enabled !== false &&
+                              !String(s.gameType || '').toLowerCase().includes('reforger')
+                          );
+                          await Promise.allSettled(
+                            eligible.map((s) => onSendChatOrRcon(s, txt, false))
+                          );
+                          setGlobalBroadcastText('');
+                          onShowToast(`Объявление отправлено на ${eligible.length} серв.`);
+                        } finally {
+                          setSendingGlobalBroadcast(false);
+                        }
+                      }}
+                      className="px-3 py-2 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold disabled:opacity-40 shrink-0"
+                    >
+                      Всем
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         {subScreen === 'team_ops' && (
           <div className="arma-tab-stage pb-4">
             <TeamOpsWorkspace
@@ -1056,10 +1544,255 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
         )}
 
         {subScreen === 'schedule' && (
-          <div className="space-y-2.5 pb-4">
-            <div className="text-xs text-slate-400">
-              Всего плановых автосообщений и RCON-команд: <strong className="text-white">{scheduledTasks.length}</strong>
+          <div className="arma-tab-stage space-y-3 pb-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs text-slate-400">
+                Задач: <strong className="text-white">{scheduledTasks.length}</strong>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddTaskForm((v) => !v)}
+                className="px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold flex items-center gap-1"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{showAddTaskForm ? 'Скрыть форму' : 'Новая задача'}</span>
+              </button>
             </div>
+
+            {showAddTaskForm && (
+              <div className="rounded-2xl bg-slate-900 border border-amber-500/40 p-3.5 space-y-2.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setNewTaskType('message')}
+                    className={`py-2 rounded-xl text-xs font-bold border ${
+                      newTaskType === 'message'
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-950 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    Авто-сообщение
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewTaskType('command')}
+                    className={`py-2 rounded-xl text-xs font-bold border ${
+                      newTaskType === 'command'
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-950 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    RCON-команда
+                  </button>
+                </div>
+
+                {/* Target Servers Multi-Select */}
+                <div className="space-y-1">
+                  <div className="text-[11px] text-slate-400 font-semibold">Целевые серверы</div>
+                  <div className="flex flex-wrap gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewTaskAllServers(true);
+                        setNewTaskServerIds([]);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                        newTaskAllServers
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-slate-950 text-slate-400 border-slate-800'
+                      }`}
+                    >
+                      Все серверы
+                    </button>
+                    {servers.map((s) => {
+                      const picked = !newTaskAllServers && newTaskServerIds.includes(s.id);
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => {
+                            setNewTaskAllServers(false);
+                            setNewTaskServerIds((prev) =>
+                              prev.includes(s.id) ? prev.filter((id) => id !== s.id) : [...prev, s.id]
+                            );
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            picked
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400'
+                              : 'bg-slate-950 text-slate-300 border-slate-800'
+                          }`}
+                        >
+                          {s.name} {picked ? '✓' : ''}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  value={newTaskTitle}
+                  onChange={(e) => setNewTaskTitle(e.target.value)}
+                  placeholder="Название задачи (напр. Рестарт 6:00)"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+                />
+                <textarea
+                  rows={2}
+                  value={newTaskContent}
+                  onChange={(e) => setNewTaskContent(e.target.value)}
+                  placeholder={
+                    newTaskType === 'command'
+                      ? 'RCON-команда (напр. #shutdown или #restart)'
+                      : 'Текст сообщения в игровой чат...'
+                  }
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+                />
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setNewTaskMode('interval')}
+                    className={`py-2 rounded-xl text-xs font-bold border ${
+                      newTaskMode === 'interval'
+                        ? 'bg-sky-500 text-slate-950 border-sky-400'
+                        : 'bg-slate-950 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    Интервал (мин)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewTaskMode('exact_time')}
+                    className={`py-2 rounded-xl text-xs font-bold border ${
+                      newTaskMode === 'exact_time'
+                        ? 'bg-sky-500 text-slate-950 border-sky-400'
+                        : 'bg-slate-950 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    Точное время МСК
+                  </button>
+                </div>
+
+                {newTaskMode === 'interval' ? (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <input
+                      type="number"
+                      min={1}
+                      max={1440}
+                      value={newTaskIntervalMin}
+                      onChange={(e) => setNewTaskIntervalMin(Math.max(1, Number(e.target.value) || 30))}
+                      className="w-24 px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
+                    />
+                    {[15, 30, 60, 120].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setNewTaskIntervalMin(m)}
+                        className={`px-2 py-1 rounded-lg text-[11px] font-bold border ${
+                          newTaskIntervalMin === m
+                            ? 'bg-amber-500/20 text-amber-300 border-amber-400'
+                            : 'bg-slate-950 text-slate-400 border-slate-800'
+                        }`}
+                      >
+                        {m >= 60 ? `${m / 60}ч` : `${m}м`}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-slate-300">Время (МСК):</span>
+                    <input
+                      type="time"
+                      value={newTaskExactTime}
+                      onChange={(e) => setNewTaskExactTime(e.target.value)}
+                      className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
+                    />
+                  </div>
+                )}
+
+                {/* Days of week */}
+                <div className="flex items-center gap-1 flex-wrap">
+                  {[
+                    [1, 'Пн'],
+                    [2, 'Вт'],
+                    [3, 'Ср'],
+                    [4, 'Чт'],
+                    [5, 'Пт'],
+                    [6, 'Сб'],
+                    [7, 'Вс'],
+                  ].map(([dayNum, label]) => {
+                    const num = dayNum as number;
+                    const active = newTaskDays.includes(num);
+                    return (
+                      <button
+                        key={num}
+                        type="button"
+                        onClick={() =>
+                          setNewTaskDays((prev) =>
+                            prev.includes(num) ? prev.filter((x) => x !== num) : [...prev, num].sort()
+                          )
+                        }
+                        className={`px-2 py-1 rounded-lg text-[11px] font-bold border ${
+                          active
+                            ? 'bg-amber-500 text-slate-950 border-amber-400'
+                            : 'bg-slate-950 text-slate-500 border-slate-800'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={savingTask || !newTaskTitle.trim() || !newTaskContent.trim()}
+                  onClick={async () => {
+                    setSavingTask(true);
+                    try {
+                      const useAll = newTaskAllServers || newTaskServerIds.length === 0;
+                      const chosenSrvs = servers.filter((s) => newTaskServerIds.includes(s.id));
+                      const srvId = useAll
+                        ? 'all'
+                        : chosenSrvs.length === 1
+                        ? chosenSrvs[0].id
+                        : chosenSrvs.map((s) => s.id).join(',');
+                      const srvName = useAll
+                        ? 'Все серверы'
+                        : chosenSrvs.map((s) => s.name).join(', ');
+                      const task: ScheduledTask = {
+                        id: `task-${Date.now()}`,
+                        serverId: srvId,
+                        serverName: srvName,
+                        targetServerIds: useAll ? undefined : chosenSrvs.map((s) => s.id),
+                        type: newTaskType,
+                        title: newTaskTitle.trim(),
+                        content: newTaskContent.trim(),
+                        channel: 'global',
+                        mode: newTaskMode,
+                        intervalMinutes: newTaskMode === 'interval' ? newTaskIntervalMin : undefined,
+                        exactTime: newTaskMode === 'exact_time' ? newTaskExactTime : undefined,
+                        enabled: true,
+                        executionCount: 0,
+                        daysOfWeek:
+                          newTaskDays.length > 0 && newTaskDays.length < 7 ? newTaskDays : undefined,
+                      };
+                      await saveScheduledTask(task);
+                      setNewTaskTitle('');
+                      setNewTaskContent('');
+                      setShowAddTaskForm(false);
+                      onShowToast(`Задача «${task.title}» сохранена`);
+                    } finally {
+                      setSavingTask(false);
+                    }
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold disabled:opacity-40"
+                >
+                  {savingTask ? 'Сохранение...' : 'Сохранить задачу в БД'}
+                </button>
+              </div>
+            )}
+
             {scheduledTasks.length === 0 ? (
               <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
                 Нет настроенных автосообщений.
@@ -1099,9 +1832,354 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                   <div className="text-xs text-slate-300 bg-slate-950/80 rounded-xl p-2 break-words">
                     {task.content}
                   </div>
+                  <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                    {onExecuteScheduledTask && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void onExecuteScheduledTask(task);
+                          onShowToast(`Отправка задачи «${task.title}»...`);
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 border border-sky-500/40 text-sky-300 text-[11px] font-bold flex items-center gap-1"
+                      >
+                        <Play className="w-3 h-3" /> Выполнить
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (window.confirm(`Удалить задачу «${task.title}»?`)) {
+                          void deleteScheduledTask(task.id).then(() =>
+                            onShowToast(`Задача «${task.title}» удалена`)
+                          );
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 text-[11px] font-bold flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3 h-3" /> Удалить
+                    </button>
+                  </div>
                 </div>
               ))
             )}
+          </div>
+        )}
+
+        {subScreen === 'forbidden_nicks' && forbiddenNicksConfig && (
+          <div className="arma-tab-stage space-y-3 pb-4">
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-white">Авто-кик за запрещённый ник</div>
+                <div className="text-[11px] text-slate-400">
+                  Правил: {forbiddenNicksConfig.rules?.length || 0}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {onScanForbiddenOnline && (
+                  <button
+                    type="button"
+                    onClick={onScanForbiddenOnline}
+                    className="px-2.5 py-1.5 rounded-xl bg-sky-500/15 border border-sky-500/40 text-sky-300 text-[11px] font-bold"
+                  >
+                    Проверить
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = {
+                      ...forbiddenNicksConfig,
+                      autoKickEnabled: !forbiddenNicksConfig.autoKickEnabled,
+                    };
+                    void saveForbiddenNicknamesConfig(next, currentUser.nickname).then(() =>
+                      onShowToast(
+                        next.autoKickEnabled ? 'Авто-кик ников ВКЛЮЧЁН' : 'Авто-кик ников ВЫКЛЮЧЕН'
+                      )
+                    );
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border ${
+                    forbiddenNicksConfig.autoKickEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-950 text-slate-400 border-slate-700'
+                  }`}
+                >
+                  {forbiddenNicksConfig.autoKickEnabled ? 'ВКЛ' : 'ВЫКЛ'}
+                </button>
+              </div>
+            </div>
+
+            {/* Add Rule Form */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2">
+              <div className="text-xs font-bold text-white">Добавить запрещённый ник / слово</div>
+              <input
+                type="text"
+                value={newForbPattern}
+                onChange={(e) => setNewForbPattern(e.target.value)}
+                placeholder="Никнейм или слово..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+              />
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    ['contains', 'Содержит'],
+                    ['exact', 'Точное'],
+                    ['regex', 'RegExp'],
+                  ] as const
+                ).map(([mId, lbl]) => (
+                  <button
+                    key={mId}
+                    type="button"
+                    onClick={() => setNewForbMatchType(mId)}
+                    className={`py-1.5 rounded-lg text-[11px] font-bold border ${
+                      newForbMatchType === mId
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-950 text-slate-400 border-slate-800'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                value={newForbReason}
+                onChange={(e) => setNewForbReason(e.target.value)}
+                placeholder="Причина кика (необязательно)"
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+              />
+              <button
+                type="button"
+                disabled={!newForbPattern.trim()}
+                onClick={async () => {
+                  const pat = newForbPattern.trim();
+                  if (!pat) return;
+                  const next = {
+                    ...forbiddenNicksConfig,
+                    rules: [
+                      {
+                        id: `fn-${Date.now()}`,
+                        pattern: pat,
+                        matchType: newForbMatchType,
+                        category: 'other' as const,
+                        customReason: newForbReason.trim(),
+                        note: '',
+                        enabled: true,
+                        addedBy: currentUser.nickname,
+                        createdAt: new Date().toISOString(),
+                        kickCount: 0,
+                      },
+                      ...(forbiddenNicksConfig.rules || []),
+                    ],
+                  };
+                  await saveForbiddenNicknamesConfig(next, currentUser.nickname);
+                  setNewForbPattern('');
+                  setNewForbReason('');
+                  onShowToast(`Добавлено правило «${pat}»`);
+                }}
+                className="w-full py-2 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold disabled:opacity-40"
+              >
+                + Добавить правило
+              </button>
+            </div>
+
+            {/* Rules List */}
+            <div className="space-y-1.5">
+              {(forbiddenNicksConfig.rules || []).map((rule) => (
+                <div
+                  key={rule.id}
+                  className="rounded-xl bg-slate-900 border border-slate-800 px-3 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white truncate">{rule.pattern}</div>
+                    <div className="text-[10px] text-slate-400">
+                      {rule.matchType === 'exact'
+                        ? 'Точное'
+                        : rule.matchType === 'regex'
+                        ? 'RegExp'
+                        : 'Содержит'}{' '}
+                      {rule.customReason ? `• ${rule.customReason}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = {
+                          ...forbiddenNicksConfig,
+                          rules: forbiddenNicksConfig.rules.map((r) =>
+                            r.id === rule.id ? { ...r, enabled: !r.enabled } : r
+                          ),
+                        };
+                        void saveForbiddenNicknamesConfig(next, currentUser.nickname);
+                      }}
+                      className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                        rule.enabled !== false
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-950 text-slate-500 border-slate-800'
+                      }`}
+                    >
+                      {rule.enabled !== false ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = {
+                          ...forbiddenNicksConfig,
+                          rules: forbiddenNicksConfig.rules.filter((r) => r.id !== rule.id),
+                        };
+                        void saveForbiddenNicknamesConfig(next, currentUser.nickname);
+                      }}
+                      className="p-1.5 rounded-lg bg-rose-500/15 text-rose-300"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {subScreen === 'servers_admin' && (
+          <div className="arma-tab-stage space-y-3 pb-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs text-slate-400">
+                Серверов в БД: <strong className="text-white">{servers.length}</strong>
+              </div>
+              {onAddServer && (
+                <button
+                  type="button"
+                  onClick={() => setShowAddSrvForm((v) => !v)}
+                  className="px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{showAddSrvForm ? 'Скрыть' : 'Добавить сервер'}</span>
+                </button>
+              )}
+            </div>
+
+            {showAddSrvForm && onAddServer && (
+              <div className="rounded-2xl bg-slate-900 border border-amber-500/40 p-3.5 space-y-2">
+                <input
+                  type="text"
+                  value={newSrvName}
+                  onChange={(e) => setNewSrvName(e.target.value)}
+                  placeholder="Название сервера"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+                />
+                <div className="grid grid-cols-3 gap-1">
+                  {(['Arma 3', 'Arma 2', 'Arma Reforger'] as const).map((gt) => (
+                    <button
+                      key={gt}
+                      type="button"
+                      onClick={() => setNewSrvGameType(gt)}
+                      className={`py-1.5 rounded-lg text-[11px] font-bold border ${
+                        newSrvGameType === gt
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-slate-950 text-slate-400 border-slate-800'
+                      }`}
+                    >
+                      {gt}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={newSrvIp}
+                  onChange={(e) => setNewSrvIp(e.target.value)}
+                  placeholder="IP адрес сервера"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
+                />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="number"
+                    value={newSrvPort}
+                    onChange={(e) => setNewSrvPort(e.target.value)}
+                    placeholder="Игровой порт (2302)"
+                    className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    value={newSrvRconPort}
+                    onChange={(e) => setNewSrvRconPort(e.target.value)}
+                    placeholder="RCON порт (2306)"
+                    className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
+                  />
+                </div>
+                <input
+                  type="password"
+                  value={newSrvRconPass}
+                  onChange={(e) => setNewSrvRconPass(e.target.value)}
+                  placeholder="RCON пароль (шифруется AES-256)"
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+                />
+                <button
+                  type="button"
+                  disabled={savingSrv || !newSrvName.trim() || !newSrvIp.trim()}
+                  onClick={async () => {
+                    setSavingSrv(true);
+                    try {
+                      await onAddServer({
+                        name: newSrvName,
+                        ip: newSrvIp,
+                        port: Number(newSrvPort) || 2302,
+                        rconPort: Number(newSrvRconPort) || 2306,
+                        rconPassword: newSrvRconPass,
+                        gameType: newSrvGameType,
+                      });
+                      setNewSrvName('');
+                      setNewSrvIp('');
+                      setNewSrvRconPass('');
+                      setShowAddSrvForm(false);
+                    } finally {
+                      setSavingSrv(false);
+                    }
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold disabled:opacity-40"
+                >
+                  {savingSrv ? 'Сохранение...' : 'Сохранить сервер'}
+                </button>
+              </div>
+            )}
+
+            {servers.map((srv) => (
+              <div
+                key={srv.id}
+                className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-white truncate">{srv.name}</div>
+                  <div className="text-[11px] text-slate-400">
+                    {srv.gameType || 'Arma 3'} • {srv.currentMap || '—'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onToggleServerEnabled && (
+                    <button
+                      type="button"
+                      onClick={() => void onToggleServerEnabled(srv)}
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold border flex items-center gap-1 ${
+                        srv.enabled !== false
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-950 text-slate-400 border-slate-700'
+                      }`}
+                    >
+                      <Power className="w-3 h-3" />
+                      {srv.enabled !== false ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                  )}
+                  {onDeleteServer && isMasterAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteServer(srv.id, srv.name)}
+                      className="p-2 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
         )}
 
@@ -1979,9 +3057,18 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
         {/* ================= MAIN 5 MOBILE TABS ================= */}
         {subScreen === null && tab === 'servers' && (
           <div className="arma-tab-stage space-y-2.5 pb-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-bold text-white">Игровые серверы ({servers.length})</h2>
-              <span className="text-xs font-mono text-emerald-400">Всего онлайн: {totalOnline}</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSubScreen('missions_control')}
+                  className="px-2.5 py-1 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] font-bold flex items-center gap-1"
+                >
+                  <MapIcon className="w-3.5 h-3.5" /> Карта / RCON
+                </button>
+                <span className="text-xs font-mono text-emerald-400">{totalOnline}</span>
+              </div>
             </div>
 
             {servers.length === 0 ? (
@@ -2111,10 +3198,10 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                   : 'Игроки по запросу не найдены.'}
               </div>
             ) : (
-              filteredPlayers.map((player) => {
+              filteredPlayers.map((player, pIdx) => {
                 const banCnt = getPlayerBanCount(player);
-                const copyId = `guid-${player.slotId}-${player.guid}`;
-                const cardKey = `${player.slotId}-${player.guid || player.name}`;
+                const copyId = `guid-${currentServer?.id || 'srv'}-${player.slotId}-${player.guid || pIdx}`;
+                const cardKey = `${currentServer?.id || 'srv'}-${player.id || `${player.slotId}-${player.guid || player.name}`}-${pIdx}`;
                 const risk = analyzePlayerRisk(player, bans, dossiers);
                 const swipeDir = swipedPlayerKey?.key === cardKey ? swipedPlayerKey.dir : null;
                 return (
@@ -2296,14 +3383,17 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
 
         {subScreen === null && tab === 'chat' && (
           <div className="flex flex-col h-full space-y-2">
-            {/* Server Chips + Filter Toggle */}
+            {/* Server Multi-Select Chips + Filter Toggle */}
             <div className="flex items-center gap-1.5 shrink-0">
               <div className="flex-1 flex items-center gap-1.5 overflow-x-auto pb-1">
                 <button
                   type="button"
-                  onClick={() => setChatServerFilter('active')}
+                  onClick={() => {
+                    setChatServerMode('active');
+                    setSelectedChatServerIds([]);
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
-                    chatServerFilter === 'active'
+                    chatServerMode === 'active'
                       ? 'bg-amber-500 text-slate-950 border-amber-400'
                       : 'bg-slate-900 text-slate-300 border-slate-800'
                   }`}
@@ -2312,45 +3402,61 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setChatServerFilter('all')}
+                  onClick={() => {
+                    setChatServerMode('all');
+                    setSelectedChatServerIds([]);
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
-                    chatServerFilter === 'all'
+                    chatServerMode === 'all'
                       ? 'bg-amber-500 text-slate-950 border-amber-400'
                       : 'bg-slate-900 text-slate-300 border-slate-800'
                   }`}
                 >
-                  Все серверы
+                  Все ({servers.length})
                 </button>
-                {servers.map((srv) => (
-                  <button
-                    key={srv.id}
-                    type="button"
-                    onClick={() => setChatServerFilter(srv.id)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 ${
-                      chatServerFilter === srv.id
-                        ? 'bg-amber-500 text-slate-950 border-amber-400'
-                        : 'bg-slate-900 text-slate-300 border-slate-800'
-                    }`}
-                  >
-                    {srv.name}
-                  </button>
-                ))}
+                {servers.map((srv) => {
+                  const isPicked =
+                    chatServerMode === 'custom' && selectedChatServerIds.includes(srv.id);
+                  return (
+                    <button
+                      key={srv.id}
+                      type="button"
+                      onClick={() => toggleMobileChatServer(srv.id)}
+                      className={`px-2.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap border shrink-0 flex items-center gap-1 ${
+                        isPicked
+                          ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400'
+                          : 'bg-slate-900 text-slate-300 border-slate-800'
+                      }`}
+                    >
+                      <span>{srv.name}</span>
+                      <span className="text-[10px] opacity-80">{isPicked ? '✓' : '+'}</span>
+                    </button>
+                  );
+                })}
               </div>
               <button
                 type="button"
                 onClick={() => setChatFiltersOpen((v) => !v)}
-                className={`p-2 rounded-xl border shrink-0 ${
-                  chatFiltersOpen || chatChannelFilter !== 'ALL' || chatDatePreset !== 'all' || chatSearchQuery
+                className={`p-2 rounded-xl border shrink-0 relative ${
+                  chatFiltersOpen ||
+                  disabledChatChannels.length > 0 ||
+                  chatDatePreset !== 'all' ||
+                  chatSearchQuery
                     ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
                     : 'bg-slate-900 border-slate-800 text-slate-300'
                 }`}
-                title="Фильтры чата"
+                title="Фильтры чата (каналы, даты, поиск)"
               >
                 <Filter className="w-4 h-4" />
+                {disabledChatChannels.length > 0 && (
+                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-amber-500 text-slate-950 text-[9px] font-extrabold flex items-center justify-center">
+                    {disabledChatChannels.length}
+                  </span>
+                )}
               </button>
             </div>
 
-            {/* Expandable Chat Filters Panel (Channels, Date Period, Search, Visibility Filter) */}
+            {/* Expandable Chat Filters Panel (Multi-Select Channels, Date Period, Custom Dates, Sort, Search, Visibility Filter) */}
             {chatFiltersOpen && (
               <div className="shrink-0 rounded-2xl bg-slate-900 border border-slate-800 p-2.5 space-y-2">
                 <div className="relative">
@@ -2363,27 +3469,35 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                     className="w-full pl-8 pr-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
                   />
                 </div>
-                <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+                <div className="flex flex-wrap items-center gap-1">
                   {CHAT_CHANNELS.map((ch) => {
                     const chColor =
                       ch.themeKey && uiTheme?.[ch.themeKey]
                         ? String(uiTheme[ch.themeKey])
                         : ch.defaultColor;
-                    const active = chatChannelFilter === ch.id;
+                    const isAllBtn = ch.id === 'ALL';
+                    const isEnabled = isAllBtn
+                      ? disabledChatChannels.length === 0
+                      : !disabledChatChannels.includes(ch.id);
                     return (
                       <button
                         key={ch.id}
                         type="button"
-                        onClick={() => setChatChannelFilter(ch.id)}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap border shrink-0 flex items-center gap-1.5 ${
-                          active
-                            ? 'bg-sky-500 text-slate-950 border-sky-400'
-                            : 'bg-slate-950 text-slate-300 border-slate-800'
+                        onClick={() => toggleMobileChatChannel(ch.id)}
+                        className={`px-2 py-1 rounded-lg text-[10.5px] font-bold whitespace-nowrap border flex items-center gap-1 transition-all ${
+                          isAllBtn
+                            ? isEnabled
+                              ? 'bg-amber-500 text-slate-950 border-amber-400'
+                              : 'bg-slate-950 text-slate-400 border-slate-800'
+                            : isEnabled
+                            ? 'bg-slate-950 border-slate-700'
+                            : 'bg-slate-950/50 text-slate-500 border-slate-800/70 opacity-55 line-through'
                         }`}
                         style={
-                          !active && chColor
+                          !isAllBtn && isEnabled && chColor
                             ? {
-                                borderColor: hexToRgbaSafe(chColor, 0.4),
+                                backgroundColor: hexToRgbaSafe(chColor, 0.16),
+                                borderColor: hexToRgbaSafe(chColor, 0.5),
                                 color: chColor,
                               }
                             : undefined
@@ -2392,10 +3506,15 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                         {chColor && (
                           <span
                             className="w-2 h-2 rounded-full shrink-0"
-                            style={{ backgroundColor: active ? '#0f172a' : chColor }}
+                            style={{ backgroundColor: isEnabled ? chColor : '#475569' }}
                           />
                         )}
                         <span>{ch.label}</span>
+                        {!isAllBtn && (
+                          <span className="text-[9.5px] font-extrabold">
+                            {isEnabled ? '✓' : '×'}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -2409,13 +3528,14 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                         { id: 'yesterday', label: 'Вчера' },
                         { id: '3days', label: '3 дня' },
                         { id: '7days', label: '7 дней' },
+                        { id: 'custom', label: 'Интервал' },
                       ] as const
                     ).map((p) => (
                       <button
                         key={p.id}
                         type="button"
                         onClick={() => setChatDatePreset(p.id)}
-                        className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold border whitespace-nowrap ${
                           chatDatePreset === p.id
                             ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
                             : 'bg-slate-950 text-slate-400 border-slate-800'
@@ -2425,14 +3545,41 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                       </button>
                     ))}
                   </div>
-                  <button
-                    type="button"
-                    onClick={onOpenChatVisibilityFilter}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-[10px] font-bold"
-                  >
-                    Фильтр видимости
-                  </button>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChatSortOrder((s) => (s === 'newest' ? 'oldest' : 'newest'))
+                      }
+                      className="px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 text-[10px] font-bold"
+                    >
+                      {chatSortOrder === 'newest' ? '↓ Новые' : '↑ Старые'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onOpenChatVisibilityFilter}
+                      className="px-2 py-1 rounded-lg bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-[10px] font-bold"
+                    >
+                      Фильтр видимости
+                    </button>
+                  </div>
                 </div>
+                {chatDatePreset === 'custom' && (
+                  <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                    <input
+                      type="date"
+                      value={chatCustomStartDate}
+                      onChange={(e) => setChatCustomStartDate(e.target.value)}
+                      className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-white"
+                    />
+                    <input
+                      type="date"
+                      value={chatCustomEndDate}
+                      onChange={(e) => setChatCustomEndDate(e.target.value)}
+                      className="px-2 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] text-white"
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -2782,15 +3929,20 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
 
             <div className="grid grid-cols-2 gap-2">
               {[
+                { id: 'missions_control' as const, label: 'Карты, сценарии и RCON', icon: MapIcon, color: 'text-amber-400' },
                 { id: 'team_ops' as const, label: 'Жалобы, смена, ивенты', icon: ShieldAlert, color: 'text-rose-400' },
-                { id: 'moderation' as const, label: 'BattlEye модерация', icon: Shield, color: 'text-amber-400' },
-                { id: 'schedule' as const, label: 'Автосообщения', icon: Clock, color: 'text-sky-400' },
+                { id: 'moderation' as const, label: 'BattlEye модерация', icon: Shield, color: 'text-orange-400' },
+                { id: 'schedule' as const, label: 'Автосообщения (CRUD)', icon: Clock, color: 'text-sky-400' },
+                { id: 'forbidden_nicks' as const, label: 'Запрещённые ники', icon: AlertTriangle, color: 'text-rose-300' },
                 { id: 'comments' as const, label: 'Заметки', icon: FileText, color: 'text-emerald-400' },
                 { id: 'stats' as const, label: 'Статистика', icon: BarChart3, color: 'text-indigo-400' },
                 { id: 'admin_chat' as const, label: 'Чат админов', icon: MessageSquare, color: 'text-purple-400' },
-                { id: 'settings' as const, label: 'Вид, звуки, уведомления', icon: Settings, color: 'text-cyan-400' },
+                { id: 'settings' as const, label: 'Вид, цвета, звуки', icon: Settings, color: 'text-cyan-400' },
+                ...(isMasterAdmin || currentUser.canManageServers
+                  ? [{ id: 'servers_admin' as const, label: 'Управление серверами', icon: Server, color: 'text-emerald-300' }]
+                  : []),
                 ...(isMasterAdmin
-                  ? [{ id: 'master' as const, label: 'Мастер-Админ', icon: Crown, color: 'text-amber-300' }]
+                  ? [{ id: 'master' as const, label: 'Мастер-Админ и Вебхуки', icon: Crown, color: 'text-amber-300' }]
                   : []),
               ].map((item) => {
                 const Icon = item.icon;

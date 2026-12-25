@@ -16785,6 +16785,67 @@ export default function App() {
           buttonColorTheme={buttonColorTheme}
           logFontFamily={networkDartSettings.logFontFamily}
           adminNotificationSettings={adminNotificationSettings}
+          serverMissionsMap={serverMissionsMap}
+          forbiddenNicksConfig={forbiddenNicksConfig}
+          onFetchServerMissions={async (srv) => {
+            const res = await executeRealRconCommand(srv, 'missions');
+            const raw = String(res.response || '').trim();
+            const parsed = raw
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(
+                (line) =>
+                  line &&
+                  !line.toLowerCase().startsWith('missions on server') &&
+                  !line.startsWith('---')
+              )
+              .map((line) => line.replace(/\.pbo$/i, '').trim())
+              .filter(Boolean);
+            if (parsed.length > 0) {
+              setServerMissionsMap((prev) => ({ ...prev, [srv.id]: parsed }));
+            }
+            return parsed;
+          }}
+          onExecuteScheduledTask={async (task) => {
+            await executeScheduledTask(task);
+          }}
+          onScanForbiddenOnline={() => {
+            handleScanAndKickForbiddenOnlinePlayers(true);
+          }}
+          onToggleServerEnabled={async (srv) => {
+            await handleToggleServerEnabled(srv);
+          }}
+          onDeleteServer={(srvId, srvName) => {
+            handleDeleteServer(srvId, srvName);
+          }}
+          onAddServer={async (input) => {
+            const newId = `server-${Date.now()}`;
+            const newSrv: ArmaServer = ensureServerEncryptedFields({
+              id: newId,
+              name: input.name.trim() || `Arma Server #${servers.length + 1}`,
+              ip: input.ip.trim(),
+              port: Number(input.port) || 2302,
+              rconPort: Number(input.rconPort) || 2306,
+              rconPassword: input.rconPassword.trim() || undefined,
+              gameType: input.gameType || 'Arma 3',
+              currentMap: '',
+              mission: '',
+              playersOnline: 0,
+              maxPlayers: 64,
+              serverFps: 50,
+              uptime: 'Онлайн',
+              isOnline: true,
+              battlEyeEnabled: true,
+              version: '1.0',
+              weather: 'По данным сервера',
+              timeOfDay: formatMoscowTime(Date.now(), { withSeconds: false, withMskSuffix: true }),
+              queryLatencyMs: 0,
+              lastQueryTime: new Date().toISOString(),
+            });
+            await saveServer(newSrv, { allowNew: true, isExplicitAdminSave: true });
+            setSelectedServerId(newId);
+            showToast(`Сервер «${newSrv.name}» добавлен и зашифрован (AES-256)`);
+          }}
           onOpenCommandPalette={() => setShowCommandPalette(true)}
           onTemplatesUpdated={setTeamQuickTemplates}
           getServerOnlineCount={getServerOnlineCount}
@@ -16814,10 +16875,10 @@ export default function App() {
           onSendChatOrRcon={async (srv, text, isRawCommand) => {
             const cmd = isRawCommand ? text : `say -1 [${currentUser.nickname}]: ${text}`;
             const res = await executeRealRconCommand(srv, cmd);
-            if (res.success) {
-              showToast(isRawCommand ? `RCON отправлено: ${text}` : `Сообщение отправлено на ${srv.name}`);
+            if (res.success && res.authenticated) {
+              showToast(isRawCommand ? `RCON выполнено: ${text}` : `Сообщение доставлено на ${srv.name}`);
             } else {
-              showToast(`Ошибка отправки RCON: ${res.error || 'нет ответа'}`);
+              showToast(`Не доставлено (RCON): ${res.error || 'нет подтверждения от BattlEye'}`);
             }
           }}
           onUnbanRecord={(banRec) => {

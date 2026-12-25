@@ -303,8 +303,8 @@ pub fn spawn_scheduled_tasks_runner(state: AppState) {
             let msk_now = now_utc + ChronoDuration::hours(3);
             let msk_hhmm = msk_now.format("%H:%M").to_string();
             let msk_day_minute = msk_now.format("%Y-%m-%d %H:%M").to_string();
-            // JS-compatible weekday: 0 = Sunday, 1 = Monday, ..., 6 = Saturday
-            let msk_weekday_js = msk_now.weekday().num_days_from_sunday() as i64;
+            // ISO weekday: 1 = Monday .. 7 = Sunday (matches UI `[1..7]`), also accepts 0 as Sunday alias
+            let msk_weekday_iso = msk_now.weekday().number_from_monday() as i64;
 
             for r in rows {
                 let task_id: String = r.try_get("id").unwrap_or_default();
@@ -364,13 +364,13 @@ pub fn spawn_scheduled_tasks_runner(state: AppState) {
                     }
                 }
 
-                // Respect daysOfWeek filter (0=Sun..6=Sat in Moscow time) if configured
+                // Respect daysOfWeek filter (1=Mon..7=Sun in Moscow time, 0 accepted as Sunday alias) if configured
                 if let Some(days_arr) = meta_json.get("daysOfWeek").and_then(|v| v.as_array()) {
                     if !days_arr.is_empty() {
                         let allowed = days_arr
                             .iter()
                             .filter_map(|v| v.as_i64())
-                            .any(|d| d == msk_weekday_js);
+                            .any(|d| d == msk_weekday_iso || (msk_weekday_iso == 7 && d == 0));
                         if !allowed {
                             continue;
                         }
@@ -489,13 +489,77 @@ pub fn spawn_scheduled_tasks_runner(state: AppState) {
                         .collect()
                 };
 
+                let now_iso = now_utc.to_rfc3339();
+                let sender_name_tag = if is_command {
+                    "[АВТО-КОМАНДА]"
+                } else {
+                    "[АВТО-СООБЩЕНИЕ]"
+                };
+
                 for srv in targets {
-                    if let Err(e) = execute_rcon_on_server(&state, &srv, &rcon_cmd).await {
-                        warn!("Scheduled task [{}] failed on [{}]: {e}", title, srv.name);
+                    let msg_ts = Utc::now().timestamp_millis();
+                    let chat_id = format!(
+                        "auto-{}-{}-{msg_ts}-{}",
+                        task_id,
+                        srv.id,
+                        rand::random::<u16>()
+                    );
+                    let log_body = match execute_rcon_on_server(&state, &srv, &rcon_cmd).await {
+                        Ok(resp) => {
+                            let status_txt = if resp.trim().is_empty() {
+                                "Доставлено".to_string()
+                            } else {
+                                resp.trim().to_string()
+                            };
+                            format!("{} | Статус: {status_txt}", content.trim())
+                        }
+                        Err(e) => {
+                            warn!("Scheduled task [{}] failed on [{}]: {e}", title, srv.name);
+                            format!("{} | ⚠ Не доставлено: {e}", content.trim())
+                        }
+                    };
+
+                    // Persist to game_chat_logs so auto-messages appear in the «Авто-сообщения» channel & archive
+                    let _ = sqlx::query(
+                        "INSERT IGNORE INTO `game_chat_logs`
+                         (`id`, `server_id`, `server_name`, `channel`, `sender_name`, `sender_guid`, `message`, `timestamp_ms`)
+                         VALUES (?, ?, ?, 'auto_dispatch', ?, 'auto-dispatch', ?, ?)",
+                    )
+                    .bind(&chat_id)
+                    .bind(&srv.id)
+                    .bind(&srv.name)
+                    .bind(sender_name_tag)
+                    .bind(&log_body)
+                    .bind(msg_ts)
+                    .execute(&pool)
+                    .await;
+
+                    if let Some(snap) = state.live_sessions.write().await.get_mut(&srv.id) {
+                        snap.last_message_at = msg_ts;
+                        snap.pending_messages_count = snap.pending_messages_count.saturating_add(1);
                     }
+
+                    // Push immediately to all connected PC & Android clients
+                    state
+                        .broadcast_event(
+                            "chat:message",
+                            json!({
+                                "id": chat_id,
+                                "serverId": srv.id,
+                                "serverName": srv.name,
+                                "channel": "auto_dispatch",
+                                "senderName": sender_name_tag,
+                                "senderGuid": "auto-dispatch",
+                                "message": log_body,
+                                "timestamp": msg_ts,
+                                "timestampMs": msg_ts,
+                                "createdAt": Utc::now().to_rfc3339(),
+                            }),
+                            json!({ "serverId": srv.id }),
+                        )
+                        .await;
                 }
 
-                let now_iso = now_utc.to_rfc3339();
                 let _ = sqlx::query(
                     "UPDATE `scheduled_rcon_tasks` SET `last_executed` = ?, `execution_count` = COALESCE(`execution_count`, 0) + 1 WHERE `id` = ?",
                 )
