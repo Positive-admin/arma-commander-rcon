@@ -430,31 +430,69 @@ pub async fn execute_rcon_on_server(
     }
 
     let chunks = split_battleye_say_command(trimmed, BATTLEYE_RCON_MAX_PAYLOAD_BYTES);
+
+    // 1. Try existing (or newly established) persistent session first
     if let Some(sess) = ensure_persistent_session(state, srv).await {
         let mut out = Vec::new();
-        for ch in chunks {
-            match sess.execute(&ch, 3000).await {
+        let mut session_failed = false;
+        for ch in &chunks {
+            match sess.execute(ch, 3000).await {
                 Ok(s) => out.push(s),
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    warn!(
+                        "Persistent RCON session failed for [{}] on command (will evict & reconnect): {e}",
+                        srv.name
+                    );
+                    session_failed = true;
+                    break;
+                }
             }
         }
-        return Ok(format_rcon_responses(out));
+        if !session_failed {
+            return Ok(format_rcon_responses(out));
+        }
+        // Evict stale/dead persistent session immediately before clean reconnect retry
+        state.persistent_rcon.write().await.remove(&srv.id);
     }
 
-    let addr: SocketAddr = format!("{}:{}", srv.ip.trim(), srv.rcon_port)
-        .parse()
-        .map_err(|_| "Invalid IP:RCON port".to_string())?;
-    let mut client = BattlEyeClient::connect(addr, &srv.rcon_password, 3500)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for ch in chunks {
-        match client.execute(&ch, 3000).await {
-            Ok(s) => out.push(s),
-            Err(e) => return Err(e.to_string()),
+    // 2. Clean fresh BattlEye RCON login + verified 0x01 <seq> ACK delivery (tries rcon_port, then game port fallback)
+    let mut candidate_ports = vec![srv.rcon_port];
+    if srv.port > 0 && srv.port != srv.rcon_port {
+        candidate_ports.push(srv.port);
+    }
+    let mut last_err = "BattlEye RCON недоступен".to_string();
+    for rport in candidate_ports {
+        if rport == 0 {
+            continue;
+        }
+        let Ok(addr) = format!("{}:{}", srv.ip.trim(), rport).parse::<SocketAddr>() else {
+            last_err = "Некорректный IP:RCON порт".to_string();
+            continue;
+        };
+        match BattlEyeClient::connect(addr, &srv.rcon_password, 3500).await {
+            Ok(mut client) => {
+                let mut out = Vec::new();
+                let mut ok = true;
+                for ch in &chunks {
+                    match client.execute(ch, 3000).await {
+                        Ok(s) => out.push(s),
+                        Err(e) => {
+                            last_err = format!("BattlEye RCON не подтвердил доставку ({e})");
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    return Ok(format_rcon_responses(out));
+                }
+            }
+            Err(e) => {
+                last_err = format!("Ошибка подключения RCON ({addr}): {e}");
+            }
         }
     }
-    Ok(format_rcon_responses(out))
+    Err(last_err)
 }
 
 /// Inspects a single configured Arma server via Steam A2S + persistent BattlEye UDP RCON,

@@ -317,8 +317,10 @@ impl BattlEyeClient {
         let mut buf = [0u8; 8192];
         let mut multi_parts: HashMap<u8, Vec<u8>> = HashMap::new();
         let mut expected_total: Option<u8> = None;
+        let mut ack_received = false;
+        let mut resent_once = false;
         let start = Instant::now();
-        let total_budget = Duration::from_millis(timeout_ms.max(1200));
+        let total_budget = Duration::from_millis(timeout_ms.max(1500));
 
         loop {
             let elapsed = start.elapsed();
@@ -328,7 +330,12 @@ impl BattlEyeClient {
             let remaining = total_budget - elapsed;
             let recv_res = timeout(remaining.min(Duration::from_millis(900)), self.socket.recv(&mut buf)).await;
             let Ok(Ok(n)) = recv_res else {
-                // Commands like `say -1` or `kick` often produce no response packet
+                // Retry UDP send once if no 0x01 <seq> ACK has arrived yet (handles single UDP packet drop)
+                if !ack_received && !resent_once && start.elapsed() < total_budget {
+                    resent_once = true;
+                    let _ = self.socket.send(&pkt).await;
+                    continue;
+                }
                 break;
             };
             let Ok(parsed) = parse_be_packet(&buf[..n]) else {
@@ -344,22 +351,25 @@ impl BattlEyeClient {
                     seq: resp_seq,
                     multi,
                     payload,
-                } if resp_seq == seq => match multi {
-                    None => return Ok(decode_utf8_lossy_clean(&payload)),
-                    Some((total, idx)) => {
-                        expected_total = Some(total);
-                        multi_parts.insert(idx, payload);
-                        if multi_parts.len() >= total as usize {
-                            let mut combined = Vec::new();
-                            for i in 0..total {
-                                if let Some(part) = multi_parts.get(&i) {
-                                    combined.extend_from_slice(part);
+                } if resp_seq == seq => {
+                    ack_received = true;
+                    match multi {
+                        None => return Ok(decode_utf8_lossy_clean(&payload)),
+                        Some((total, idx)) => {
+                            expected_total = Some(total);
+                            multi_parts.insert(idx, payload);
+                            if multi_parts.len() >= total as usize {
+                                let mut combined = Vec::new();
+                                for i in 0..total {
+                                    if let Some(part) = multi_parts.get(&i) {
+                                        combined.extend_from_slice(part);
+                                    }
                                 }
+                                return Ok(decode_utf8_lossy_clean(&combined));
                             }
-                            return Ok(decode_utf8_lossy_clean(&combined));
                         }
                     }
-                },
+                }
                 _ => {}
             }
         }
@@ -374,7 +384,11 @@ impl BattlEyeClient {
             return Ok(decode_utf8_lossy_clean(&combined));
         }
 
-        Ok(String::new())
+        if ack_received {
+            Ok(String::new())
+        } else {
+            Err(RconError::Timeout)
+        }
     }
 }
 
@@ -515,8 +529,8 @@ impl PersistentBattlEyeSession {
                         break;
                     }
                     Err(_) => {
-                        // Silence for >45s despite keepalives -> connection likely dead
-                        if last_activity.elapsed() > Duration::from_secs(65) {
+                        // Silence for >48s despite 20s keepalives -> connection dead
+                        if last_activity.elapsed() > Duration::from_secs(48) {
                             recv_alive.store(false, std::sync::atomic::Ordering::SeqCst);
                             let _ = recv_tx.send(LiveRconBroadcast::Disconnected("RCON keepalive timeout".into()));
                             break;
@@ -526,12 +540,12 @@ impl PersistentBattlEyeSession {
             }
         });
 
-        // Keepalive task: sends empty 0x01 command packet every 25s (BattlEye standard keepalive)
+        // Keepalive task: sends empty 0x01 command packet every 20s (BattlEye standard keepalive)
         let ka_sock = socket.clone();
         let ka_seq = seq.clone();
         let ka_alive = alive.clone();
         let ka_handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(25));
+            let mut ticker = tokio::time::interval(Duration::from_secs(20));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
@@ -578,25 +592,44 @@ impl PersistentBattlEyeSession {
             *g = g.wrapping_add(1);
             cur
         };
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         self.pending_cmds.lock().await.insert(s, tx);
 
         let mut payload = Vec::with_capacity(2 + command.len());
         payload.push(0x01);
         payload.push(s);
         payload.extend_from_slice(command.as_bytes());
-        if let Err(e) = self.socket.send(&build_be_packet(&payload)).await {
+        let pkt = build_be_packet(&payload);
+        if let Err(e) = self.socket.send(&pkt).await {
             self.pending_cmds.lock().await.remove(&s);
             self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(RconError::Io(e));
         }
 
-        match timeout(Duration::from_millis(timeout_ms.max(1200)), rx).await {
+        // Wait up to half budget for BattlEye 0x01 <seq> ACK; if lost on UDP, resend once
+        let total_ms = timeout_ms.max(1800);
+        let first_wait = Duration::from_millis(total_ms / 2);
+        match timeout(first_wait, &mut rx).await {
+            Ok(Ok(text)) => return Ok(text),
+            Ok(Err(_)) => {
+                self.pending_cmds.lock().await.remove(&s);
+                self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(RconError::Timeout);
+            }
+            Err(_) => {
+                // Single UDP retransmit with identical seq number
+                let _ = self.socket.send(&pkt).await;
+            }
+        }
+
+        match timeout(Duration::from_millis(total_ms - total_ms / 2), rx).await {
             Ok(Ok(text)) => Ok(text),
             _ => {
+                // BattlEye ALWAYS sends a 0x01 <seq> ACK (even with empty payload for `say -1` / `kick`).
+                // No ACK means the persistent session is stale/dead — mark dead so caller reconnects & retries!
                 self.pending_cmds.lock().await.remove(&s);
-                // Commands like `say -1` / `kick` produce no response packet — return empty Ok
-                Ok(String::new())
+                self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                Err(RconError::Timeout)
             }
         }
     }
@@ -625,6 +658,17 @@ mod tests {
         let mut corrupted = raw.clone();
         corrupted[8] ^= 0xFF;
         assert!(parse_be_packet(&corrupted).is_err());
+
+        // Empty CommandResponse 0x01 <seq> is BattlEye's real ACK for `say -1` / `kick`
+        let ack_raw = build_be_packet(&[0x01, 0x07]);
+        assert_eq!(
+            parse_be_packet(&ack_raw).unwrap(),
+            BattlEyePacket::CommandResponse {
+                seq: 7,
+                multi: None,
+                payload: vec![]
+            }
+        );
     }
 
     #[test]
