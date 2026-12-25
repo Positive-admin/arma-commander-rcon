@@ -283,6 +283,8 @@ export function subscribeToLiveEvents(
     'task:mutation',
     'admin:mutation',
     'MOD_UPDATE_ALERT',
+    'admin_chat:message',
+    'server:status_changed',
     'system:ready',
   ];
 
@@ -368,7 +370,12 @@ export function subscribeToLiveEvents(
         }
       } catch {}
     }
-    if (!updatedOpenWs && activeEventSources.length > 0) {
+    if (!updatedOpenWs && token) {
+      wsFailureCount = 0;
+      backoffMs = 1000;
+      closeAllSse();
+      connectWs();
+    } else if (!updatedOpenWs && activeEventSources.length > 0) {
       closeAllSse();
       initSseFallback();
     }

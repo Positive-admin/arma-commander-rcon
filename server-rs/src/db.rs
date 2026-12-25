@@ -2410,6 +2410,9 @@ pub async fn mutate_mariadb(
                     .map_err(|e| e.to_string())
             }
         }
+        "clearAll" => Err(
+            "Массовая очистка всей базы данных заблокирована политикой безопасности. Очищайте конкретные таблицы (чаты, телеметрию или заметки) через «Управление таблицами».".into()
+        ),
         other => Ok(json!({ "success": true, "action": other, "note": "acknowledged" })),
     };
 

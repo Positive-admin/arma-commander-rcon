@@ -3655,20 +3655,21 @@ export async function syncLivePlayersToDatabase(
     const isSyntheticA2s = p.guid.startsWith('a2s-') || serverIpsSet.has((p.ipAddress || '').trim());
     missedPollsByServerAndGuid.set(`${serverId}:${p.guid}`, 0);
 
-    const pBaseName = stripSquadTagFromName(p.name);
+    const pNameLow = String(p?.name || '').toLowerCase();
+    const pBaseName = stripSquadTagFromName(p.name || '');
     const existing =
       sourceDossiers.find(d => d.playerGuid === p.guid) ||
       sourceDossiers.find(
         d =>
-          !d.playerGuid.startsWith('a2s-') &&
-          (d.currentNickname.toLowerCase() === p.name.toLowerCase() ||
-            (pBaseName && stripSquadTagFromName(d.currentNickname) === pBaseName))
+          !String(d?.playerGuid || '').startsWith('a2s-') &&
+          (String(d?.currentNickname || '').toLowerCase() === pNameLow ||
+            (pBaseName && stripSquadTagFromName(d?.currentNickname || '') === pBaseName))
       ) ||
       sourceDossiers.find(
         d =>
-          d.currentNickname.toLowerCase() === p.name.toLowerCase() ||
+          String(d?.currentNickname || '').toLowerCase() === pNameLow ||
           (pBaseName &&
-            stripSquadTagFromName(d.currentNickname) === pBaseName &&
+            stripSquadTagFromName(d?.currentNickname || '') === pBaseName &&
             !serverIpsSet.has((d.lastIp || '').trim()))
       );
     // If incoming player is from A2S (synthetic GUID or hidden IP 0.0.0.0), ALWAYS reuse the existing dossier's canonical GUID so we never create a second dossier!
@@ -4202,8 +4203,8 @@ export async function queryArmaServer(
         const cleanName = ev.name.trim();
         const existingDos = mariaStore.dossiers.find(
           d =>
-            (ev.guid && d.playerGuid.toLowerCase() === ev.guid.toLowerCase()) ||
-            d.currentNickname.toLowerCase() === cleanName.toLowerCase()
+            (ev.guid && String(d?.playerGuid || '').toLowerCase() === String(ev.guid).toLowerCase()) ||
+            String(d?.currentNickname || '').toLowerCase() === cleanName.toLowerCase()
         );
         const resolvedGuid =
           ev.guid || existingDos?.playerGuid || `connecting-slot-${ev.slotId ?? 0}`;
@@ -4233,7 +4234,9 @@ export async function queryArmaServer(
     if (
       !explicitDisconnectNames.has(cp.name.toLowerCase()) &&
       !mergedLivePlayers.some(
-        p => p.guid.toLowerCase() === cp.guid.toLowerCase() || p.name.toLowerCase() === cp.name.toLowerCase()
+        p =>
+          String(p?.guid || '').toLowerCase() === String(cp?.guid || '').toLowerCase() ||
+          String(p?.name || '').toLowerCase() === String(cp?.name || '').toLowerCase()
       )
     ) {
       mergedLivePlayers.push(cp);
@@ -9103,10 +9106,14 @@ export async function addPlayerComment(comment: Omit<PlayerComment, 'id'>) {
       d =>
         d.playerGuid &&
         !d.playerGuid.toLowerCase().startsWith('a2s-') &&
-        (d.currentNickname.trim().toLowerCase() === cleanNameLower ||
+        (String(d.currentNickname || '').trim().toLowerCase() === cleanNameLower ||
           (resolvedSteam && d.steamId === resolvedSteam) ||
           (Array.isArray(d.allNicknames) &&
-            d.allNicknames.some(n => (n?.name || '').trim().toLowerCase() === cleanNameLower)))
+            d.allNicknames.some(
+              (n: any) =>
+                (typeof n === 'string' ? n : String(n?.name || '')).trim().toLowerCase() ===
+                cleanNameLower
+            )))
     );
     if (matchedDossier) {
       resolvedGuid = matchedDossier.playerGuid;
@@ -10811,9 +10818,9 @@ export function injectRealtimeBanEvent(payload: any): void {
     if (cleanName) recentlyResetBanGuids.set(cleanName, nowMs);
 
     mariaStore.dossiers = mariaStore.dossiers.map(d => {
-      const guidMatch = cleanGuid && d.playerGuid.toLowerCase() === cleanGuid;
+      const guidMatch = cleanGuid && String(d?.playerGuid || '').toLowerCase() === cleanGuid;
       const steamMatch = cleanSteam && d.steamId && d.steamId === cleanSteam;
-      const nameMatch = cleanName && d.currentNickname.toLowerCase() === cleanName;
+      const nameMatch = cleanName && String(d?.currentNickname || '').toLowerCase() === cleanName;
       if (guidMatch || steamMatch || nameMatch) {
         const updated: PlayerDossier = {
           ...d,
@@ -10855,9 +10862,9 @@ export function injectRealtimeBanEvent(payload: any): void {
     const cleanName = String(p?.playerName || '').trim().toLowerCase();
 
     mariaStore.dossiers = mariaStore.dossiers.map(d => {
-      const guidMatch = cleanGuid && d.playerGuid.toLowerCase() === cleanGuid;
+      const guidMatch = cleanGuid && String(d?.playerGuid || '').toLowerCase() === cleanGuid;
       const steamMatch = cleanSteam && d.steamId && d.steamId === cleanSteam;
-      const nameMatch = cleanName && d.currentNickname.toLowerCase() === cleanName;
+      const nameMatch = cleanName && String(d?.currentNickname || '').toLowerCase() === cleanName;
       const hasBanId = Array.isArray(d.banHistory) && d.banHistory.some(h => h && h.id === targetBanId);
       if (guidMatch || steamMatch || nameMatch || hasBanId) {
         const prevHist = Array.isArray(d.banHistory) ? d.banHistory : [];

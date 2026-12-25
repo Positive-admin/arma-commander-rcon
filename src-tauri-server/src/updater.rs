@@ -115,7 +115,20 @@ fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
-async fn fetch_server_manifest(client: &reqwest::Client, base_url: &str) -> Result<UpdateManifest, String> {
+fn build_updater_http_client(base_url: &str, timeout_secs: u64, user_agent: &str) -> Result<reqwest::Client, String> {
+    let is_github = base_url.to_ascii_lowercase().contains("github.com")
+        || base_url.to_ascii_lowercase().contains("githubusercontent.com");
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .user_agent(user_agent);
+    if !is_github {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+async fn fetch_server_manifest(current_version: &str, base_url: &str) -> Result<UpdateManifest, String> {
+    let client = build_updater_http_client(base_url, 20, &format!("ArmaCommanderServer/{current_version}"))?;
     let manifest_url = format!("{}/server.yml", base_url.trim_end_matches('/'));
     let resp = client
         .get(&manifest_url)
@@ -136,28 +149,22 @@ pub async fn check_updates(
     primary_url: Option<String>,
     fallback_url: Option<String>,
 ) -> (UpdateCheckResult, Option<UpdateManifest>) {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent(format!("ArmaCommanderServer/{current_version}"))
-        .build()
-        .unwrap_or_default();
-
     let primary_base = primary_url.as_deref().and_then(normalize_feed_base_url);
     let fallback_base = fallback_url.as_deref().and_then(normalize_feed_base_url);
 
     let mut used_fallback = false;
     let manifest_res = match (&primary_base, &fallback_base) {
-        (Some(p), Some(f)) => match fetch_server_manifest(&client, p).await {
+        (Some(p), Some(f)) => match fetch_server_manifest(current_version, p).await {
             Ok(m) => Ok(m),
             Err(_) => {
                 used_fallback = true;
-                fetch_server_manifest(&client, f).await
+                fetch_server_manifest(current_version, f).await
             }
         },
-        (Some(p), None) => fetch_server_manifest(&client, p).await,
+        (Some(p), None) => fetch_server_manifest(current_version, p).await,
         (None, Some(f)) => {
             used_fallback = true;
-            fetch_server_manifest(&client, f).await
+            fetch_server_manifest(current_version, f).await
         }
         (None, None) => Err("Не задан URL источника обновлений".to_string()),
     };
@@ -228,10 +235,7 @@ pub async fn download_installer(
     let target_path = download_dir.join(safe_name);
     let url = format!("{}/{}", manifest.base_url, manifest.file_path);
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_updater_http_client(&url, 600, "ArmaCommanderServer-Updater")?;
 
     let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {

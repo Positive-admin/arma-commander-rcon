@@ -723,8 +723,9 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
         .await;
     }
 
-    // Anti-flap debounced online/offline status filter for VK/Telegram/Discord alerts:
+    // Anti-flap debounced online/offline status filter for VK/Telegram/Discord + Android Push alerts:
     // Prevents false-alarm spam on brief 1-2s UDP packet loss; fires ONLY on sustained server outage.
+    let mut confirmed_status_broadcast: Option<(bool, String)> = None;
     {
         let wh_cfg = state.webhook_config.read().await.clone();
         let fail_threshold = wh_cfg.server_down_fail_threshold.clamp(2, 30);
@@ -750,14 +751,16 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                     {
                         tracker.confirmed_online = Some(true);
                         tracker.last_up_alert_at_ms = now_ms;
+                        let body = format!(
+                            "Сервер {} ({}:{}) снова ОНЛАЙН. Карта: {}, игроков: {}/{}.",
+                            srv.name, srv.ip, srv.port, current_map, players_count, max_players
+                        );
+                        confirmed_status_broadcast = Some((true, body.clone()));
                         crate::webhooks::dispatch_webhook_event(
                             state.clone(),
                             crate::webhooks::WebhookEventKind::ServerUp,
                             format!("🟢 Сервер восстановлен: {}", srv.name),
-                            format!(
-                                "Сервер {} ({}:{}) снова ОНЛАЙН. Карта: {}, игроков: {}/{}.",
-                                srv.name, srv.ip, srv.port, current_map, players_count, max_players
-                            ),
+                            body,
                             0x10B981,
                         );
                     }
@@ -782,14 +785,16 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                         tracker.confirmed_online = Some(false);
                         tracker.last_down_alert_at_ms = now_ms;
                         let down_sec = (elapsed_ms / 1000).max(1);
+                        let body = format!(
+                            "Сервер {} ({}:{}) не отвечает {} сек ({} проверок подряд) — подтверждённый ОФФЛАЙН.",
+                            srv.name, srv.ip, srv.port, down_sec, tracker.consecutive_failures
+                        );
+                        confirmed_status_broadcast = Some((false, body.clone()));
                         crate::webhooks::dispatch_webhook_event(
                             state.clone(),
                             crate::webhooks::WebhookEventKind::ServerDown,
                             format!("🔴 Сервер недоступен: {}", srv.name),
-                            format!(
-                                "Сервер {} ({}:{}) не отвечает {} сек ({} проверок подряд) — подтверждённый ОФФЛАЙН.",
-                                srv.name, srv.ip, srv.port, down_sec, tracker.consecutive_failures
-                            ),
+                            body,
                             0xEF4444,
                         );
                     }
@@ -797,6 +802,24 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                 Some(false) => {}
             }
         }
+    }
+    if let Some((online_now, details)) = confirmed_status_broadcast {
+        state
+            .broadcast_event(
+                "server:status_changed",
+                json!({
+                    "serverId": srv.id,
+                    "serverName": srv.name,
+                    "online": online_now,
+                    "details": details,
+                    "playersOnline": players_count,
+                    "maxPlayers": max_players,
+                    "currentMap": current_map,
+                    "timestampMs": now_ms,
+                }),
+                json!({ "serverId": srv.id }),
+            )
+            .await;
     }
 
     // FPS Watchdog: detect sustained low server FPS (< 12 FPS for 3 consecutive polls, 10-min cooldown)

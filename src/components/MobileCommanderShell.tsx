@@ -1,5 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  DEFAULT_MOBILE_ALERT_SETTINGS,
+  VIBRATION_PATTERNS,
+  ANDROID_ALERT_EVENTS,
+  getAndroidNativeStatus,
+  requestAndroidNotificationPermission,
+  requestAndroidIgnoreBatteryOptimizations,
+  openAndroidSystemNotificationSettings,
+  triggerAndroidVibration,
+  triggerAndroidShadeAlert,
+  type MobileAlertSettings,
+  type AndroidNativeStatus,
+  type VibrationPatternId,
+  type VibrationIntensity,
+} from '../services/androidNativeBridge';
+import {
   Server,
   Users,
   MessageSquare,
@@ -43,6 +58,11 @@ import {
   Unlock,
   Megaphone,
   AlertTriangle,
+  Smartphone,
+  BatteryCharging,
+  Moon,
+  Vibrate,
+  Activity,
 } from 'lucide-react';
 import type {
   ArmaServer,
@@ -214,6 +234,87 @@ const BUTTON_COLORS: { id: string; label: string; hex: string }[] = [
   { id: 'blue', label: 'Синий', hex: '#3b82f6' },
 ];
 
+const SERVER_BADGE_PALETTE = [
+  '#f59e0b', // amber (#1)
+  '#06b6d4', // cyan (#2)
+  '#10b981', // emerald (#3)
+  '#a855f7', // purple (#4)
+  '#f43f5e', // rose (#5)
+  '#3b82f6', // blue (#6)
+];
+
+function resolveMobileChatServerBadge(
+  msg: ChatMessage,
+  servers: ArmaServer[]
+): { label: string; color: string; serverId: string; serverName: string } {
+  const idxById = msg.serverId ? servers.findIndex((s) => s.id === msg.serverId) : -1;
+  const idx =
+    idxById >= 0
+      ? idxById
+      : msg.serverName
+      ? servers.findIndex(
+          (s) => s.name.trim().toLowerCase() === String(msg.serverName || '').trim().toLowerCase()
+        )
+      : -1;
+  if (idx >= 0) {
+    const srv = servers[idx];
+    return {
+      label: `#${idx + 1} ${srv.name}`,
+      color: SERVER_BADGE_PALETTE[idx % SERVER_BADGE_PALETTE.length],
+      serverId: srv.id,
+      serverName: srv.name,
+    };
+  }
+  const fallbackName = String(msg.serverName || '').trim() || 'Сервер';
+  return {
+    label: fallbackName,
+    color: '#64748b',
+    serverId: msg.serverId || '',
+    serverName: fallbackName,
+  };
+}
+
+function extractMobileChatPlayerName(msg: ChatMessage): string {
+  const rawSender = String(msg.senderName || '').trim();
+  const rawGuid = String(msg.senderGuid || '').trim().toLowerCase();
+  const isSystemSender =
+    !rawSender ||
+    rawSender === '[СИСТЕМА СЕРВЕРА]' ||
+    rawSender === '[СИСТЕМА]' ||
+    rawSender === '[BATTLEYE СЕРВЕР]' ||
+    rawSender === '[АВТО-СООБЩЕНИЕ]' ||
+    rawSender === '[АВТО-КОМАНДА]' ||
+    rawSender.startsWith('[ОТВЕТ') ||
+    rawSender.startsWith('[ОШИБКА') ||
+    rawGuid === 'system' ||
+    rawGuid === 'rcon-engine' ||
+    rawGuid === 'admin-rcon';
+
+  if (!isSystemSender) {
+    return rawSender;
+  }
+
+  const text = String(msg.message || '');
+  const joinMatch =
+    text.match(/Никнейм:\s*([^|()]+)/i) || text.match(/\[ВХОД\]\s*([^|()]+)/i);
+  if (joinMatch && joinMatch[1]) return joinMatch[1].trim();
+
+  const leaveMatch =
+    text.match(/\[ИГРОК ОТКЛЮЧИЛСЯ\]\s*Игрок\s+(.+?)\s*\(IP:/i) ||
+    text.match(/\[ВЫХОД\]\s*(.+?)\s*\(IP:/i);
+  if (leaveMatch && leaveMatch[1]) return leaveMatch[1].trim();
+
+  const kickBanMatch =
+    text.match(/\[KICK\]\s*Игрок\s+(.+?)\s*\(/i) ||
+    text.match(/\[BAN\]\s*(.+?)\s+заблокирован/i);
+  if (kickBanMatch && kickBanMatch[1]) return kickBanMatch[1].trim();
+
+  const beGuidMatch = text.match(/Player\s+#\d+\s+(.+?)\s+-\s+BE\s+GUID:/i);
+  if (beGuidMatch && beGuidMatch[1]) return beGuidMatch[1].trim();
+
+  return '';
+}
+
 const SOUND_TONES: { id: string; label: string }[] = [
   { id: 'soft_chime', label: 'Мягкий звон' },
   { id: 'tactical_ping', label: 'Тактический пинг' },
@@ -226,6 +327,7 @@ export interface MobileCommanderShellProps {
   servers: ArmaServer[];
   currentServer: ArmaServer | null;
   activePlayers: Player[];
+  customServerPlayers?: Record<string, Player[]>;
   chatLogs: ChatMessage[];
   bans: BanRecord[];
   dossiers: PlayerDossier[];
@@ -244,6 +346,12 @@ export interface MobileCommanderShellProps {
   buttonColorTheme: string;
   logFontFamily: 'mono' | 'sans' | 'consolas';
   adminNotificationSettings: any;
+  mobileAlertSettings?: MobileAlertSettings;
+  onUpdateMobileAlerts?: (
+    updater:
+      | Partial<MobileAlertSettings>
+      | ((prev: MobileAlertSettings) => MobileAlertSettings)
+  ) => void;
   serverMissionsMap?: Record<string, string[]>;
   forbiddenNicksConfig?: ForbiddenNicknamesConfig;
   onFetchServerMissions?: (server: ArmaServer) => Promise<string[]>;
@@ -269,6 +377,7 @@ export interface MobileCommanderShellProps {
   onOpenPlayerDm: (player: Player) => void;
   onOpenPlayerKick: (player: Player) => void;
   onOpenPlayerBan: (player: Player) => void;
+  onOpenChatPlayer?: (msg: ChatMessage) => void;
   onSendChatOrRcon: (server: ArmaServer, text: string, isRawCommand: boolean) => Promise<void>;
   onUnbanRecord: (ban: BanRecord) => void;
   onOpenDossierByGuid: (dossier: PlayerDossier) => void;
@@ -289,6 +398,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   servers,
   currentServer,
   activePlayers,
+  customServerPlayers = {},
   chatLogs,
   bans,
   dossiers,
@@ -307,6 +417,8 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   buttonColorTheme,
   logFontFamily,
   adminNotificationSettings,
+  mobileAlertSettings = DEFAULT_MOBILE_ALERT_SETTINGS,
+  onUpdateMobileAlerts,
   serverMissionsMap = {},
   forbiddenNicksConfig,
   onFetchServerMissions,
@@ -325,6 +437,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   onOpenPlayerDm,
   onOpenPlayerKick,
   onOpenPlayerBan,
+  onOpenChatPlayer,
   onSendChatOrRcon,
   onUnbanRecord,
   onOpenDossierByGuid,
@@ -345,6 +458,60 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   // Players state
   const [playerQuery, setPlayerQuery] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+
+  // Mobile chat tapped player action menu
+  const [chatActionTarget, setChatActionTarget] = useState<{
+    msg: ChatMessage;
+    playerName: string;
+    serverId: string;
+    serverName: string;
+    serverColor: string;
+    serverLabel: string;
+    onlinePlayer: Player | null;
+  } | null>(null);
+
+  const openChatPlayerActionMenu = useCallback(
+    (msg: ChatMessage) => {
+      const playerName = extractMobileChatPlayerName(msg);
+      if (!playerName) return;
+      const badge = resolveMobileChatServerBadge(msg, servers);
+      const targetLower = playerName.replace(/^\[Админ\s+|\].*$/gi, '').trim().toLowerCase();
+      const targetGuid = String(msg.senderGuid || '').trim().toLowerCase();
+      const validGuid =
+        targetGuid &&
+        targetGuid !== 'system' &&
+        targetGuid !== 'admin-console' &&
+        targetGuid !== 'admin-rcon' &&
+        targetGuid !== 'rcon-broadcast'
+          ? targetGuid
+          : '';
+
+      const pool: Player[] = [
+        ...(badge.serverId ? customServerPlayers[badge.serverId] || [] : []),
+        ...activePlayers,
+        ...Object.values(customServerPlayers).flat(),
+      ];
+
+      const onlinePlayer =
+        pool.find(
+          (p) =>
+            (validGuid && String(p?.guid || '').toLowerCase() === validGuid) ||
+            String(p?.name || '').trim().toLowerCase() === playerName.toLowerCase() ||
+            String(p?.name || '').trim().toLowerCase() === targetLower
+        ) || null;
+
+      setChatActionTarget({
+        msg,
+        playerName,
+        serverId: badge.serverId,
+        serverName: badge.serverName,
+        serverColor: badge.color,
+        serverLabel: badge.label,
+        onlinePlayer,
+      });
+    },
+    [servers, customServerPlayers, activePlayers]
+  );
 
   // Chat DB archive + multi-select filters state (full PC parity)
   const [chatServerMode, setChatServerMode] = useState<'active' | 'all' | 'custom'>('active');
@@ -491,6 +658,29 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   const [pinEntry, setPinEntry] = useState('');
   const [pinError, setPinError] = useState('');
   const [newPinDraft, setNewPinDraft] = useState('');
+
+  // Native Android Background Service / Permissions live status
+  const [androidStatus, setAndroidStatus] = useState<AndroidNativeStatus>(() =>
+    getAndroidNativeStatus()
+  );
+
+  useEffect(() => {
+    if (subScreen !== 'settings') return;
+    setAndroidStatus(getAndroidNativeStatus());
+    const t = window.setInterval(() => {
+      setAndroidStatus(getAndroidNativeStatus());
+    }, 2500);
+    return () => window.clearInterval(t);
+  }, [subScreen, mobileAlertSettings]);
+
+  const patchMobileAlerts = useCallback(
+    (patch: Partial<MobileAlertSettings>) => {
+      if (onUpdateMobileAlerts) {
+        onUpdateMobileAlerts(patch);
+      }
+    },
+    [onUpdateMobileAlerts]
+  );
 
   const handlePinDigit = async (digit: string) => {
     const next = (pinEntry + digit).slice(0, 4);
@@ -877,6 +1067,22 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
       void loadAdminChatFromDb();
     }
   }, [subScreen, loadAdminChatFromDb]);
+
+  // Merge DB admin chat messages with live incoming SSE/WS admin_team messages
+  const mergedAdminChatItems = useMemo(() => {
+    const map = new Map<string, ChatMessage>();
+    for (const m of adminChatItems) {
+      if (m && m.id) map.set(m.id, m);
+    }
+    for (const m of chatLogs) {
+      if (m && m.id && m.channel === 'admin_team' && !map.has(m.id)) {
+        map.set(m.id, m);
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0)
+    );
+  }, [adminChatItems, chatLogs]);
 
   // Load BattlEye Moderation config from Server
   const loadModerationConfig = useCallback(async () => {
@@ -2308,12 +2514,12 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                 <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
                   Загрузка чата администраторов...
                 </div>
-              ) : adminChatItems.length === 0 ? (
+              ) : mergedAdminChatItems.length === 0 ? (
                 <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 text-center text-xs text-slate-400">
                   Сообщений в чате администраторов пока нет.
                 </div>
               ) : (
-                adminChatItems.map((m) => (
+                mergedAdminChatItems.map((m) => (
                   <div
                     key={m.id}
                     className="arma-chat-msg-animated rounded-xl bg-slate-900 border border-slate-800 px-3 py-2 text-xs space-y-0.5"
@@ -2845,12 +3051,341 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
               </button>
             </div>
 
-            {/* Notifications & Sounds */}
+            {/* Android Background Service 24/7 */}
+            <div className="rounded-2xl bg-slate-900 border border-emerald-500/30 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <Activity className="w-4 h-4 text-emerald-400" />
+                  <span>Фоновая работа (при сворачивании)</span>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                    androidStatus.available
+                      ? androidStatus.isServiceRunning && androidStatus.isSseConnected
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : androidStatus.isServiceRunning
+                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                        : 'bg-slate-950 text-slate-400 border-slate-700'
+                      : 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                  }`}
+                >
+                  {androidStatus.available
+                    ? androidStatus.isServiceRunning && androidStatus.isSseConnected
+                      ? '● 24/7 Онлайн'
+                      : androidStatus.isServiceRunning
+                      ? '● Подключение...'
+                      : 'Остановлена'
+                    : 'Режим Android APK'}
+                </span>
+              </div>
+
+              <div className="text-[11px] text-slate-400 leading-snug">
+                Нативная служба Android удерживает подключение к Управляющему Серверу даже когда
+                приложение свёрнуто или экран заблокирован, присылая события в шторку и вибрацией.
+              </div>
+
+              <div className="flex items-center justify-between py-1 border-t border-slate-800/80">
+                <span className="text-xs text-slate-200 font-semibold">Работать в фоне 24/7</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextVal = !mobileAlertSettings.backgroundServiceEnabled;
+                    patchMobileAlerts({ backgroundServiceEnabled: nextVal });
+                    onShowToast(
+                      nextVal
+                        ? 'Фоновый мониторинг включён'
+                        : 'Фоновый мониторинг остановлен'
+                    );
+                  }}
+                  className={`px-3 py-1 rounded-lg text-[11px] font-extrabold border ${
+                    mobileAlertSettings.backgroundServiceEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-950 text-slate-400 border-slate-700'
+                  }`}
+                >
+                  {mobileAlertSettings.backgroundServiceEnabled ? 'ВКЛ' : 'ВЫКЛ'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-1.5 pt-1 border-t border-slate-800/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    requestAndroidNotificationPermission();
+                    onShowToast('Запрошено разрешение на уведомления Android');
+                  }}
+                  className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                    androidStatus.notificationsGranted
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Bell className="w-3.5 h-3.5" />
+                    Разрешение на шторку (Android 13+)
+                  </span>
+                  <span className="text-[10px] font-extrabold">
+                    {androidStatus.notificationsGranted ? '✓ ВЫДАНО' : 'РАЗРЕШИТЬ'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    requestAndroidIgnoreBatteryOptimizations();
+                    onShowToast(
+                      'Откройте настройки батареи и выберите «Без ограничений» для работы в фоне'
+                    );
+                  }}
+                  className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                    androidStatus.ignoringBatteryOptimizations
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-sky-500/15 border-sky-500/35 text-sky-200'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <BatteryCharging className="w-3.5 h-3.5" />
+                    Без ограничений батареи (MIUI/Samsung)
+                  </span>
+                  <span className="text-[10px] font-extrabold">
+                    {androidStatus.ignoringBatteryOptimizations ? '✓ АКТИВНО' : 'НАСТРОИТЬ'}
+                  </span>
+                </button>
+
+                {androidStatus.available && (
+                  <button
+                    type="button"
+                    onClick={() => openAndroidSystemNotificationSettings()}
+                    className="w-full py-1.5 px-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-bold text-slate-300 flex items-center justify-center gap-1.5"
+                  >
+                    <Smartphone className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Системные каналы уведомлений Android</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Android Shade Notifications & Quiet Hours */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <Smartphone className="w-4 h-4 text-sky-400" />
+                  <span>Шторка Android и тихие часы</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerAndroidShadeAlert({
+                      eventKey: 'playerReport',
+                      title: 'Arma Commander • Тест шторки',
+                      body: 'Всплывающее уведомление в шторке Android и выбранная вибрация работают корректно!',
+                      settings: mobileAlertSettings,
+                      isCritical: true,
+                      forceTest: true,
+                    });
+                    onShowToast('Тестовое уведомление отправлено в шторку + вибро');
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-300 text-[11px] font-bold"
+                >
+                  Тест шторки
+                </button>
+              </div>
+
+              {(
+                [
+                  {
+                    key: 'shadeEnabled',
+                    label: 'Уведомления в шторке Android',
+                  },
+                  {
+                    key: 'shadeHeadsUp',
+                    label: 'Всплывающий баннер поверх экрана (Heads-Up)',
+                  },
+                  {
+                    key: 'shadeOnlyWhenBackground',
+                    label: 'В шторку только когда приложение свёрнуто',
+                  },
+                ] as const
+              ).map((row) => {
+                const val = Boolean(mobileAlertSettings[row.key]);
+                return (
+                  <div
+                    key={row.key}
+                    className="flex items-center justify-between py-1 border-t border-slate-800/80 gap-2"
+                  >
+                    <span className="text-xs text-slate-200">{row.label}</span>
+                    <button
+                      type="button"
+                      onClick={() => patchMobileAlerts({ [row.key]: !val })}
+                      className={`px-3 py-1 rounded-lg text-[11px] font-extrabold border shrink-0 ${
+                        val
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-slate-950 text-slate-400 border-slate-700'
+                      }`}
+                    >
+                      {val ? 'ВКЛ' : 'ВЫКЛ'}
+                    </button>
+                  </div>
+                );
+              })}
+
+              {/* Quiet Hours */}
+              <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-slate-200 flex items-center gap-1.5 font-semibold">
+                    <Moon className="w-3.5 h-3.5 text-indigo-400" />
+                    Тихие часы (не беспокоить)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patchMobileAlerts({ quietHoursEnabled: !mobileAlertSettings.quietHoursEnabled })
+                    }
+                    className={`px-3 py-1 rounded-lg text-[11px] font-extrabold border ${
+                      mobileAlertSettings.quietHoursEnabled
+                        ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
+                        : 'bg-slate-950 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {mobileAlertSettings.quietHoursEnabled ? 'ВКЛ' : 'ВЫКЛ'}
+                  </button>
+                </div>
+                {mobileAlertSettings.quietHoursEnabled && (
+                  <div className="space-y-2 bg-slate-950/70 rounded-xl p-2.5 border border-slate-800">
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="text-[11px] text-slate-400 space-y-1">
+                        <span>Начало:</span>
+                        <input
+                          type="time"
+                          value={mobileAlertSettings.quietStart}
+                          onChange={(e) => patchMobileAlerts({ quietStart: e.target.value })}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white font-mono"
+                        />
+                      </label>
+                      <label className="text-[11px] text-slate-400 space-y-1">
+                        <span>Окончание:</span>
+                        <input
+                          type="time"
+                          value={mobileAlertSettings.quietEnd}
+                          onChange={(e) => patchMobileAlerts({ quietEnd: e.target.value })}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white font-mono"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-slate-300">
+                        Пропускать критические (падение сервера, жалобы)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          patchMobileAlerts({
+                            quietAllowCritical: !mobileAlertSettings.quietAllowCritical,
+                          })
+                        }
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold border shrink-0 ${
+                          mobileAlertSettings.quietAllowCritical
+                            ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                            : 'bg-slate-900 text-slate-500 border-slate-700'
+                        }`}
+                      >
+                        {mobileAlertSettings.quietAllowCritical ? 'ДА' : 'НЕТ'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Smartphone Vibration Engine */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <Vibrate className="w-4 h-4 text-amber-400" />
+                  <span>Вибрация смартфона</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    patchMobileAlerts({ vibrationEnabled: !mobileAlertSettings.vibrationEnabled })
+                  }
+                  className={`px-3 py-1 rounded-lg text-[11px] font-extrabold border ${
+                    mobileAlertSettings.vibrationEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-950 text-slate-400 border-slate-700'
+                  }`}
+                >
+                  {mobileAlertSettings.vibrationEnabled ? 'ВКЛ' : 'ВЫКЛ'}
+                </button>
+              </div>
+
+              {/* Intensity */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-slate-300 font-semibold">Сила вибрации</div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'light', label: 'Слабая' },
+                      { id: 'medium', label: 'Средняя' },
+                      { id: 'strong', label: 'Сильная' },
+                    ] as { id: VibrationIntensity; label: string }[]
+                  ).map((lvl) => (
+                    <button
+                      key={lvl.id}
+                      type="button"
+                      onClick={() => {
+                        patchMobileAlerts({ vibrationIntensity: lvl.id });
+                        triggerAndroidVibration(mobileAlertSettings.defaultVibrationPattern, lvl.id);
+                      }}
+                      className={`py-1.5 rounded-xl border text-xs font-bold ${
+                        mobileAlertSettings.vibrationIntensity === lvl.id
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-slate-950 text-slate-300 border-slate-800'
+                      }`}
+                    >
+                      {lvl.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Default Vibration Pattern Picker with Instant Tactile Preview */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-slate-300 font-semibold">
+                  Базовый ритм вибрации (нажмите для проверки)
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {VIBRATION_PATTERNS.map((pat) => {
+                    const active = mobileAlertSettings.defaultVibrationPattern === pat.id;
+                    return (
+                      <button
+                        key={pat.id}
+                        type="button"
+                        onClick={() => {
+                          patchMobileAlerts({ defaultVibrationPattern: pat.id });
+                          triggerAndroidVibration(pat.id, mobileAlertSettings.vibrationIntensity);
+                        }}
+                        className={`p-2 rounded-xl border text-left transition ${
+                          active
+                            ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                            : 'bg-slate-950 border-slate-800 text-slate-300'
+                        }`}
+                      >
+                        <div className="text-[11px] font-bold">{pat.label}</div>
+                        <div className="text-[10px] text-slate-400">{pat.hint}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Notifications, Sounds & Per-Event Matrix (Shade + Vibration + Pattern + Banner + Sound) */}
             <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-xs font-bold text-white">
                   <Bell className="w-4 h-4 text-sky-400" />
-                  <span>Уведомления и звуки</span>
+                  <span>Звуки и события уведомлений</span>
                 </div>
                 <button
                   type="button"
@@ -2863,8 +3398,8 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
               </div>
 
               {[
-                { key: 'masterEnabled', label: 'Все уведомления' },
-                { key: 'popupEnabled', label: 'Всплывающие уведомления' },
+                { key: 'masterEnabled', label: 'Все уведомления (главный тумблер)' },
+                { key: 'popupEnabled', label: 'Баннеры внутри приложения' },
                 { key: 'soundEnabled', label: 'Звуковые сигналы' },
                 { key: 'onlyOtherAdmins', label: 'Только действия других админов' },
               ].map((row) => {
@@ -2936,62 +3471,182 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                 </div>
               </div>
 
-              {/* Per-event sound toggles */}
-              <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
-                <div className="text-xs font-bold text-slate-300">События уведомлений</div>
-                {[
-                  { key: 'playerJoinLeave', label: 'Вход / выход игроков' },
-                  { key: 'playerBanned', label: 'Выдача бана' },
-                  { key: 'playerUnbanned', label: 'Снятие бана' },
-                  { key: 'playerKicked', label: 'Кик игрока' },
-                  { key: 'playerCommentAdded', label: 'Новые заметки' },
-                  { key: 'adminChatMessage', label: 'Чат админов' },
-                ].map((ev) => {
-                  const curEv = adminNotificationSettings?.events?.[ev.key] || { popup: true, sound: false };
-                  return (
-                    <div key={ev.key} className="flex items-center justify-between text-xs py-1">
-                      <span className="text-slate-300 truncate">{ev.label}</span>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateNotifications({
-                              events: {
-                                ...(adminNotificationSettings?.events || {}),
-                                [ev.key]: { ...curEv, popup: !curEv.popup },
-                              },
-                            })
-                          }
-                          className={`px-2 py-1 rounded text-[10px] font-bold border ${
-                            curEv.popup
-                              ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
-                              : 'bg-slate-950 text-slate-500 border-slate-800'
-                          }`}
-                        >
-                          Баннер
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateNotifications({
-                              events: {
-                                ...(adminNotificationSettings?.events || {}),
-                                [ev.key]: { ...curEv, sound: !curEv.sound },
-                              },
-                            })
-                          }
-                          className={`px-2 py-1 rounded text-[10px] font-bold border ${
-                            curEv.sound
-                              ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                              : 'bg-slate-950 text-slate-500 border-slate-800'
-                          }`}
-                        >
-                          Звук
-                        </button>
+              {/* Per-event Detailed Matrix: Shade + Vibration + Pattern + In-App Banner + Sound */}
+              <div className="space-y-2 pt-2 border-t border-slate-800/80">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-bold text-white">
+                    Подробная настройка событий (Шторка и Вибро)
+                  </div>
+                  <span className="text-[10px] text-slate-400">10 категорий</span>
+                </div>
+
+                <div className="space-y-2">
+                  {ANDROID_ALERT_EVENTS.map((ev) => {
+                    const rule = mobileAlertSettings.events[ev.key] || {
+                      shade: false,
+                      vibrate: false,
+                      pattern: mobileAlertSettings.defaultVibrationPattern,
+                    };
+                    const curAdminEv = ev.adminEventKey
+                      ? adminNotificationSettings?.events?.[ev.adminEventKey] || {
+                          popup: true,
+                          sound: false,
+                        }
+                      : null;
+
+                    const updateRule = (patch: Partial<typeof rule>) => {
+                      patchMobileAlerts({
+                        events: {
+                          ...mobileAlertSettings.events,
+                          [ev.key]: { ...rule, ...patch },
+                        },
+                      });
+                    };
+
+                    return (
+                      <div
+                        key={ev.key}
+                        className="rounded-xl bg-slate-950/85 border border-slate-800 p-2.5 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                              <span className="truncate">{ev.label}</span>
+                              {ev.critical && (
+                                <span className="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-300 text-[9px] font-extrabold shrink-0">
+                                  ВАЖНО
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-400 leading-tight mt-0.5">
+                              {ev.description}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => updateRule({ shade: !rule.shade })}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                              rule.shade
+                                ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                                : 'bg-slate-900 text-slate-500 border-slate-800'
+                            }`}
+                          >
+                            Шторка: {rule.shade ? 'ВКЛ' : 'ВЫКЛ'}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextVib = !rule.vibrate;
+                              updateRule({ vibrate: nextVib });
+                              if (nextVib) {
+                                triggerAndroidVibration(
+                                  rule.pattern,
+                                  mobileAlertSettings.vibrationIntensity
+                                );
+                              }
+                            }}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                              rule.vibrate
+                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                : 'bg-slate-900 text-slate-500 border-slate-800'
+                            }`}
+                          >
+                            Вибро: {rule.vibrate ? 'ВКЛ' : 'ВЫКЛ'}
+                          </button>
+
+                          {ev.adminEventKey && curAdminEv && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateNotifications({
+                                    events: {
+                                      ...(adminNotificationSettings?.events || {}),
+                                      [ev.adminEventKey!]: {
+                                        ...curAdminEv,
+                                        popup: !curAdminEv.popup,
+                                      },
+                                    },
+                                  })
+                                }
+                                className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                                  curAdminEv.popup
+                                    ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
+                                    : 'bg-slate-900 text-slate-500 border-slate-800'
+                                }`}
+                              >
+                                Баннер
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateNotifications({
+                                    events: {
+                                      ...(adminNotificationSettings?.events || {}),
+                                      [ev.adminEventKey!]: {
+                                        ...curAdminEv,
+                                        sound: !curAdminEv.sound,
+                                      },
+                                    },
+                                  })
+                                }
+                                className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                                  curAdminEv.sound
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                    : 'bg-slate-900 text-slate-500 border-slate-800'
+                                }`}
+                              >
+                                Звук
+                              </button>
+                            </>
+                          )}
+                        </div>
+
+                        {/* Individual Vibration Pattern Selector + Instant Test */}
+                        {rule.vibrate && (
+                          <div className="flex items-center gap-1.5 pt-1 border-t border-slate-800/70">
+                            <span className="text-[10px] text-slate-400 shrink-0">Ритм вибро:</span>
+                            <select
+                              value={rule.pattern}
+                              onChange={(e) => {
+                                const nextPat = e.target.value as VibrationPatternId;
+                                updateRule({ pattern: nextPat });
+                                triggerAndroidVibration(
+                                  nextPat,
+                                  mobileAlertSettings.vibrationIntensity
+                                );
+                              }}
+                              className="flex-1 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-[11px] text-white"
+                            >
+                              {VIBRATION_PATTERNS.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.label} — {p.hint}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                triggerAndroidVibration(
+                                  rule.pattern,
+                                  mobileAlertSettings.vibrationIntensity
+                                )
+                              }
+                              title="Проверить вибрацию"
+                              className="px-2 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold shrink-0 flex items-center gap-1"
+                            >
+                              <Play className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>
@@ -3615,10 +4270,12 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                       ? findWatchlistMatch(msg.message, uiAnim.watchlistKeywords, currentUser.nickname)
                       : null;
                     const chVis = getMobileChannelVisual(msg.channel, uiTheme);
+                    const srvBadge = resolveMobileChatServerBadge(msg, servers);
+                    const tappablePlayerName = extractMobileChatPlayerName(msg);
                     return (
                     <div
                       key={msg.id}
-                      className={`arma-chat-msg-animated rounded-xl border px-3 py-2 text-xs space-y-0.5 ${
+                      className={`arma-chat-msg-animated rounded-xl border px-3 py-2 text-xs space-y-1 ${
                         wl ? 'bg-amber-500/15 border-amber-400/60' : ''
                       }`}
                       style={
@@ -3632,8 +4289,19 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                             }
                       }
                     >
-                      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
-                        <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-1.5 text-[10px] text-slate-400">
+                        <div className="flex items-center gap-1 min-w-0 flex-wrap">
+                          <span
+                            className="px-1.5 py-0.5 rounded font-extrabold text-[9px] shrink-0 max-w-[140px] truncate"
+                            style={{
+                              backgroundColor: hexToRgbaSafe(srvBadge.color, 0.18),
+                              color: srvBadge.color,
+                              border: `1px solid ${hexToRgbaSafe(srvBadge.color, 0.42)}`,
+                            }}
+                            title={`Сервер: ${srvBadge.serverName}`}
+                          >
+                            {srvBadge.label}
+                          </span>
                           <span
                             className="px-1.5 py-0.5 rounded uppercase font-extrabold text-[9px] shrink-0"
                             style={{
@@ -3649,21 +4317,32 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                               👁 {wl}
                             </span>
                           )}
-                          <span
-                            className="font-bold truncate"
-                            style={{ color: chVis.color }}
-                          >
-                            {msg.senderName}
-                          </span>
                         </div>
                         <span className="font-mono shrink-0">
                           {formatMoscowChatMessageTime(msg.timestamp)}
                         </span>
                       </div>
+
                       <div className="text-slate-100 break-words whitespace-pre-wrap leading-snug">
-                        {String(msg.message || '')
-                          .replace(/\|\s*Ответ\s+RCON:\s*(?:Delivered\s*)+/gi, '| Статус: Доставлено')
-                          .replace(/\bDelivered(?:\s+Delivered)+\b/gi, 'Доставлено')}
+                        {tappablePlayerName ? (
+                          <button
+                            type="button"
+                            onClick={() => openChatPlayerActionMenu(msg)}
+                            className="inline font-extrabold underline decoration-dotted underline-offset-2 active:opacity-70 mr-1.5 text-left"
+                            style={{ color: chVis.color }}
+                          >
+                            {msg.senderName}:
+                          </button>
+                        ) : (
+                          <span className="font-bold mr-1.5" style={{ color: chVis.color }}>
+                            {msg.senderName}:
+                          </span>
+                        )}
+                        <span>
+                          {String(msg.message || '')
+                            .replace(/\|\s*Ответ\s+RCON:\s*(?:Delivered\s*)+/gi, '| Статус: Доставлено')
+                            .replace(/\bDelivered(?:\s+Delivered)+\b/gi, 'Доставлено')}
+                        </span>
                       </div>
                     </div>
                     );
@@ -4061,6 +4740,163 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
             >
               ⌫
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Chat Player Action Sheet (opens on tap on player nickname in chat) */}
+      {chatActionTarget && (
+        <div
+          className="fixed inset-0 z-[72] bg-black/75 backdrop-blur-sm flex items-end justify-center p-2"
+          onClick={() => setChatActionTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-slate-900 border border-slate-700 p-4 space-y-3 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-extrabold text-white truncate">
+                    {chatActionTarget.playerName}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                      chatActionTarget.onlinePlayer
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {chatActionTarget.onlinePlayer ? '● ОНЛАЙН' : 'ОФФЛАЙН'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                    style={{
+                      backgroundColor: hexToRgbaSafe(chatActionTarget.serverColor, 0.18),
+                      color: chatActionTarget.serverColor,
+                      border: `1px solid ${hexToRgbaSafe(chatActionTarget.serverColor, 0.4)}`,
+                    }}
+                  >
+                    {chatActionTarget.serverLabel}
+                  </span>
+                  {chatActionTarget.onlinePlayer?.ipAddress && (
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {chatActionTarget.onlinePlayer.ipAddress}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChatActionTarget(null)}
+                className="px-2.5 py-1 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold"
+              >
+                Закрыть
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-slate-950/90 border border-slate-800 px-3 py-2 text-[11px] text-slate-300 line-clamp-2 break-words">
+              {chatActionTarget.msg.message}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = chatActionTarget;
+                  setChatActionTarget(null);
+                  if (onOpenChatPlayer) {
+                    onOpenChatPlayer(target.msg);
+                  } else if (target.onlinePlayer) {
+                    onOpenPlayerInfo(target.onlinePlayer);
+                  }
+                }}
+                className="col-span-2 py-2.5 px-3 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-2"
+              >
+                <Info className="w-4 h-4" />
+                <span>Карточка и досье (заметки, IP, баны)</span>
+              </button>
+
+              {chatActionTarget.onlinePlayer && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const p = chatActionTarget.onlinePlayer!;
+                      setChatActionTarget(null);
+                      onOpenPlayerDm(p);
+                    }}
+                    className="py-2.5 px-3 rounded-xl bg-sky-500/20 border border-sky-500/40 text-sky-200 text-xs font-bold flex items-center justify-center gap-1.5"
+                  >
+                    <Mail className="w-4 h-4" />
+                    <span>Написать ЛС</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const p = chatActionTarget.onlinePlayer!;
+                      setChatActionTarget(null);
+                      onOpenPlayerKick(p);
+                    }}
+                    className="py-2.5 px-3 rounded-xl bg-orange-500/20 border border-orange-500/40 text-orange-200 text-xs font-bold flex items-center justify-center gap-1.5"
+                  >
+                    <UserX className="w-4 h-4" />
+                    <span>Кик</span>
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  const target = chatActionTarget;
+                  setChatActionTarget(null);
+                  if (target.onlinePlayer) {
+                    onOpenPlayerBan(target.onlinePlayer);
+                  } else if (onOpenChatPlayer) {
+                    onOpenChatPlayer(target.msg);
+                  }
+                }}
+                className="py-2.5 px-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-200 text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <Ban className="w-4 h-4" />
+                <span>{chatActionTarget.onlinePlayer ? 'Забанить' : 'Оффлайн-бан / Инфо'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const nick = chatActionTarget.playerName;
+                  setChatActionTarget(null);
+                  void copyText(nick, 'chat-nick');
+                }}
+                className="py-2.5 px-3 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <Copy className="w-4 h-4" />
+                <span>Копировать ник</span>
+              </button>
+
+              {chatActionTarget.serverId &&
+                currentServer &&
+                chatActionTarget.serverId !== currentServer.id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sid = chatActionTarget.serverId;
+                      const sname = chatActionTarget.serverName;
+                      setChatActionTarget(null);
+                      onSelectServer(sid);
+                      onShowToast(`Активный сервер: ${sname}`);
+                    }}
+                    className="col-span-2 py-2 px-3 rounded-xl bg-slate-950 border border-slate-800 text-slate-300 text-xs font-bold flex items-center justify-center gap-1.5"
+                  >
+                    <Server className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Переключиться на {chatActionTarget.serverName}</span>
+                  </button>
+                )}
+            </div>
           </div>
         </div>
       )}

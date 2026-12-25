@@ -104,7 +104,7 @@ jobs:
           Write-YamlManifest "release-win\Arma-Commander-Server-Setup-$ver.exe" "Arma-Commander-Server-Setup-$ver.exe" "release-win\server.yml" $ver
 
       - name: Upload Windows Artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: windows-release-assets
           path: release-win/*
@@ -160,19 +160,19 @@ jobs:
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Initialize Tauri 2 Android project & enable HTTP cleartext traffic
+      - name: Initialize Tauri 2 Android project & inject Native Background Service + Notifications
         run: |
           npx tauri android init --ci
-          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ] && ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
-            sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
-          fi
-          cat "$MANIFEST"
+          node scripts/patch-android-native.cjs
 
       - name: Build Android APK (aarch64)
         run: npx tauri android build --apk --target aarch64
 
       - name: Align & Sign Android APK for Direct Phone Installation
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           VER=$(node -p "require('./package.json').version")
           mkdir -p release-android
@@ -181,24 +181,33 @@ jobs:
 
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
           KEYSTORE="arma-release.keystore"
-          keytool -genkey -v -keystore "$KEYSTORE" -alias armacommander \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass armacommander -keypass armacommander \
-            -dname "CN=ArmaCommander, OU=Admin, O=ArmaCommander, L=World, ST=World, C=US"
+          KS_PASS="${ANDROID_KEYSTORE_PASS:-armacommander}"
+          KS_ALIAS="${ANDROID_KEY_ALIAS:-armacommander}"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Using persistent signing keystore from GitHub Secrets (in-place APK upgrades supported)"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured — generating temporary release keystore"
+            keytool -genkey -v -keystore "$KEYSTORE" -alias "$KS_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              -dname "CN=ArmaCommander, OU=Admin, O=ArmaCommander, L=World, ST=World, C=US"
+          fi
 
           "$BUILD_TOOLS/zipalign" -v -p 4 "$RAW_APK" "release-android/aligned.apk"
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KEYSTORE" \
-            --ks-key-alias armacommander \
-            --ks-pass pass:armacommander \
-            --key-pass pass:armacommander \
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KS_PASS" \
             --out "release-android/Arma-Commander-Android-$VER.apk" \
             "release-android/aligned.apk"
           rm -f "release-android/aligned.apk" "$KEYSTORE"
           ls -lh release-android/
 
       - name: Upload Android APK Artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: android-release-assets
           path: release-android/*.apk
@@ -211,7 +220,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Download all release artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v6
         with:
           path: all-assets
           merge-multiple: true

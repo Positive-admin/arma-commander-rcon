@@ -267,21 +267,21 @@ export function computePlayerReputation(
   const name = String(player.name || '').trim().toLowerCase();
   const warningCount = warnings.filter(
     (w) =>
-      (guid && w.playerGuid.toLowerCase() === guid) ||
-      (!guid && name && w.playerName.toLowerCase() === name)
+      (guid && String(w?.playerGuid || '').toLowerCase() === guid) ||
+      (!guid && name && String(w?.playerName || '').toLowerCase() === name)
   ).length;
   const banCount = Math.max(
     Number(dossier?.totalBans || 0),
     bans.filter(
       (b) =>
-        (guid && String(b.targetGuid || '').toLowerCase() === guid) ||
-        (!guid && name && b.playerName.toLowerCase() === name)
+        (guid && String(b?.targetGuid || '').toLowerCase() === guid) ||
+        (!guid && name && String(b?.playerName || '').toLowerCase() === name)
     ).length
   );
   const playerComments = comments.filter(
     (c) =>
-      (guid && String(c.playerGuid || '').toLowerCase() === guid) ||
-      (name && c.playerName.toLowerCase() === name)
+      (guid && String(c?.playerGuid || '').toLowerCase() === guid) ||
+      (name && String(c?.playerName || '').toLowerCase() === name)
   );
   const hasVip = playerComments.some((c) => c.category === 'vip');
   const suspectCount = playerComments.filter((c) => c.category === 'suspect' || c.category === 'warning').length;
@@ -335,18 +335,18 @@ export function buildBanCaseFileText(params: {
 
   const pBans = bans.filter(
     (b) =>
-      (guid && String(b.targetGuid || '').toLowerCase() === guid) ||
-      b.playerName.toLowerCase() === nick.toLowerCase()
+      (guid && String(b?.targetGuid || '').toLowerCase() === guid) ||
+      String(b?.playerName || '').toLowerCase() === nick.toLowerCase()
   );
   const pWarns = warnings.filter(
     (w) =>
-      (guid && w.playerGuid.toLowerCase() === guid) ||
-      w.playerName.toLowerCase() === nick.toLowerCase()
+      (guid && String(w?.playerGuid || '').toLowerCase() === guid) ||
+      String(w?.playerName || '').toLowerCase() === nick.toLowerCase()
   );
   const pComments = comments.filter(
     (c) =>
-      (guid && String(c.playerGuid || '').toLowerCase() === guid) ||
-      c.playerName.toLowerCase() === nick.toLowerCase()
+      (guid && String(c?.playerGuid || '').toLowerCase() === guid) ||
+      String(c?.playerName || '').toLowerCase() === nick.toLowerCase()
   );
   const pChats = chatLogs
     .filter(

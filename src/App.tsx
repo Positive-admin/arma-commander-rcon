@@ -166,6 +166,15 @@ import {
 } from 'lucide-react';
 import { downloadProjectZip, buildBatRaw, buildPs1Raw } from './services/projectExporter';
 import {
+  AndroidAlertEventKey,
+  MobileAlertSettings,
+  loadMobileAlertSettings,
+  saveMobileAlertSettings,
+  syncConfigToAndroidNative,
+  stopAndroidBackgroundService,
+  triggerAndroidShadeAlert,
+} from './services/androidNativeBridge';
+import {
   UiThemeConfig,
   UiAnimationsConfig,
   ObjectColorOverride,
@@ -434,7 +443,7 @@ import {
 import * as ReactWindow from 'react-window';
 import packageJsonMeta from '../package.json';
 
-export const FALLBACK_COMPILED_VERSION = '1.0.2';
+export const FALLBACK_COMPILED_VERSION = '1.0.3';
 export const FACTUAL_BUILTIN_APP_VERSION = (
   (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ||
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_VERSION) ||
@@ -4745,7 +4754,7 @@ export default function App() {
         Math.min(10000, Number(networkDartSettingsRef.current.playerRequestTicksMs) || 1000)
       );
 
-      if (event.type === 'chat:message' && event.data) {
+      if ((event.type === 'chat:message' || event.type === 'admin_chat:message') && event.data) {
         const rawChat = event.data;
         const resolvedTs =
           Number(rawChat.timestamp || rawChat.timestampMs) ||
@@ -9084,6 +9093,64 @@ export default function App() {
   const adminNotificationSettingsRef = useRef<AdminNotificationSettings>(adminNotificationSettings);
   adminNotificationSettingsRef.current = adminNotificationSettings;
 
+  // Mobile Android shade notifications, custom vibration & 24/7 background service settings (per-admin)
+  const [mobileAlertSettings, setMobileAlertSettings] = useState<MobileAlertSettings>(() =>
+    loadMobileAlertSettings(null)
+  );
+  const mobileAlertSettingsRef = useRef<MobileAlertSettings>(mobileAlertSettings);
+  mobileAlertSettingsRef.current = mobileAlertSettings;
+
+  useEffect(() => {
+    if (currentUser?.id) {
+      setMobileAlertSettings(loadMobileAlertSettings(currentUser.id));
+    }
+  }, [currentUser?.id]);
+
+  const updateMobileAlertSettings = useCallback(
+    (
+      updater:
+        | Partial<MobileAlertSettings>
+        | ((prev: MobileAlertSettings) => MobileAlertSettings)
+    ) => {
+      setMobileAlertSettings(prev => {
+        const next: MobileAlertSettings =
+          typeof updater === 'function'
+            ? updater(prev)
+            : {
+                ...prev,
+                ...updater,
+                events: updater.events ? { ...prev.events, ...updater.events } : prev.events,
+              };
+        saveMobileAlertSettings(next, currentUser?.id);
+        return next;
+      });
+    },
+    [currentUser?.id]
+  );
+
+  // Sync mobile alert & background service config to native Android ForegroundService whenever changed
+  useEffect(() => {
+    if (!currentUser) {
+      stopAndroidBackgroundService();
+      return;
+    }
+    syncConfigToAndroidNative({
+      mobileAlerts: mobileAlertSettings,
+      masterEnabled: adminNotificationSettings.masterEnabled,
+      onlyOtherAdmins: adminNotificationSettings.onlyOtherAdmins,
+      adminNickname: currentUser.nickname || currentUser.login || '',
+      watchlistEnabled: Boolean(currentUiAnimations.watchlistEnabled),
+      watchlistKeywords: currentUiAnimations.watchlistKeywords || [],
+    });
+  }, [
+    currentUser,
+    mobileAlertSettings,
+    adminNotificationSettings.masterEnabled,
+    adminNotificationSettings.onlyOtherAdmins,
+    currentUiAnimations.watchlistEnabled,
+    currentUiAnimations.watchlistKeywords,
+  ]);
+
   // Live Watchlist trigger notification for newest incoming chat messages
   useEffect(() => {
     if (!currentUser || !currentUiAnimations.watchlistEnabled || chatLogs.length === 0) return;
@@ -9117,6 +9184,13 @@ export default function App() {
           `${newest.senderName} (${newest.serverName || 'сервер'}): ${newest.message}`
         );
       }
+      triggerAndroidShadeAlert({
+        eventKey: 'watchlistMatch',
+        title: `👁 Watchlist: ${matched}`,
+        body: `${newest.senderName} (${newest.serverName || 'сервер'}): ${newest.message}`,
+        settings: mobileAlertSettingsRef.current,
+        isCritical: true,
+      });
     }
   }, [
     chatLogs,
@@ -9277,17 +9351,39 @@ export default function App() {
         );
       }
 
+      const cleanDetails = String(payload.details || '').replace(/\[To:.*?\]/g, '').trim();
+      const actorPrefix = payload.actorName ? `${payload.actorName}` : '';
+      const targetPart = payload.targetName ? ` → ${payload.targetName}` : '';
+      const desc = [actorPrefix + targetPart, cleanDetails].filter(Boolean).join(' • ');
+
+      // Trigger native Android shade notification / custom vibration (auto-deduped if BG SSE service is active)
+      const mappedAndroidEvent: AndroidAlertEventKey | null =
+        payload.eventType === 'playerBanned'
+          ? 'playerBanned'
+          : payload.eventType === 'playerUnbanned'
+          ? 'playerUnbanned'
+          : payload.eventType === 'playerKicked'
+          ? 'playerKicked'
+          : payload.eventType === 'playerCommentAdded'
+          ? 'playerCommentAdded'
+          : payload.eventType === 'adminChatMessage'
+          ? 'adminChatMessage'
+          : null;
+      if (mappedAndroidEvent) {
+        triggerAndroidShadeAlert({
+          eventKey: mappedAndroidEvent,
+          title: payload.title,
+          body: desc || payload.title,
+          settings: mobileAlertSettingsRef.current,
+        });
+      }
+
       if (adminNotificationSettings.popupEnabled && rule.popup) {
         const nowMs = Date.now();
         if (nowMs - lastPopupShownAtMsRef.current < 800) {
           return;
         }
         lastPopupShownAtMsRef.current = nowMs;
-
-        const cleanDetails = String(payload.details || '').replace(/\[To:.*?\]/g, '').trim();
-        const actorPrefix = payload.actorName ? `${payload.actorName}` : '';
-        const targetPart = payload.targetName ? ` → ${payload.targetName}` : '';
-        const desc = [actorPrefix + targetPart, cleanDetails].filter(Boolean).join(' • ');
 
         notifyInfo(payload.title, desc || payload.title, {
           dedupeKey: `adm-ev:${payload.eventType}:${payload.targetName || ''}:${cleanDetails.slice(0, 48)}`,
@@ -11969,12 +12065,12 @@ export default function App() {
             ? true
             : !isSystemMsg && !isAutoMsg && effectiveChannelKey === chatChannelFilter;
 
-        const qLower = chatSearch.toLowerCase();
+        const qLower = String(chatSearch || '').toLowerCase();
         const matchesSearch =
           !qLower ||
-          msg.message.toLowerCase().includes(qLower) ||
-          msg.senderName.toLowerCase().includes(qLower) ||
-          (msg.serverName || '').toLowerCase().includes(qLower);
+          String(msg?.message || '').toLowerCase().includes(qLower) ||
+          String(msg?.senderName || '').toLowerCase().includes(qLower) ||
+          String(msg?.serverName || '').toLowerCase().includes(qLower);
         return matchesChannel && matchesSearch;
       });
 
@@ -13690,7 +13786,10 @@ export default function App() {
       onConfirm: async () => {
         await resetPlayerBanCount(target.guid, target.steamId, target.name, currentUser.nickname);
 
-        if (selectedPlayerPopup && selectedPlayerPopup.guid.toLowerCase() === target.guid.toLowerCase()) {
+        if (
+          selectedPlayerPopup &&
+          String(selectedPlayerPopup.guid || '').toLowerCase() === String(target.guid || '').toLowerCase()
+        ) {
           setSelectedPlayerPopup({
             ...selectedPlayerPopup,
             totalBans: 0,
@@ -13702,7 +13801,9 @@ export default function App() {
           setCustomServerPlayers(prev => ({
             ...prev,
             [currentServer.id]: (prev[currentServer.id] || []).map(p =>
-              p.guid.toLowerCase() === target.guid.toLowerCase() ? { ...p, totalBans: 0, banHistory: [] } : p
+              String(p?.guid || '').toLowerCase() === String(target.guid || '').toLowerCase()
+                ? { ...p, totalBans: 0, banHistory: [] }
+                : p
             ),
           }));
         }
@@ -13755,7 +13856,11 @@ export default function App() {
         );
 
         if (res && res.success) {
-          if (selectedPlayerPopup && pGuid && selectedPlayerPopup.guid.toLowerCase() === pGuid.toLowerCase()) {
+          if (
+            selectedPlayerPopup &&
+            pGuid &&
+            String(selectedPlayerPopup.guid || '').toLowerCase() === String(pGuid).toLowerCase()
+          ) {
             setSelectedPlayerPopup(prev => {
               if (!prev) return null;
               const nextHistory = (prev.banHistory || []).filter(h => h.id !== banItem.id);
@@ -13771,7 +13876,7 @@ export default function App() {
             setCustomServerPlayers(prev => ({
               ...prev,
               [currentServer.id]: (prev[currentServer.id] || []).map(p =>
-                p.guid.toLowerCase() === pGuid.toLowerCase()
+                String(p?.guid || '').toLowerCase() === String(pGuid).toLowerCase()
                   ? {
                       ...p,
                       totalBans: res.newTotalBans,
@@ -15111,7 +15216,10 @@ export default function App() {
         const updated = await removeNicknameFromPlayerDossier(playerGuid, nicknameToRemove, fallbackDossier);
         if (updated) {
           syncUpdatedDossierAcrossLocalStates(updated);
-          if (editingDossierModal && editingDossierModal.playerGuid.toLowerCase() === playerGuid.toLowerCase()) {
+          if (
+            editingDossierModal &&
+            String(editingDossierModal.playerGuid || '').toLowerCase() === String(playerGuid || '').toLowerCase()
+          ) {
             setEditDossierNickname(updated.currentNickname);
           }
           await syncWithMariaDB({ forcePushLocal: false }).catch(() => {});
@@ -15136,7 +15244,10 @@ export default function App() {
         const updated = await removeIpFromPlayerDossier(playerGuid, ipToRemove, fallbackDossier);
         if (updated) {
           syncUpdatedDossierAcrossLocalStates(updated);
-          if (editingDossierModal && editingDossierModal.playerGuid.toLowerCase() === playerGuid.toLowerCase()) {
+          if (
+            editingDossierModal &&
+            String(editingDossierModal.playerGuid || '').toLowerCase() === String(playerGuid || '').toLowerCase()
+          ) {
             setEditDossierLastIp(updated.lastIp && updated.lastIp !== '0.0.0.0' ? updated.lastIp : '');
           }
           await syncWithMariaDB({ forcePushLocal: false }).catch(() => {});
@@ -16785,6 +16896,8 @@ export default function App() {
           buttonColorTheme={buttonColorTheme}
           logFontFamily={networkDartSettings.logFontFamily}
           adminNotificationSettings={adminNotificationSettings}
+          mobileAlertSettings={mobileAlertSettings}
+          onUpdateMobileAlerts={updateMobileAlertSettings}
           serverMissionsMap={serverMissionsMap}
           forbiddenNicksConfig={forbiddenNicksConfig}
           onFetchServerMissions={async (srv) => {
@@ -18949,14 +19062,18 @@ export default function App() {
                       const playerNotes = getPlayerCommentsList(player);
                       const latestNote = playerNotes[0] || null;
                       const pDos = playerDossiers.find(
-                        d => d.playerGuid.toLowerCase() === player.guid.toLowerCase()
+                        d =>
+                          Boolean(player.guid) &&
+                          String(d?.playerGuid || '').toLowerCase() === String(player.guid || '').toLowerCase()
                       );
                       const mergedNicknames = Array.from(
                         new Set(
                           [
                             player.name,
                             ...(player.allNicknames || []),
-                            ...(pDos?.allNicknames?.map(n => n.name) || []),
+                            ...(Array.isArray(pDos?.allNicknames) ? pDos.allNicknames : []).map((n: any) =>
+                              typeof n === 'string' ? n : String(n?.name || '')
+                            ),
                           ].filter(Boolean)
                         )
                       );
@@ -31233,7 +31350,9 @@ function createWindow() {
                                 playerForAliases.guid,
                                 nameStr,
                                 playerDossiers.find(
-                                  d => d.playerGuid.toLowerCase() === playerForAliases.guid.toLowerCase()
+                                  d =>
+                                    String(d?.playerGuid || '').toLowerCase() ===
+                                    String(playerForAliases.guid || '').toLowerCase()
                                 )
                               )
                             }
@@ -31281,7 +31400,9 @@ function createWindow() {
                                 playerForAliases.guid,
                                 ipStr,
                                 playerDossiers.find(
-                                  d => d.playerGuid.toLowerCase() === playerForAliases.guid.toLowerCase()
+                                  d =>
+                                    String(d?.playerGuid || '').toLowerCase() ===
+                                    String(playerForAliases.guid || '').toLowerCase()
                                 )
                               )
                             }

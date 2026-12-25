@@ -134,7 +134,18 @@ function installNativeFetchProxy(): void {
 
     const rawBody = init?.body;
     if (rawBody !== undefined && rawBody !== null) {
-      if (typeof rawBody === 'string') {
+      if (typeof FormData !== 'undefined' && rawBody instanceof FormData) {
+        // Encode multipart/form-data cleanly using browser's native Response serializer
+        const multipartResp = new Response(rawBody);
+        const ct = multipartResp.headers.get('content-type');
+        if (ct) {
+          delete mergedHeaders['Content-Type'];
+          delete mergedHeaders['content-type'];
+          mergedHeaders['Content-Type'] = ct;
+        }
+        const ab = await multipartResp.arrayBuffer();
+        bodyBase64 = uint8ToBase64(new Uint8Array(ab));
+      } else if (typeof rawBody === 'string') {
         bodyText = rawBody;
       } else if (rawBody instanceof URLSearchParams) {
         bodyText = rawBody.toString();
@@ -150,6 +161,10 @@ function installNativeFetchProxy(): void {
       }
     }
 
+    const isLongTransfer =
+      /\/api\/updates\/upload|\/api\/cloud-backup|\/api\/mysql\/mutate/i.test(rawUrl) &&
+      (Boolean(bodyBase64) || /exportDatabaseSqlDump|batchImportDossiers|optimizeDatabaseTables/i.test(bodyText || ''));
+
     const nativeResp = await invoke<NativeHttpResponsePayload>('arma_native_http_fetch', {
       req: {
         url: rawUrl,
@@ -157,7 +172,7 @@ function installNativeFetchProxy(): void {
         headers: mergedHeaders,
         bodyText,
         bodyBase64,
-        timeoutMs: 30000,
+        timeoutMs: isLongTransfer ? 180000 : 30000,
       },
     });
 

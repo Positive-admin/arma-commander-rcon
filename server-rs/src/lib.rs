@@ -1227,6 +1227,29 @@ async fn mysql_mutate_handler(
                     )
                     .await;
             }
+            "logChat" => {
+                let ch = payload
+                    .get("channel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ch == "admin_team" || ch == "admin_dm" {
+                    state
+                        .broadcast_event(
+                            "admin_chat:message",
+                            json!({
+                                "id": payload.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                                "channel": ch,
+                                "senderName": payload.get("senderName").and_then(|v| v.as_str()).unwrap_or(&admin.nickname),
+                                "message": payload.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                                "serverId": payload.get("serverId").and_then(|v| v.as_str()).unwrap_or("all"),
+                                "timestampMs": payload.get("timestamp").and_then(|v| v.as_i64()).unwrap_or_else(|| Utc::now().timestamp_millis()),
+                            }),
+                            json!({ "admin": admin.nickname }),
+                        )
+                        .await;
+                }
+            }
             _ => {}
         }
 
@@ -1687,8 +1710,10 @@ async fn update_moderation_config_handler(
         }
         for (srv_id, prof_val) in incoming_profiles {
             if srv_id == "global" {
-                let g = current.as_object_mut().unwrap().entry("global").or_insert_with(|| json!({}));
-                deep_merge_json(g, prof_val);
+                if let Some(obj) = current.as_object_mut() {
+                    let g = obj.entry("global").or_insert_with(|| json!({}));
+                    deep_merge_json(g, prof_val);
+                }
             } else if let Some(ov) = current.get_mut("perServerOverrides").and_then(|v| v.as_object_mut()) {
                 let entry = ov.entry(srv_id.clone()).or_insert_with(|| json!({}));
                 deep_merge_json(entry, prof_val);
@@ -2244,19 +2269,73 @@ async fn tx_status_handler() -> Json<Value> {
 // REALTIME PUSH: SSE & WEBSOCKET
 // ============================================================================
 
-async fn sse_events_handler(
-    State(state): State<AppState>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
-    let rx = state.sse_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(data) => Some(Ok(Event::default().data(data))),
-        Err(_) => None,
-    });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+#[derive(Debug, Deserialize)]
+struct RealtimeAuthQuery {
+    token: Option<String>,
 }
 
-async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
+async fn is_realtime_stream_authorized(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> bool {
+    let admins_empty = state.cached_admins.read().await.is_empty();
+    if admins_empty {
+        return true;
+    }
+    let tok = extract_token_from_headers(headers)
+        .or_else(|| query_token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    let Some(token_str) = tok else {
+        return false;
+    };
+    auth::verify_session_token(&token_str, &state.session_secret).is_some()
+}
+
+async fn sse_events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RealtimeAuthQuery>,
+) -> Response {
+    if !is_realtime_stream_authorized(&state, &headers, q.token.as_deref()).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "success": false, "error": "Требуется авторизация для подписки на события" })),
+        )
+            .into_response();
+    }
+    let rx = state.sse_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(data) => Some(Ok::<Event, Infallible>(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+async fn ws_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RealtimeAuthQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !is_realtime_stream_authorized(&state, &headers, q.token.as_deref()).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "success": false, "error": "Требуется авторизация для WebSocket" })),
+        )
+            .into_response();
+    }
     ws.on_upgrade(move |socket| handle_ws_client(state, socket))
+        .into_response()
+}
+
+async fn legacy_nodes_stub_handler() -> Json<Value> {
+    Json(json!({
+        "success": true,
+        "nodes": [],
+        "mods": [],
+        "deprecated": true,
+        "message": "Управление серверами и модами вынесено в Arma Commander Server Manager"
+    }))
 }
 
 async fn handle_ws_client(state: AppState, mut socket: WebSocket) {
@@ -2648,6 +2727,8 @@ pub async fn run_server_with_shutdown(
         .route("/api/rcon/events-stream", get(sse_events_handler))
         .route("/ws", get(ws_handler))
         .route("/ws/events", get(ws_handler))
+        .route("/api/nodes", get(legacy_nodes_stub_handler))
+        .route("/api/mods", get(legacy_nodes_stub_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
