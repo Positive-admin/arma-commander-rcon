@@ -200,8 +200,15 @@ impl BroadcastReassembler {
     }
 }
 
-/// Splits long BattlEye `say <target> <text>` commands into <= max_bytes UTF-8 safe chunks
-/// on word boundaries so Arma 2 / Arma 3 chat never truncates Russian/UTF-8 broadcasts.
+/// Maximum safe BattlEye RCON single-packet UTF-8 command payload size in bytes.
+/// Matches standard RCON payload limits (1446 bytes ≈ 715 Cyrillic characters in UTF-8,
+/// safely fitting inside a single Ethernet UDP datagram without fragmentation).
+/// Messages within this limit are NEVER split; longer messages are split cleanly on
+/// word & UTF-8 char boundaries so Arma 3 never rejects oversized packets.
+pub const BATTLEYE_RCON_MAX_PAYLOAD_BYTES: usize = 1446;
+
+/// Splits long BattlEye `say <target> <text>` commands into <= max_payload_bytes UTF-8 safe chunks
+/// on word boundaries ONLY when the command exceeds the BattlEye RCON payload limit (1446 bytes).
 pub fn split_battleye_say_command(cmd: &str, max_payload_bytes: usize) -> Vec<String> {
     let trimmed = cmd.trim();
     if trimmed.len() <= max_payload_bytes {
@@ -282,7 +289,7 @@ impl BattlEyeClient {
         let pkt = build_be_packet(&login_payload);
         socket.send(&pkt).await?;
 
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 8192];
         let deadline = Duration::from_millis(timeout_ms.max(1000));
         let n = timeout(deadline, socket.recv(&mut buf))
             .await
@@ -307,7 +314,7 @@ impl BattlEyeClient {
         let pkt = build_be_packet(&payload);
         self.socket.send(&pkt).await?;
 
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 8192];
         let mut multi_parts: HashMap<u8, Vec<u8>> = HashMap::new();
         let mut expected_total: Option<u8> = None;
         let start = Instant::now();
@@ -409,7 +416,7 @@ impl PersistentBattlEyeSession {
         login_payload.extend_from_slice(password.as_bytes());
         socket.send(&build_be_packet(&login_payload)).await?;
 
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 8192];
         let deadline = Duration::from_millis(timeout_ms.max(1500));
         let n = timeout(deadline, socket.recv(&mut buf))
             .await
@@ -433,7 +440,7 @@ impl PersistentBattlEyeSession {
         let recv_alive = alive.clone();
         let recv_tx = tx.clone();
         let reader_handle = tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 8192];
             let mut broadcast_reassembler = BroadcastReassembler::default();
             let mut cmd_multi: HashMap<u8, (u8, HashMap<u8, Vec<u8>>, Instant)> = HashMap::new();
             let mut last_activity = Instant::now();
@@ -641,13 +648,25 @@ mod tests {
     }
 
     #[test]
-    fn split_say_command_keeps_chunks_under_120_bytes_utf8() {
-        let cmd = "say -1 Уважаемые игроки! Напоминаем правила сервера: соблюдайте дисциплину, не стреляйте на базе и уважайте других участников игры.";
-        let chunks = split_battleye_say_command(cmd, 120);
+    fn split_say_command_keeps_normal_messages_whole_and_splits_above_1446_bytes_utf8() {
+        let normal_cmd = "say -1 Уважаемые игроки! Напоминаем правила сервера: соблюдайте дисциплину, не стреляйте на базе и уважайте других участников игры.";
+        let whole = split_battleye_say_command(normal_cmd, BATTLEYE_RCON_MAX_PAYLOAD_BYTES);
+        assert_eq!(whole.len(), 1, "Normal Russian message under 1446 UTF-8 bytes must NOT be split");
+        assert_eq!(whole[0], normal_cmd);
+
+        // ~900 Cyrillic chars (~1800 UTF-8 bytes) must split cleanly into <= 1446 byte chunks
+        let long_body = "Уважаемые игроки, соблюдайте правила сервера и уважайте товарищей по команде! ".repeat(14);
+        let long_cmd = format!("say -1 {long_body}");
+        assert!(long_cmd.len() > BATTLEYE_RCON_MAX_PAYLOAD_BYTES);
+        let chunks = split_battleye_say_command(&long_cmd, BATTLEYE_RCON_MAX_PAYLOAD_BYTES);
         assert!(chunks.len() >= 2);
         for chunk in &chunks {
             assert!(chunk.starts_with("say -1 "));
-            assert!(chunk.len() <= 120, "Chunk exceeded 120 bytes: {}", chunk.len());
+            assert!(
+                chunk.len() <= BATTLEYE_RCON_MAX_PAYLOAD_BYTES,
+                "Chunk exceeded 1446 bytes: {}",
+                chunk.len()
+            );
         }
     }
 }

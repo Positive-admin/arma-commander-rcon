@@ -69,6 +69,18 @@ export class ChatMessageLruCache {
       lastAccessedAt: Date.now(),
       accessSeq: this.accessSeqCounter,
     });
+    // Strict hard cap so `entries` can never grow unbounded over 24/7 uptime
+    const hardCap = Math.max(this.capacity + 100, Math.floor(this.capacity * 1.25));
+    if (this.entries.size > hardCap) {
+      let toDrop = this.entries.size - this.capacity;
+      for (const oldKey of this.entries.keys()) {
+        this.entries.delete(oldKey);
+        this.totalEvicted += 1;
+        toDrop -= 1;
+        if (toDrop <= 0) break;
+      }
+      this.lastEvictedAt = Date.now();
+    }
   }
 
   /**

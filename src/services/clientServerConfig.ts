@@ -174,6 +174,16 @@ export interface ServerConnectionHealth {
   activeWsClients?: number;
   activeSseClients?: number;
   upnp?: ServerUpnpStatus;
+  haLeader?: {
+    isLeader: boolean;
+    role: string;
+    selfInstanceId: string;
+    selfHost: string;
+    activeLeaderId: string;
+    activeLeaderHost: string;
+    leaseTtlSec: number;
+    lastCheckedAt: string;
+  };
   cluster?: ClientServerClusterSummary;
   uptimeSec?: number;
   memoryRssMb?: number;
@@ -502,6 +512,7 @@ export async function probeServerConnection(
       activeSseClients:
         typeof data?.activeSseClients === 'number' ? data.activeSseClients : undefined,
       upnp: data?.upnp || undefined,
+      haLeader: data?.haLeader || undefined,
       cluster: data?.cluster || undefined,
       uptimeSec: typeof data?.uptimeSec === 'number' ? data.uptimeSec : undefined,
       memoryRssMb: typeof data?.memoryRssMb === 'number' ? data.memoryRssMb : undefined,
@@ -574,6 +585,7 @@ export async function probeServerConnection(
                     ? localData.activeSseClients
                     : undefined,
                 upnp: localData?.upnp || undefined,
+                haLeader: localData?.haLeader || undefined,
                 cluster: localData?.cluster || undefined,
                 uptimeSec:
                   typeof localData?.uptimeSec === 'number' ? localData.uptimeSec : undefined,

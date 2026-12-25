@@ -99,16 +99,75 @@ export type MobileSubScreen =
   | 'settings'
   | 'master';
 
-const CHAT_CHANNELS: { id: string; label: string }[] = [
+const CHAT_CHANNELS: { id: string; label: string; themeKey?: keyof UiThemeConfig; defaultColor?: string }[] = [
   { id: 'ALL', label: 'Все' },
-  { id: 'global', label: 'Общий' },
-  { id: 'side', label: 'Фракция' },
-  { id: 'command', label: 'Командный' },
-  { id: 'group', label: 'Группа' },
-  { id: 'vehicle', label: 'Транспорт' },
-  { id: 'direct', label: 'Прямой' },
-  { id: 'system', label: 'Система' },
+  { id: 'global', label: 'Общий', themeKey: 'chatGlobalColor', defaultColor: '#3b82f6' },
+  { id: 'side', label: 'Фракция', themeKey: 'chatSideColor', defaultColor: '#0ea5e9' },
+  { id: 'command', label: 'Командный', themeKey: 'chatCommandColor', defaultColor: '#eab308' },
+  { id: 'group', label: 'Группа', themeKey: 'chatGroupColor', defaultColor: '#10b981' },
+  { id: 'vehicle', label: 'Транспорт', themeKey: 'chatVehicleColor', defaultColor: '#f97316' },
+  { id: 'direct', label: 'Прямой', themeKey: 'chatDirectColor', defaultColor: '#94a3b8' },
+  { id: 'system', label: 'Система', themeKey: 'chatSystemColor', defaultColor: '#f43f5e' },
 ];
+
+const MOBILE_CHAT_COLOR_ITEMS: {
+  key: 'chatGlobalColor' | 'chatSideColor' | 'chatCommandColor' | 'chatGroupColor' | 'chatVehicleColor' | 'chatDirectColor' | 'chatSystemColor';
+  channelId: string;
+  label: string;
+  sampleSender: string;
+  sampleText: string;
+  defaultColor: string;
+}[] = [
+  { key: 'chatGlobalColor', channelId: 'global', label: 'Общий (Global)', sampleSender: 'Soldier_RU', sampleText: 'Всем привет на сервере!', defaultColor: '#3b82f6' },
+  { key: 'chatSideColor', channelId: 'side', label: 'Фракция (Side)', sampleSender: 'Alpha-1', sampleText: 'Техника на севере от базы', defaultColor: '#0ea5e9' },
+  { key: 'chatCommandColor', channelId: 'command', label: 'Командный (Command)', sampleSender: 'Командир', sampleText: 'Отряд 2, выдвигайтесь к точке B', defaultColor: '#eab308' },
+  { key: 'chatGroupColor', channelId: 'group', label: 'Группа (Group)', sampleSender: 'Medic', sampleText: 'Прикройте, перевязываю бойца', defaultColor: '#10b981' },
+  { key: 'chatVehicleColor', channelId: 'vehicle', label: 'Транспорт (Vehicle)', sampleSender: 'Водитель', sampleText: 'Вертушка на подлёте, 30 секунд', defaultColor: '#f97316' },
+  { key: 'chatDirectColor', channelId: 'direct', label: 'Прямой (Direct)', sampleSender: 'Sniper', sampleText: 'Тихо, противник рядом', defaultColor: '#94a3b8' },
+  { key: 'chatSystemColor', channelId: 'system', label: 'Система / RCON (System)', sampleSender: '[BATTLEYE]', sampleText: 'Плановый рестарт через 15 минут', defaultColor: '#f43f5e' },
+];
+
+function hexToRgbaSafe(hex: string, alpha: number): string {
+  const clean = String(hex || '').replace('#', '').trim();
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+  }
+  return `rgba(148, 163, 184, ${alpha})`;
+}
+
+function getMobileChannelVisual(
+  rawChannel: string | undefined,
+  theme: UiThemeConfig
+): { label: string; color: string } {
+  const ch = String(rawChannel || 'global').toLowerCase().trim();
+  if (ch === 'global' || ch === 'общий') {
+    return { label: 'Общий', color: theme?.chatGlobalColor || '#3b82f6' };
+  }
+  if (ch === 'side' || ch === 'фракция' || ch === 'сторона') {
+    return { label: 'Фракция', color: theme?.chatSideColor || '#0ea5e9' };
+  }
+  if (ch === 'command' || ch === 'командный') {
+    return { label: 'Командный', color: theme?.chatCommandColor || '#eab308' };
+  }
+  if (ch === 'group' || ch === 'группа') {
+    return { label: 'Группа', color: theme?.chatGroupColor || '#10b981' };
+  }
+  if (ch === 'vehicle' || ch === 'транспорт') {
+    return { label: 'Транспорт', color: theme?.chatVehicleColor || '#f97316' };
+  }
+  if (ch === 'direct' || ch === 'прямой') {
+    return { label: 'Прямой', color: theme?.chatDirectColor || '#94a3b8' };
+  }
+  if (ch === 'system' || ch === 'система' || ch === 'rcon' || ch === 'auto_dispatch' || ch === 'auto') {
+    return { label: ch === 'rcon' ? 'RCON' : 'Система', color: theme?.chatSystemColor || '#f43f5e' };
+  }
+  return { label: rawChannel || 'Чат', color: theme?.chatGlobalColor || '#3b82f6' };
+}
 
 const BUTTON_COLORS: { id: string; label: string; hex: string }[] = [
   { id: 'amber', label: 'Янтарь', hex: '#f59e0b' },
@@ -1298,6 +1357,88 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
               </div>
             </div>
 
+            {/* Chat Channel Colors Personalization */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <MessageSquare className="w-4 h-4 text-sky-400" />
+                  <span>Цвета каналов игрового чата</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectTheme({
+                      ...uiTheme,
+                      chatGlobalColor: '#3b82f6',
+                      chatSideColor: '#0ea5e9',
+                      chatCommandColor: '#eab308',
+                      chatGroupColor: '#10b981',
+                      chatVehicleColor: '#f97316',
+                      chatDirectColor: '#94a3b8',
+                      chatSystemColor: '#f43f5e',
+                    });
+                    onShowToast('Цвета каналов чата сброшены к стандартным');
+                  }}
+                  className="text-[11px] font-bold text-amber-400 active:text-amber-300"
+                >
+                  Сбросить
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-snug">
+                Настройте свой цвет для каждого канала (Фракция, Транспорт, Общий, Группа, Командный, Прямой, Система) — сохраняется индивидуально для вашего профиля.
+              </p>
+
+              <div className="space-y-2">
+                {MOBILE_CHAT_COLOR_ITEMS.map((item) => {
+                  const curColor = (uiTheme?.[item.key] as string) || item.defaultColor;
+                  return (
+                    <div
+                      key={item.key}
+                      className="rounded-xl bg-slate-950 border border-slate-800 p-2.5 flex items-center justify-between gap-2.5"
+                      style={{ borderLeftWidth: '3px', borderLeftColor: curColor }}
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase shrink-0"
+                            style={{
+                              backgroundColor: hexToRgbaSafe(curColor, 0.2),
+                              color: curColor,
+                              border: `1px solid ${hexToRgbaSafe(curColor, 0.45)}`,
+                            }}
+                          >
+                            {item.label}
+                          </span>
+                        </div>
+                        <div className="text-[11px] truncate">
+                          <span className="font-bold mr-1" style={{ color: curColor }}>
+                            {item.sampleSender}:
+                          </span>
+                          <span className="text-slate-200">{item.sampleText}</span>
+                        </div>
+                      </div>
+                      <label className="shrink-0 flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 cursor-pointer">
+                        <input
+                          type="color"
+                          value={curColor}
+                          onChange={(e) =>
+                            onSelectTheme({
+                              ...uiTheme,
+                              [item.key]: e.target.value,
+                            })
+                          }
+                          className="w-6 h-6 rounded border-0 bg-transparent cursor-pointer p-0"
+                        />
+                        <span className="text-[10px] font-mono text-slate-300 uppercase">
+                          {curColor}
+                        </span>
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Animations & Modern UI Motion */}
             <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -2223,20 +2364,41 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                   />
                 </div>
                 <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-                  {CHAT_CHANNELS.map((ch) => (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      onClick={() => setChatChannelFilter(ch.id)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap border shrink-0 ${
-                        chatChannelFilter === ch.id
-                          ? 'bg-sky-500 text-slate-950 border-sky-400'
-                          : 'bg-slate-950 text-slate-400 border-slate-800'
-                      }`}
-                    >
-                      {ch.label}
-                    </button>
-                  ))}
+                  {CHAT_CHANNELS.map((ch) => {
+                    const chColor =
+                      ch.themeKey && uiTheme?.[ch.themeKey]
+                        ? String(uiTheme[ch.themeKey])
+                        : ch.defaultColor;
+                    const active = chatChannelFilter === ch.id;
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => setChatChannelFilter(ch.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap border shrink-0 flex items-center gap-1.5 ${
+                          active
+                            ? 'bg-sky-500 text-slate-950 border-sky-400'
+                            : 'bg-slate-950 text-slate-300 border-slate-800'
+                        }`}
+                        style={
+                          !active && chColor
+                            ? {
+                                borderColor: hexToRgbaSafe(chColor, 0.4),
+                                color: chColor,
+                              }
+                            : undefined
+                        }
+                      >
+                        {chColor && (
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: active ? '#0f172a' : chColor }}
+                          />
+                        )}
+                        <span>{ch.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
                 <div className="flex items-center justify-between gap-1.5 flex-wrap">
                   <div className="flex items-center gap-1 overflow-x-auto">
@@ -2305,26 +2467,47 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                     const wl = uiAnim.watchlistEnabled
                       ? findWatchlistMatch(msg.message, uiAnim.watchlistKeywords, currentUser.nickname)
                       : null;
+                    const chVis = getMobileChannelVisual(msg.channel, uiTheme);
                     return (
                     <div
                       key={msg.id}
                       className={`arma-chat-msg-animated rounded-xl border px-3 py-2 text-xs space-y-0.5 ${
-                        wl
-                          ? 'bg-amber-500/15 border-amber-400/60'
-                          : 'bg-slate-900/90 border-slate-800/90'
+                        wl ? 'bg-amber-500/15 border-amber-400/60' : ''
                       }`}
+                      style={
+                        wl
+                          ? { borderLeftWidth: '3px', borderLeftColor: '#f59e0b' }
+                          : {
+                              backgroundColor: hexToRgbaSafe(chVis.color, 0.08),
+                              borderColor: hexToRgbaSafe(chVis.color, 0.28),
+                              borderLeftWidth: '3px',
+                              borderLeftColor: chVis.color,
+                            }
+                      }
                     >
                       <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 uppercase font-bold text-[9px] shrink-0">
-                            {msg.channel}
+                          <span
+                            className="px-1.5 py-0.5 rounded uppercase font-extrabold text-[9px] shrink-0"
+                            style={{
+                              backgroundColor: hexToRgbaSafe(chVis.color, 0.2),
+                              color: chVis.color,
+                              border: `1px solid ${hexToRgbaSafe(chVis.color, 0.45)}`,
+                            }}
+                          >
+                            {chVis.label}
                           </span>
                           {wl && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 font-extrabold text-[9px] shrink-0">
                               👁 {wl}
                             </span>
                           )}
-                          <span className="font-bold text-sky-300 truncate">{msg.senderName}</span>
+                          <span
+                            className="font-bold truncate"
+                            style={{ color: chVis.color }}
+                          >
+                            {msg.senderName}
+                          </span>
                         </div>
                         <span className="font-mono shrink-0">
                           {formatMoscowChatMessageTime(msg.timestamp)}
@@ -2553,7 +2736,12 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                     </div>
                     {Array.isArray(d.allNicknames) && d.allNicknames.length > 1 && (
                       <div className="text-[11px] text-slate-400 truncate">
-                        Ники: {d.allNicknames.slice(0, 4).join(', ')}
+                        Ники:{' '}
+                        {d.allNicknames
+                          .slice(0, 4)
+                          .map((n: any) => (typeof n === 'string' ? n : n?.name || ''))
+                          .filter(Boolean)
+                          .join(', ')}
                       </div>
                     )}
                   </button>

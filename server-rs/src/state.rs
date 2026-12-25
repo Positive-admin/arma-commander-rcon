@@ -253,10 +253,26 @@ pub struct ServerStatusAlertState {
     pub last_up_alert_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HaLeaderStatus {
+    pub is_leader: bool,
+    pub role: String, // "ACTIVE_LEADER" | "HOT_STANDBY"
+    pub self_instance_id: String,
+    pub self_host: String,
+    pub active_leader_id: String,
+    pub active_leader_host: String,
+    pub lease_ttl_sec: u64,
+    pub last_checked_at: String,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub listening_port: u16,
+    pub instance_id: Arc<String>,
+    pub host_label: Arc<String>,
+    pub ha_leader_status: Arc<RwLock<HaLeaderStatus>>,
     pub data_dir: PathBuf,
     pub updates_dir: PathBuf,
     pub session_secret: Arc<String>,
@@ -356,6 +372,10 @@ impl AppState {
         if let Ok(json) = serde_json::to_string_pretty(cfg) {
             let _ = std::fs::write(path, json);
         }
+    }
+
+    pub async fn is_ha_leader(&self) -> bool {
+        self.ha_leader_status.read().await.is_leader
     }
 
     pub fn load_or_create_session_secret(data_dir: &PathBuf) -> String {

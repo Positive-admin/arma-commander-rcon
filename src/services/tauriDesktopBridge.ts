@@ -253,14 +253,37 @@ export function installTauriDesktopBridge(): void {
       }),
     installUpdate: () => invoke('arma_install_update'),
 
-    onUpdateEvent: (channel: string, callback: (...args: any[]) => void) => {
-      if (!VALID_UPDATE_CHANNELS.has(channel) || typeof callback !== 'function') {
-        return;
-      }
-      void listen(channel, (event) => {
-        callback(event.payload);
-      });
-    },
+    onUpdateEvent: (() => {
+      const activeUnlisteners = new Map<string, () => void>();
+      return (channel: string, callback: (...args: any[]) => void) => {
+        if (!VALID_UPDATE_CHANNELS.has(channel) || typeof callback !== 'function') {
+          return () => {};
+        }
+        const prevUnlisten = activeUnlisteners.get(channel);
+        if (prevUnlisten) {
+          try { prevUnlisten(); } catch {}
+          activeUnlisteners.delete(channel);
+        }
+        let cancelled = false;
+        void listen(channel, (event) => {
+          if (!cancelled) callback(event.payload);
+        }).then((unlisten) => {
+          if (cancelled) {
+            try { unlisten(); } catch {}
+          } else {
+            activeUnlisteners.set(channel, unlisten);
+          }
+        });
+        return () => {
+          cancelled = true;
+          const fn = activeUnlisteners.get(channel);
+          if (fn) {
+            try { fn(); } catch {}
+            activeUnlisteners.delete(channel);
+          }
+        };
+      };
+    })(),
 
     openExternalUrl: (url: string) =>
       invoke('arma_open_external_url', { url: String(url || 'https://github.com/') }),

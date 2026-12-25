@@ -434,7 +434,7 @@ import {
 import * as ReactWindow from 'react-window';
 import packageJsonMeta from '../package.json';
 
-export const FALLBACK_COMPILED_VERSION = '1.0.1';
+export const FALLBACK_COMPILED_VERSION = '1.0.2';
 export const FACTUAL_BUILTIN_APP_VERSION = (
   (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ||
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_VERSION) ||
@@ -1938,9 +1938,41 @@ export default function App() {
 
   useEffect(() => {
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       setNowTimeTick(Date.now());
-    }, 10000);
+    }, 30000);
     return () => clearInterval(timer);
+  }, []);
+
+  // 24/7 WebView2 memory hygiene: trims working set & transient caches when hidden in tray or every 15 min
+  useEffect(() => {
+    const runMemoryHygiene = () => {
+      try {
+        chatLruCacheRef.current?.clear();
+      } catch {}
+      try {
+        if (!chatWindowHasMoreNewerRef.current && historyWindowRawMessagesRef.current.length > 300) {
+          setHistoryWindowRawMessages(prev => (prev.length > 300 ? prev.slice(0, 300) : prev));
+        }
+      } catch {}
+      try {
+        const electronApi = typeof window !== 'undefined' ? (window as any)?.electronAPI : null;
+        if (electronApi && typeof electronApi.trimMemory === 'function') {
+          void electronApi.trimMemory();
+        }
+      } catch {}
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') {
+        runMemoryHygiene();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    const hygieneTimer = setInterval(runMemoryHygiene, 15 * 60 * 1000);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisChange);
+      clearInterval(hygieneTimer);
+    };
   }, []);
 
   const [saveServerAddress, setSaveServerAddress] = useState<boolean>(() =>
@@ -2650,6 +2682,13 @@ export default function App() {
         if (!knownCommentIdsRef.current.has(c.id)) {
           knownCommentIdsRef.current.add(c.id);
           newlySeenComments.push(c);
+        }
+      }
+      if (knownCommentIdsRef.current.size > 600) {
+        let drop = knownCommentIdsRef.current.size - 500;
+        for (const oldId of knownCommentIdsRef.current) {
+          knownCommentIdsRef.current.delete(oldId);
+          if (--drop <= 0) break;
         }
       }
 
@@ -3540,7 +3579,8 @@ export default function App() {
 
       if (localList.length > 0 || (hasAuthoritativeLocal && hasCustomList)) {
         localList.forEach((lp, idx) => {
-          const gKey = (lp.guid || '').trim().toLowerCase();
+          const rawGKey = (lp.guid || '').trim().toLowerCase();
+          const gKey = rawGKey === '-' ? '' : rawGKey;
           const nKey = (lp.name || '').trim().toLowerCase();
           if ((gKey && seenGuids.has(gKey)) || (nKey && seenNames.has(nKey))) return;
           if (gKey) seenGuids.add(gKey);
@@ -3572,6 +3612,8 @@ export default function App() {
           );
           merged.push({
             ...lp,
+            id: `${srv.id}:${gKey && gKey !== '-' ? gKey : `name-${nKey || idx}`}`,
+            guid: lp.guid === '-' ? '' : lp.guid || '',
             slotId: typeof lp.slotId === 'number' ? lp.slotId : idx,
             ipAddress: cleanLpIp || cleanDosIp || Array.from(combinedIpSet)[0] || '',
             country: lp.country || matchedDossier?.country || 'RU',
@@ -4651,10 +4693,11 @@ export default function App() {
     pollSingleServerSafe(currentServer, 'server_switch', shouldBypass);
   }, [currentUser?.id, selectedServerId]);
 
-  // Индивидуальный периодический таймер автообновления для каждого сервера + обновление индикатора обратного отсчёта
+  // Индивидуальный периодический таймер автообновления для каждого сервера (пропускает работу в свёрнутом в трей окне)
   useEffect(() => {
     if (!currentUser?.id) return;
     const tickTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
       const activeServersList = serversRef.current;
       if (!activeServersList || activeServersList.length === 0) return;
@@ -4674,7 +4717,7 @@ export default function App() {
           pollSingleServerSafe(srv, 'timer');
         }
       });
-    }, 1000);
+    }, 5000);
 
     return () => clearInterval(tickTimer);
   }, [currentUser?.id]);
@@ -4762,35 +4805,52 @@ export default function App() {
         const matchedSrv = findStrictTargetServerForEvent(serversRef.current, srvId, srvName);
         if (matchedSrv && Array.isArray(event.data.players)) {
           const targetId = matchedSrv.id;
-          const mappedPlayers: Player[] = event.data.players.map((rp: any, idx: number) => ({
-            id: rp.guid || `rcon-${targetId}-${rp.slotId ?? idx}-${rp.name}`,
-            slotId: typeof rp.slotId === 'number' ? rp.slotId : idx,
-            name: rp.name || 'Unknown',
-            guid: rp.guid || '',
-            steamId: rp.steamId || '',
-            ipAddress: rp.ipAddress || rp.ip || '0.0.0.0',
-            ping: Number(rp.ping) || 40,
-            connectionState: rp.connectionState || (rp.inLobby || rp.status === 'Lobby' ? 'lobby' : 'in_game'),
-            score: 0,
-            deaths: 0,
-            isAlive: true,
-            side: 'BLUFOR',
-            allNicknames: [rp.name || 'Unknown'],
-            allIps: [rp.ipAddress || rp.ip || '0.0.0.0'],
-          }));
+          const mappedPlayers: Player[] = event.data.players.map((rp: any, idx: number) => {
+            const rawG = String(rp.guid || '').trim();
+            const cleanG = rawG === '-' ? '' : rawG;
+            const pName = String(rp.name || 'Unknown').trim();
+            return {
+              id: cleanG
+                ? `${targetId}:${cleanG.toLowerCase()}`
+                : `rcon-${targetId}-${rp.slotId ?? idx}-${pName.toLowerCase()}-${idx}`,
+              slotId: typeof rp.slotId === 'number' ? rp.slotId : idx,
+              name: pName,
+              guid: cleanG,
+              steamId: rp.steamId || '',
+              ipAddress: rp.ipAddress || rp.ip || '0.0.0.0',
+              ping: Number(rp.ping) || 0,
+              connectionState: rp.connectionState || (rp.inLobby || rp.status === 'Lobby' ? 'lobby' : 'in_game'),
+              score: 0,
+              deaths: 0,
+              isAlive: !(rp.inLobby || rp.status === 'Lobby' || rp.connectionState === 'lobby'),
+              side: 'BLUFOR',
+              allNicknames: [pName],
+              allIps: [rp.ipAddress || rp.ip || '0.0.0.0'],
+            };
+          });
           authoritativeServerPolledMapRef.current = { ...authoritativeServerPolledMapRef.current, [targetId]: true };
           setAuthoritativeServerPolledMap(prev => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
-          setCustomServerPlayers(prev => ({
-            ...prev,
-            [targetId]: mappedPlayers,
-          }));
-          setServers(prev =>
-            prev.map(s =>
+          const nextSig = mappedPlayers.map(p => `${p.id}:${p.slotId}:${p.name}:${p.ping}:${p.connectionState}`).join('|');
+          setCustomServerPlayers(prev => {
+            const oldList = prev[targetId];
+            if (oldList && oldList.length === mappedPlayers.length) {
+              const oldSig = oldList.map(p => `${p.id}:${p.slotId}:${p.name}:${p.ping}:${p.connectionState}`).join('|');
+              if (oldSig === nextSig) return prev;
+            }
+            return {
+              ...prev,
+              [targetId]: mappedPlayers,
+            };
+          });
+          setServers(prev => {
+            const cur = prev.find(s => s.id === targetId);
+            if (cur && cur.isOnline && cur.playersOnline === mappedPlayers.length) return prev;
+            return prev.map(s =>
               s.id === targetId
                 ? { ...s, isOnline: true, playersOnline: mappedPlayers.length }
                 : s
-            )
-          );
+            );
+          });
         }
       } else if (event.type === 'player:connect' || event.type === 'player:disconnect') {
         injectRealtimePlayerEvent(event);
@@ -5180,22 +5240,29 @@ export default function App() {
               if (playersUpdatedTs > prevPlayersTs) {
                 lastSeenPlayersUpdatedAtByServerRef.current[srv.id] = playersUpdatedTs;
                 const targetId = srv.id;
-                const mappedPlayers: Player[] = sessionMatch.players.map((rp: any, idx: number) => ({
-                  id: rp.guid || `rcon-${targetId}-${rp.slotId ?? idx}-${rp.name}`,
-                  slotId: typeof rp.slotId === 'number' ? rp.slotId : idx,
-                  name: rp.name || 'Unknown',
-                  guid: rp.guid || '',
-                  steamId: rp.steamId || '',
-                  ipAddress: rp.ipAddress || rp.ip || '0.0.0.0',
-                  ping: Number(rp.ping) || 40,
-                  connectionState: rp.connectionState || (rp.inLobby || rp.status === 'Lobby' ? 'lobby' : 'in_game'),
-                  score: 0,
-                  deaths: 0,
-                  isAlive: true,
-                  side: 'BLUFOR',
-                  allNicknames: [rp.name || 'Unknown'],
-                  allIps: [rp.ipAddress || rp.ip || '0.0.0.0'],
-                }));
+                const mappedPlayers: Player[] = sessionMatch.players.map((rp: any, idx: number) => {
+                  const rawG = String(rp.guid || '').trim();
+                  const cleanG = rawG === '-' ? '' : rawG;
+                  const pName = String(rp.name || 'Unknown').trim();
+                  return {
+                    id: cleanG
+                      ? `${targetId}:${cleanG.toLowerCase()}`
+                      : `rcon-${targetId}-${rp.slotId ?? idx}-${pName.toLowerCase()}-${idx}`,
+                    slotId: typeof rp.slotId === 'number' ? rp.slotId : idx,
+                    name: pName,
+                    guid: cleanG,
+                    steamId: rp.steamId || '',
+                    ipAddress: rp.ipAddress || rp.ip || '0.0.0.0',
+                    ping: Number(rp.ping) || 0,
+                    connectionState: rp.connectionState || (rp.inLobby || rp.status === 'Lobby' ? 'lobby' : 'in_game'),
+                    score: 0,
+                    deaths: 0,
+                    isAlive: !(rp.inLobby || rp.status === 'Lobby' || rp.connectionState === 'lobby'),
+                    side: 'BLUFOR',
+                    allNicknames: [pName],
+                    allIps: [rp.ipAddress || rp.ip || '0.0.0.0'],
+                  };
+                });
                 authoritativeServerPolledMapRef.current = { ...authoritativeServerPolledMapRef.current, [targetId]: true };
                 setAuthoritativeServerPolledMap(prev => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
                 setCustomServerPlayers(prev => ({
@@ -9772,7 +9839,7 @@ export default function App() {
 
   // --- Chat Date Range Filter & Sliding-Window DB Pagination (LRU-Bounded) ---
   const CHAT_BATCH_SIZE = 200;
-  const CHAT_RAM_WINDOW_LIMIT = 2500;
+  const CHAT_RAM_WINDOW_LIMIT = 800;
   const CHAT_BG_WARM_TARGET = 200;
   const [chatDatePreset, setChatDatePreset] = useState<'all' | 'today' | 'yesterday' | '3days' | '7days' | 'custom'>('all');
   const [chatStartDate, setChatStartDate] = useState<string>('');
@@ -12917,6 +12984,7 @@ export default function App() {
     if (chatDatePreset !== 'all' && chatDatePreset !== 'today') return;
 
     const timer = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       if (isWindowFetchInFlightRef.current) return;
       const reqSeq = chatWindowRequestSeqRef.current;
       try {
@@ -12946,7 +13014,7 @@ export default function App() {
       } catch {
         // silent background sync
       }
-    }, 8000);
+    }, 15000);
     return () => clearInterval(timer);
   }, [
     currentUser?.id,
@@ -16771,24 +16839,52 @@ export default function App() {
             });
           }}
           onOpenDossierByGuid={(d) => {
+            const safeNicknames = (Array.isArray(d.allNicknames) ? d.allNicknames : [])
+              .map((item: any) => (typeof item === 'string' ? item : item?.name || ''))
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (d.currentNickname && !safeNicknames.includes(d.currentNickname)) {
+              safeNicknames.unshift(d.currentNickname);
+            }
+            const safeIps = (Array.isArray(d.allIps) ? d.allIps : [])
+              .map((item: any) => (typeof item === 'string' ? item : item?.ip || ''))
+              .map((s) => s.trim())
+              .filter((s) => Boolean(s) && s !== '0.0.0.0');
+            if (d.lastIp && d.lastIp !== '0.0.0.0' && !safeIps.includes(d.lastIp)) {
+              safeIps.unshift(d.lastIp);
+            }
+            const resolvedSrv =
+              (d.serverId && servers.find((s) => s.id === d.serverId)) || currentServer;
             setSelectedPlayerPopup({
-              id: d.playerGuid || d.id,
-              slotId: d.slotId || 0,
-              name: d.currentNickname,
-              guid: d.playerGuid,
-              steamId: d.steamId || '',
-              ipAddress: d.lastIp || '',
-              ping: d.ping || 0,
-              side: d.side || 'BLUFOR',
-              kills: d.kills || 0,
-              deaths: d.deaths || 0,
-              score: d.score || 0,
+              id: d.playerGuid || d.id || `offline-${Date.now()}`,
+              slotId:
+                d.isOnlineNow && typeof d.slotId === 'number' && d.slotId >= 0
+                  ? d.slotId
+                  : -1,
+              name: d.currentNickname || 'Неизвестный игрок',
+              guid: String(d.playerGuid || ''),
+              steamId: String(d.steamId || ''),
+              ipAddress: d.lastIp || safeIps[0] || '0.0.0.0',
+              country: d.country || 'RU',
+              ping: Number(d.ping) || 0,
+              side: (d.side as any) || 'BLUFOR',
+              kills: Number(d.kills) || 0,
+              deaths: Number(d.deaths) || 0,
+              score: Number(d.score) || 0,
+              totalPlayMinutes: Number(d.totalPlayMinutes) || 1,
               joinedAt: d.lastSeen || '',
-              isAlive: false,
-              allNicknames: Array.isArray(d.allNicknames) ? d.allNicknames : [d.currentNickname],
-              allIps: Array.isArray(d.allIps) ? d.allIps : d.lastIp ? [d.lastIp] : [],
-              serverId: d.serverId || currentServer?.id || '',
-            } as Player);
+              isAlive: Boolean(d.isOnlineNow),
+              connectionState: d.isOnlineNow ? d.connectionState || 'in_game' : 'lobby',
+              allNicknames: safeNicknames.length > 0 ? safeNicknames : [d.currentNickname || 'Игрок'],
+              allIps: safeIps,
+              totalBans: Number(d.totalBans) || 0,
+              banHistory: Array.isArray(d.banHistory) ? d.banHistory : [],
+              serverId: resolvedSrv?.id || d.serverId || '',
+              serverName: resolvedSrv?.name || d.serverName || '',
+              _sourceDossier: d,
+            } as any);
+            setPlayerCardNoteText('');
+            setPlayerCardQuickPmText('');
           }}
           onOpenChatVisibilityFilter={() => setShowChatVisibilityFilterModal(true)}
           onOpenUpdateModal={() => handleManualCheckForUpdates()}
@@ -18713,8 +18809,11 @@ export default function App() {
                 ? 'max-h-[460px]'
                 : 'max-h-none';
 
-              const renderCompactPlayersTable = (playersSubset: Player[]) => (
-                <table className="w-full text-left text-[11px] border-collapse">
+              const renderCompactPlayersTable = (playersSubset: Player[], colKey = 'single') => (
+                <table
+                  key={`players-tbl-${currentServer?.id || 'none'}-${colKey}`}
+                  className="w-full text-left text-[11px] border-collapse"
+                >
                   <thead className="bg-slate-950/95 text-slate-400 uppercase tracking-wider text-[10px] border-b border-slate-800 sticky top-0 z-10">
                     <tr>
                       <th
@@ -18785,7 +18884,7 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/50 font-mono">
-                    {playersSubset.map(player => {
+                    {playersSubset.map((player, rowIdx) => {
                       const playerNotes = getPlayerCommentsList(player);
                       const latestNote = playerNotes[0] || null;
                       const pDos = playerDossiers.find(
@@ -18834,7 +18933,7 @@ export default function App() {
 
                       return (
                         <tr
-                          key={player.id}
+                          key={`${currentServer?.id || 'srv'}-${player.id || player.guid || player.name}-${rowIdx}`}
                           onContextMenu={e => {
                             e.preventDefault();
                             setPlayerContextMenu({
@@ -19742,8 +19841,8 @@ export default function App() {
                           }
                           className={`grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-slate-800 overflow-y-auto ${maxTableHeightClass}`}
                         >
-                          <div className="overflow-x-auto">{renderCompactPlayersTable(leftColumnPlayers)}</div>
-                          <div className="overflow-x-auto">{renderCompactPlayersTable(rightColumnPlayers)}</div>
+                          <div className="overflow-x-auto">{renderCompactPlayersTable(leftColumnPlayers, 'left')}</div>
+                          <div className="overflow-x-auto">{renderCompactPlayersTable(rightColumnPlayers, 'right')}</div>
                         </div>
                       ) : (
                         <div
@@ -23391,7 +23490,7 @@ export default function App() {
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-300 mt-1 leading-relaxed max-w-3xl">
-                    Все расписания выполняются автономно непосредственно на едином сервере приложения (Node.js + MariaDB транзакционная блокировка), даже если все клиентские панели закрыты. Дублирование отправки между администраторами полностью исключено.
+                    Все расписания выполняются автономно непосредственно на активном Управляющем Сервере (Rust + MySQL HA Active/Standby с атомарной блокировкой слотов), даже если все клиентские панели закрыты. При запуске нескольких серверов активен ровно 1 лидер RCON-бота, а резервный автоматически перехватывает управление при отказе.
                   </p>
                 </div>
               </div>
@@ -23400,7 +23499,13 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/40 text-emerald-300 font-bold">
                     <span className={`w-1.5 h-1.5 rounded-full mr-0.5 ${networkDartSettings.enableAutomatedTasks ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`}></span>
-                    <span>Сервер: {networkDartSettings.enableAutomatedTasks ? 'Работает' : 'Пауза'}</span>
+                    <span>
+                      {(serverHealth as any)?.haLeader?.role === 'HOT_STANDBY'
+                        ? `Резерв (Лидер: ${(serverHealth as any)?.haLeader?.activeLeaderHost || 'другой узел'})`
+                        : (serverHealth as any)?.haLeader?.activeLeaderHost
+                        ? `Лидер: ${(serverHealth as any).haLeader.activeLeaderHost}`
+                        : `Сервер: ${networkDartSettings.enableAutomatedTasks ? 'Работает' : 'Пауза'}`}
+                    </span>
                   </span>
                   <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-sky-300">
                     <Clock className="w-3 h-3 text-sky-400" />
@@ -28870,27 +28975,32 @@ function createWindow() {
       {/* MODAL 0: FULL INTERACTIVE PLAYER CARD (ОТКРЫВАЕТСЯ ПРИ КЛИКЕ НА ИГРОКА В РАЗДЕЛЕ ИГРОКИ И ЧАТ) */}
       {selectedPlayerPopup && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
           onClick={() => setSelectedPlayerPopup(null)}
         >
           <div
             onClick={e => e.stopPropagation()}
             style={{
-              width: clientPanelSizes.playerCardWidth ? `${clientPanelSizes.playerCardWidth}px` : undefined,
-              maxWidth: clientPanelSizes.playerCardWidth ? '98vw' : undefined,
-              height: clientPanelSizes.playerCardHeight ? `${clientPanelSizes.playerCardHeight}px` : undefined,
-              maxHeight: clientPanelSizes.playerCardHeight ? '96vh' : undefined,
+              width: !isMobileViewport && clientPanelSizes.playerCardWidth ? `${clientPanelSizes.playerCardWidth}px` : undefined,
+              maxWidth: !isMobileViewport && clientPanelSizes.playerCardWidth ? '98vw' : undefined,
+              height: !isMobileViewport && clientPanelSizes.playerCardHeight ? `${clientPanelSizes.playerCardHeight}px` : undefined,
+              maxHeight: !isMobileViewport && clientPanelSizes.playerCardHeight ? '96vh' : undefined,
             }}
             className={`bg-slate-900 border-2 border-amber-500/50 rounded-3xl ${
-              clientPanelSizes.playerCardWidth ? '' : 'max-w-4xl w-full'
+              !isMobileViewport && clientPanelSizes.playerCardWidth ? '' : 'max-w-4xl w-full'
             } ${
-              clientPanelSizes.playerCardHeight ? '' : 'max-h-[92vh]'
+              !isMobileViewport && clientPanelSizes.playerCardHeight ? '' : 'max-h-[92vh]'
             } flex flex-col shadow-2xl overflow-hidden animate-scale-up relative`}
           >
             {(() => {
-              const pDossier = playerDossiers.find(
-                d => d.playerGuid.toLowerCase() === selectedPlayerPopup.guid.toLowerCase()
-              );
+              const popupGuidLower = String(selectedPlayerPopup.guid || '').toLowerCase();
+              const pDossier =
+                (popupGuidLower
+                  ? playerDossiers.find(
+                      d => String(d.playerGuid || '').toLowerCase() === popupGuidLower
+                    )
+                  : undefined) ||
+                ((selectedPlayerPopup as any)._sourceDossier as PlayerDossier | undefined);
               const playerNotes = getPlayerCommentsList(selectedPlayerPopup);
               const canonicalCardServers = resolveCanonicalPlayerServers(selectedPlayerPopup, pDossier);
               const cardServerName =
@@ -28899,24 +29009,41 @@ function createWindow() {
                 currentServer?.name ||
                 'Активный';
 
-              // Merge all nicknames with timestamps (if pDossier was directly edited by Master Admin, prefer pDossier's authoritative list)
+              // Merge all nicknames with timestamps (defensively handles both string[] and {name, lastUsed}[])
               const nicknameMap = new Map<string, string | null>();
+              const extractNickStr = (raw: any): { nm: string; lu: string | null } => {
+                if (typeof raw === 'string') return { nm: raw.trim(), lu: null };
+                if (raw && typeof raw === 'object') {
+                  return { nm: String(raw.name || '').trim(), lu: raw.lastUsed ? String(raw.lastUsed) : null };
+                }
+                return { nm: '', lu: null };
+              };
+              const extractIpStr = (raw: any): { ipVal: string; lu: string | null } => {
+                if (typeof raw === 'string') return { ipVal: raw.trim(), lu: null };
+                if (raw && typeof raw === 'object') {
+                  return { ipVal: String(raw.ip || '').trim(), lu: raw.lastUsed ? String(raw.lastUsed) : null };
+                }
+                return { ipVal: '', lu: null };
+              };
               if (pDossier && (pDossier as any).forceDirectOverwrite) {
                 (pDossier.allNicknames || []).forEach(item => {
-                  const nm = typeof item === 'string' ? item : item?.name;
-                  const lu = typeof item === 'object' ? item?.lastUsed || null : null;
+                  const { nm, lu } = extractNickStr(item);
                   if (nm) nicknameMap.set(nm, lu);
                 });
                 if (nicknameMap.size === 0 && pDossier.currentNickname) {
                   nicknameMap.set(pDossier.currentNickname, pDossier.lastSeen || null);
                 }
               } else {
-                nicknameMap.set(selectedPlayerPopup.name, new Date().toISOString());
+                if (selectedPlayerPopup.name) {
+                  nicknameMap.set(selectedPlayerPopup.name, new Date().toISOString());
+                }
                 (selectedPlayerPopup.allNicknames || []).forEach(n => {
-                  if (n && !nicknameMap.has(n)) nicknameMap.set(n, null);
+                  const { nm, lu } = extractNickStr(n);
+                  if (nm && !nicknameMap.has(nm)) nicknameMap.set(nm, lu);
                 });
                 (pDossier?.allNicknames || []).forEach(item => {
-                  if (item.name) nicknameMap.set(item.name, item.lastUsed || null);
+                  const { nm, lu } = extractNickStr(item);
+                  if (nm) nicknameMap.set(nm, lu);
                 });
               }
               const allKnownNicknames = Array.from(nicknameMap.entries());
@@ -28935,8 +29062,7 @@ function createWindow() {
               );
               if (pDossier && (pDossier as any).forceDirectOverwrite) {
                 (pDossier.allIps || []).forEach(item => {
-                  const ipVal = typeof item === 'string' ? item : item?.ip;
-                  const lu = typeof item === 'object' ? item?.lastUsed || null : null;
+                  const { ipVal, lu } = extractIpStr(item);
                   if (ipVal && ipVal !== '0.0.0.0') ipMap.set(ipVal, lu);
                 });
                 if (pDossier.lastIp && pDossier.lastIp !== '0.0.0.0' && !ipMap.has(pDossier.lastIp)) {
@@ -28947,10 +29073,12 @@ function createWindow() {
                   ipMap.set(cleanPopupIp, new Date().toISOString());
                 }
                 (selectedPlayerPopup.allIps || []).forEach(ip => {
-                  if (ip && ip !== '0.0.0.0' && !ipMap.has(ip)) ipMap.set(ip, null);
+                  const { ipVal, lu } = extractIpStr(ip);
+                  if (ipVal && ipVal !== '0.0.0.0' && !ipMap.has(ipVal)) ipMap.set(ipVal, lu);
                 });
                 (pDossier?.allIps || []).forEach(item => {
-                  if (item.ip && item.ip !== '0.0.0.0') ipMap.set(item.ip, item.lastUsed || null);
+                  const { ipVal, lu } = extractIpStr(item);
+                  if (ipVal && ipVal !== '0.0.0.0') ipMap.set(ipVal, lu);
                 });
               }
               const allKnownIps = Array.from(ipMap.entries());

@@ -4,7 +4,7 @@ use arma_moderation_core::{LivePlayerState, ModerationAction};
 use arma_rcon_core::{
     is_reforger_or_system_noise_message, is_reforger_server_descriptor, parse_incoming_chat_line,
     parse_players_output, query_a2s_info, query_a2s_players, split_battleye_say_command,
-    BattlEyeClient, LiveRconBroadcast, PersistentBattlEyeSession,
+    BattlEyeClient, LiveRconBroadcast, PersistentBattlEyeSession, BATTLEYE_RCON_MAX_PAYLOAD_BYTES,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -30,7 +30,7 @@ async fn dispatch_moderation_actions(
                 ..
             } => format!("ban {slot_id} {minutes} {reason}"),
         };
-        for chunk in split_battleye_say_command(&cmd, 120) {
+        for chunk in split_battleye_say_command(&cmd, BATTLEYE_RCON_MAX_PAYLOAD_BYTES) {
             let _ = session.execute(&chunk, 2000).await;
         }
     }
@@ -429,7 +429,7 @@ pub async fn execute_rcon_on_server(
         return Ok("Arma Reforger: say -1 пропущен".to_string());
     }
 
-    let chunks = split_battleye_say_command(trimmed, 120);
+    let chunks = split_battleye_say_command(trimmed, BATTLEYE_RCON_MAX_PAYLOAD_BYTES);
     if let Some(sess) = ensure_persistent_session(state, srv).await {
         let mut out = Vec::new();
         for ch in chunks {
@@ -533,14 +533,20 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                         in_lobby: p.in_lobby,
                         joined_at_ms: now_ms as u64,
                     });
+                    let clean_guid = if p.guid == "-" { "" } else { p.guid.as_str() };
+                    let unique_id = if !clean_guid.is_empty() {
+                        format!("{}:{}", srv.id, clean_guid)
+                    } else {
+                        format!("{}:slot-{}:{}", srv.id, p.slot_id, p.name)
+                    };
                     players_json.push(json!({
-                        "id": p.slot_id,
+                        "id": unique_id,
                         "slotId": p.slot_id,
                         "name": p.name,
                         "ip": p.ip.clone(),
                         "ipAddress": p.ip,
                         "ping": p.ping,
-                        "guid": p.guid,
+                        "guid": clean_guid,
                         "verified": p.verified,
                         "inLobby": p.in_lobby,
                         "status": if p.in_lobby { "Lobby" } else { "In Game" },
@@ -588,11 +594,20 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
 
     // Fallback to Steam A2S_PLAYER list if BattlEye RCON did not return players (Reforger or temporary RCON error)
     if players_json.is_empty() && !a2s_players.is_empty() && (!rcon_authenticated || is_reforger) {
-        for p in &a2s_players {
+        let mut seen_a2s_names = std::collections::HashSet::new();
+        for (idx, p) in a2s_players.iter().enumerate() {
+            let trimmed_name = p.name.trim();
+            if trimmed_name.is_empty() {
+                continue;
+            }
+            let name_key = trimmed_name.to_lowercase();
+            if !seen_a2s_names.insert(name_key) {
+                continue;
+            }
             players_json.push(json!({
-                "id": p.index,
-                "slotId": p.index,
-                "name": p.name,
+                "id": format!("a2s:{}:{}:{}", srv.id, idx, trimmed_name),
+                "slotId": if p.index > 0 { p.index as usize } else { idx + 1 },
+                "name": trimmed_name,
                 "ip": "",
                 "ipAddress": "",
                 "ping": 0,
@@ -825,6 +840,15 @@ pub fn spawn_background_poller(state: AppState) {
             let Some(pool) = pool_opt else {
                 continue;
             };
+            // HA Active/Standby guard: ONLY the single elected Active Leader holds 24/7 persistent RCON
+            // sessions, captures live chat into MySQL, runs automated BattlEye moderation, and sends webhooks.
+            // Hot Standby servers remain ready to take over automatically within seconds on leader failure.
+            if !state.is_ha_leader().await {
+                if !state.persistent_rcon.read().await.is_empty() {
+                    state.persistent_rcon.write().await.clear();
+                }
+                continue;
+            }
             match load_servers_from_sql(&pool).await {
                 Ok(servers) => {
                     for srv in servers {

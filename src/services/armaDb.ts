@@ -2011,6 +2011,76 @@ export const recentlyModifiedTasks = new Map<string, { task: ScheduledTask; time
 export const recentlyDeletedAdminIds = new Map<string, number>();
 export const recentlyModifiedAdmins = new Map<string, { admin: AdminAccount; timestamp: number }>();
 
+let lastMutationMapsPruneAtMs = 0;
+let lastRealtimeDossierNotifyAtMs = 0;
+
+/**
+ * Periodically prunes expired entries from all module-level mutation/anti-rollback Maps
+ * so 24/7 WebView2 sessions never accumulate stale dossier/ban/chat objects in JS heap.
+ */
+export function pruneStaleMutationMaps(force = false): void {
+  const now = Date.now();
+  if (!force && now - lastMutationMapsPruneAtMs < 60_000) return;
+  lastMutationMapsPruneAtMs = now;
+  const maxAgeMs = 120_000;
+
+  const pruneTsMap = (map: Map<string, number>, cap = 500) => {
+    for (const [k, ts] of map.entries()) {
+      if (now - ts > maxAgeMs) map.delete(k);
+    }
+    if (map.size > cap) {
+      let drop = map.size - cap;
+      for (const k of map.keys()) {
+        map.delete(k);
+        if (--drop <= 0) break;
+      }
+    }
+  };
+
+  const pruneObjMap = <T extends { timestamp: number }>(map: Map<string, T>, cap = 300) => {
+    for (const [k, val] of map.entries()) {
+      if (!val || now - val.timestamp > maxAgeMs) map.delete(k);
+    }
+    if (map.size > cap) {
+      let drop = map.size - cap;
+      for (const k of map.keys()) {
+        map.delete(k);
+        if (--drop <= 0) break;
+      }
+    }
+  };
+
+  pruneTsMap(recentlyDeletedCommentIds);
+  pruneObjMap(recentlyModifiedComments);
+  pruneTsMap(recentlyDeletedBanIds);
+  pruneObjMap(recentlyModifiedBans);
+  pruneTsMap(recentlyResetBanGuids);
+  pruneObjMap(recentlyModifiedDossiers, 250);
+  pruneTsMap(recentlyDeletedDossierGuids);
+  pruneTsMap(recentlyDeletedServerIds);
+  pruneObjMap(recentlyModifiedServers, 64);
+  pruneTsMap(recentlyDeletedChatIds);
+  pruneTsMap(recentlyDeletedTaskIds);
+  pruneObjMap(recentlyModifiedTasks, 128);
+  pruneTsMap(recentlyDeletedAdminIds);
+  pruneObjMap(recentlyModifiedAdmins, 128);
+
+  if (extraLoadedBansMap.size > 400) {
+    let drop = extraLoadedBansMap.size - 400;
+    for (const k of extraLoadedBansMap.keys()) {
+      extraLoadedBansMap.delete(k);
+      if (--drop <= 0) break;
+    }
+  }
+  if (extraLoadedCommentsMap.size > 400) {
+    let drop = extraLoadedCommentsMap.size - 400;
+    for (const k of extraLoadedCommentsMap.keys()) {
+      extraLoadedCommentsMap.delete(k);
+      if (--drop <= 0) break;
+    }
+  }
+}
+
 /**
  * Broadcasts an administrative mutation event to all connected admin clients via RCON bridge
  */
@@ -3859,7 +3929,7 @@ export async function detectServerConfigViaRcon(
     version: data.version || 'BattlEye RCON',
     battlEyeEnabled: true,
     players: Array.isArray(data.players)
-      ? data.players.map((p: any) => {
+      ? data.players.map((p: any, idx: number) => {
           const isLobby = Boolean(
             p?.inLobby ||
               p?.connectionState === 'lobby' ||
@@ -3871,8 +3941,18 @@ export async function detectServerConfigViaRcon(
               : isLobby
               ? 'lobby'
               : 'in_game';
+          const rawGuid = String(p?.guid || '').trim();
+          const cleanGuid = rawGuid === '-' ? '' : rawGuid;
+          const srvTag = String(server.id || p?.serverId || 'srv');
+          const safeName = String(p?.name || 'Unknown').trim();
+          const safeId = cleanGuid
+            ? `${srvTag}:${cleanGuid.toLowerCase()}`
+            : `${srvTag}:slot-${p?.slotId ?? idx}:${safeName.toLowerCase()}:${idx}`;
           return {
             ...p,
+            id: safeId,
+            guid: cleanGuid,
+            name: safeName,
             connectionState: connState,
             isAlive: typeof p?.isAlive === 'boolean' ? p.isAlive : !isLobby,
           };
@@ -10955,6 +11035,7 @@ export function injectRealtimePlayerEvent(event: any): void {
   if (!srvId) return;
 
   invalidateServerQueryCache(srvId);
+  pruneStaleMutationMaps();
   const nowIso = new Date().toISOString();
   const nowMs = Date.now();
   let dossiersChanged = false;
@@ -10979,20 +11060,30 @@ export function injectRealtimePlayerEvent(event: any): void {
       );
       if (existingIdx >= 0) {
         const existing = mariaStore.dossiers[existingIdx];
+        const nextNick = lp.name || existing.currentNickname;
+        const nextSlot = typeof lp.slotId === 'number' ? lp.slotId : existing.slotId;
+        const nextPing = lp.ping || existing.ping || 25;
+        const meaningfulChange =
+          !existing.isOnlineNow ||
+          existing.currentNickname !== nextNick ||
+          existing.serverId !== srvId ||
+          existing.slotId !== nextSlot;
         const updated: PlayerDossier = {
           ...existing,
-          currentNickname: lp.name || existing.currentNickname,
+          currentNickname: nextNick,
           isOnlineNow: true,
           connectionState: 'in_game',
           serverId: srvId,
           serverName: srvName || existing.serverName,
-          slotId: typeof lp.slotId === 'number' ? lp.slotId : existing.slotId,
-          ping: lp.ping || existing.ping || 25,
+          slotId: nextSlot,
+          ping: nextPing,
           lastSeen: nowIso,
         };
         mariaStore.dossiers[existingIdx] = updated;
-        recentlyModifiedDossiers.set(updated.playerGuid, { dossier: updated, timestamp: nowMs });
-        dossiersChanged = true;
+        if (meaningfulChange) {
+          recentlyModifiedDossiers.set(updated.playerGuid, { dossier: updated, timestamp: nowMs });
+          dossiersChanged = true;
+        }
       }
     }
 
@@ -11085,7 +11176,11 @@ export function injectRealtimePlayerEvent(event: any): void {
   }
 
   if (dossiersChanged) {
-    notifyDossierListeners();
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    if (!isHidden && nowMs - lastRealtimeDossierNotifyAtMs >= 4000) {
+      lastRealtimeDossierNotifyAtMs = nowMs;
+      notifyDossierListeners();
+    }
   }
   if (serversChanged) {
     notifyServerListeners();

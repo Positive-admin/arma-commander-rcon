@@ -568,6 +568,7 @@ pub fn run() {
                             if let Some(win) = app.get_webview_window("main") {
                                 let _ = win.hide();
                             }
+                            let _ = arma_trim_memory();
                         }
                         "open_logs" => {
                             open_data_folder(&st.data_dir);
@@ -648,13 +649,18 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Live tray status updater (every 5 seconds)
+            // Live tray status updater (every 5 seconds) + periodic working set trim (every 10 min)
             let tray_handle = tray.clone();
             tauri::async_runtime::spawn(async move {
                 let health_url = format!("http://127.0.0.1:{port_bg}/api/health");
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+                let mut ticks: u64 = 0;
                 loop {
                     ticker.tick().await;
+                    ticks = ticks.wrapping_add(1);
+                    if ticks % 120 == 0 {
+                        let _ = arma_trim_memory();
+                    }
                     let svc = winservice::query_windows_service_status();
                     let label = match client_bg.get(&health_url).send().await {
                         Ok(resp) if resp.status().is_success() => {
@@ -703,6 +709,7 @@ pub fn run() {
                 if hide_instead {
                     api.prevent_close();
                     let _ = window.hide();
+                    let _ = arma_trim_memory();
                 }
             }
         })

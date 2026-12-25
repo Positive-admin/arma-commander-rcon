@@ -236,6 +236,20 @@ pub async fn ensure_mariadb_schema(pool: &MySqlPool) -> Result<(), String> {
             `setting_value` LONGTEXT NOT NULL,
             `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `arma_scheduler_leader_lease` (
+            `lease_key` VARCHAR(64) NOT NULL PRIMARY KEY,
+            `leader_id` VARCHAR(128) NOT NULL,
+            `leader_host` VARCHAR(128) NOT NULL DEFAULT '',
+            `lease_until` DATETIME NOT NULL,
+            `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `scheduled_task_claims` (
+            `task_id` VARCHAR(64) NOT NULL,
+            `slot_key` VARCHAR(96) NOT NULL,
+            `claimed_by` VARCHAR(128) NOT NULL DEFAULT '',
+            `claimed_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (`task_id`, `slot_key`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
     ];
 
     for sql in stmts {

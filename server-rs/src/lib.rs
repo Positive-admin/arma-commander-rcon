@@ -63,6 +63,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
     let mysql_ok = state.db_pool.read().await.is_some();
     let cfg = state.sql_config.read().await.clone();
     let upnp = state.upnp_state.read().await.clone();
+    let ha_leader = state.ha_leader_status.read().await.clone();
     Json(json!({
         "ok": true,
         "mode": "server",
@@ -73,6 +74,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "uptimeSec": (Utc::now() - state.started_at).num_seconds(),
         "updateSourceType": cfg.update_source_type,
         "upnp": upnp,
+        "haLeader": ha_leader,
     }))
 }
 
@@ -81,6 +83,7 @@ async fn server_status_handler(State(state): State<AppState>) -> Json<Value> {
     let last_err = state.last_mysql_error.read().await.clone();
     let sessions_count = state.live_sessions.read().await.len();
     let persistent_count = state.persistent_rcon.read().await.len();
+    let ha_leader = state.ha_leader_status.read().await.clone();
     Json(json!({
         "ok": true,
         "mode": "server",
@@ -92,6 +95,7 @@ async fn server_status_handler(State(state): State<AppState>) -> Json<Value> {
         "activeSessions": sessions_count,
         "persistentRconSessions": persistent_count,
         "listeningPort": state.listening_port,
+        "haLeader": ha_leader,
     }))
 }
 
@@ -2441,9 +2445,34 @@ pub async fn run_server_with_shutdown(
         webhooks::WebhookConfig::default()
     };
 
+    let raw_host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| local_ip.clone());
+    let clean_host: String = raw_host
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .take(32)
+        .collect();
+    let host_label = format!("{}:{}", if clean_host.is_empty() { local_ip.as_str() } else { clean_host.as_str() }, port);
+    let instance_id = format!("srv-{}-{:04x}", if clean_host.is_empty() { "node" } else { clean_host.as_str() }, rand::random::<u16>());
+
+    let initial_ha_status = state::HaLeaderStatus {
+        is_leader: initial_pool.is_none(),
+        role: if initial_pool.is_none() { "ACTIVE_LEADER".into() } else { "HOT_STANDBY".into() },
+        self_instance_id: instance_id.clone(),
+        self_host: host_label.clone(),
+        active_leader_id: String::new(),
+        active_leader_host: String::new(),
+        lease_ttl_sec: scheduler::HA_LEASE_TTL_SEC,
+        last_checked_at: String::new(),
+    };
+
     let state = AppState {
         started_at: Utc::now(),
         listening_port: port,
+        instance_id: Arc::new(instance_id),
+        host_label: Arc::new(host_label),
+        ha_leader_status: Arc::new(RwLock::new(initial_ha_status)),
         data_dir,
         updates_dir,
         session_secret: Arc::new(session_secret),
@@ -2478,9 +2507,17 @@ pub async fn run_server_with_shutdown(
         sse_tx,
     };
 
+    // Immediate HA leader election on startup + background lease renewer (10s tick, 35s TTL)
+    if let Some(pool) = state.db_pool.read().await.clone() {
+        let _ = scheduler::try_acquire_or_renew_leader_lease(&pool, &state).await;
+    }
+    scheduler::spawn_ha_leader_elector(state.clone());
+
     // Start 24/7 persistent RCON/A2S/Moderation poller + server-side scheduled tasks runner
     rcon_manager::spawn_background_poller(state.clone());
     scheduler::spawn_scheduled_tasks_runner(state.clone());
+
+    let state_for_shutdown = state.clone();
 
     let app = Router::new()
         .route("/api/health", get(health_handler))
@@ -2631,6 +2668,11 @@ pub async fn run_server_with_shutdown(
         })
         .await
         .map_err(|e| format!("Server error: {e}"))?;
+
+    // Release HA leader lease immediately so any Hot Standby server takes over within seconds
+    if let Some(pool) = state_for_shutdown.db_pool.read().await.clone() {
+        scheduler::release_leader_lease(&pool, state_for_shutdown.instance_id.as_str()).await;
+    }
 
     append_server_log(&log_dir_final, "Server stopped gracefully");
     Ok(())
