@@ -2862,6 +2862,63 @@ pub async fn run_server_with_shutdown(
     }
     scheduler::spawn_ha_leader_elector(state.clone());
 
+    // Boot-resilient MySQL Auto-Reconnect Watchdog:
+    // After an unexpected PC reboot, this native Rust Windows Service often starts BEFORE MariaDB/MySQL
+    // or the network interface is ready. Automatically retries every 10s until DB is up, then hydrates
+    // admins, moderation profiles, webhooks, runtime config, and HA leader lease with zero human intervention.
+    {
+        let st_db = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if st_db.db_pool.read().await.is_some() {
+                    continue;
+                }
+                let cfg = st_db.sql_config.read().await.clone();
+                if cfg.to_mysql_url().is_none() {
+                    continue;
+                }
+                match connect_mysql_pool(&cfg).await {
+                    Ok(pool) => {
+                        let fresh_admins = load_admins_from_sql(&pool).await.unwrap_or_default();
+                        if !fresh_admins.is_empty() {
+                            *st_db.cached_admins.write().await = fresh_admins;
+                        }
+                        if let Some(mod_val) = load_kv_json(&pool, "battleye_moderation_config").await {
+                            let profs = extract_moderation_profiles_from_json(&mod_val);
+                            *st_db.moderation_config_json.write().await = mod_val;
+                            if !profs.is_empty() {
+                                *st_db.moderation_profiles.write().await = profs;
+                            }
+                        }
+                        if let Some(wh_val) = load_kv_json(&pool, webhooks::KV_KEY_WEBHOOKS).await {
+                            if let Ok(wh_cfg) = serde_json::from_value::<webhooks::WebhookConfig>(wh_val) {
+                                *st_db.webhook_config.write().await = wh_cfg;
+                            }
+                        }
+                        if let Some(rt_val) = load_kv_json(&pool, "server_runtime_config").await {
+                            let mut cur_rt = st_db.server_runtime_json.write().await;
+                            deep_merge_json(&mut cur_rt, &rt_val);
+                        }
+                        *st_db.db_pool.write().await = Some(pool.clone());
+                        *st_db.last_mysql_error.write().await = None;
+                        let _ = scheduler::try_acquire_or_renew_leader_lease(&pool, &st_db).await;
+                        info!("Auto-reconnected to MariaDB after boot/outage — full 24/7 services active");
+                        append_server_log(
+                            &st_db.data_dir,
+                            "Auto-reconnected to MariaDB after boot/outage — full 24/7 services active",
+                        );
+                    }
+                    Err(e) => {
+                        *st_db.last_mysql_error.write().await = Some(e);
+                    }
+                }
+            }
+        });
+    }
+
     // Start 24/7 persistent RCON/A2S/Moderation poller + server-side scheduled tasks runner
     rcon_manager::spawn_background_poller(state.clone());
     scheduler::spawn_scheduled_tasks_runner(state.clone());

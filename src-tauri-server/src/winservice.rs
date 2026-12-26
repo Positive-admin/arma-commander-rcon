@@ -14,17 +14,42 @@ pub struct WindowsServiceStatus {
     pub binary_path: String,
 }
 
+#[cfg(windows)]
+pub fn show_windows_message_box(title: &str, text: &str, is_error: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_TOPMOST,
+    };
+    let mut title_w: Vec<u16> = title.encode_utf16().collect();
+    title_w.push(0);
+    let mut text_w: Vec<u16> = text.encode_utf16().collect();
+    text_w.push(0);
+    let flags = MB_OK | MB_TOPMOST | if is_error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text_w.as_ptr(), title_w.as_ptr(), flags);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_windows_message_box(_title: &str, _text: &str, _is_error: bool) {}
+
 pub fn resolve_service_binary_path() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let candidates = [
-        exe_dir.join("arma-commander-server.exe"),
-        exe_dir.join("arma-commander-server-x86_64-pc-windows-msvc.exe"),
-        exe_dir.join("binaries").join("arma-commander-server.exe"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let candidates = [
+                exe_dir.join("arma-commander-server.exe"),
+                exe_dir.join("arma-commander-server-x86_64-pc-windows-msvc.exe"),
+                exe_dir.join("binaries").join("arma-commander-server.exe"),
+            ];
+            for c in candidates {
+                if c.exists() {
+                    return Some(c);
+                }
+            }
         }
+    }
+    let fallback = PathBuf::from("C:\\ProgramData\\ArmaCommanderServer\\arma-commander-server.exe");
+    if fallback.exists() {
+        return Some(fallback);
     }
     None
 }
@@ -46,7 +71,7 @@ pub fn query_windows_service_status() -> WindowsServiceStatus {
     match out {
         Ok(res) if res.status.success() => {
             let text = String::from_utf8_lossy(&res.stdout).to_ascii_uppercase();
-            let running = text.contains("RUNNING");
+            let running = text.contains("RUNNING") || text.contains("START_PENDING");
             WindowsServiceStatus {
                 installed: true,
                 running,
@@ -73,90 +98,156 @@ pub fn query_windows_service_status() -> WindowsServiceStatus {
     }
 }
 
-/// Installs & starts `ArmaCommander2Server` as a native Windows Service (Start=Auto, runs BEFORE user login)
-/// via an elevated UAC PowerShell command.
+/// Installs & starts `ArmaCommanderServer` as a native Windows Service (Start=Automatic, runs BEFORE user login).
+/// Copies `arma-commander-server.exe` into `data_dir` (e.g. `C:\ProgramData\ArmaCommanderServer\`) so LocalSystem
+/// always has access with zero space/profile issues, and uses native `New-Service` (Win32 CreateServiceW API)
+/// instead of fragile `sc.exe` command-line quoting in PowerShell 5.1.
 #[cfg(windows)]
-pub fn install_windows_service_elevated(port: u16, data_dir: &Path) -> Result<(), String> {
-    let bin = resolve_service_binary_path()
-        .ok_or_else(|| "Не найден файл arma-commander-server.exe рядом с программой".to_string())?;
-    let bin_str = bin.to_string_lossy().replace('\'', "''");
-    let data_str = data_dir.to_string_lossy().replace('\'', "''");
+pub fn install_windows_service_elevated(port: u16, data_dir: &Path) -> Result<WindowsServiceStatus, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let src_bin = resolve_service_binary_path().ok_or_else(|| {
+        "Не найден файл arma-commander-server.exe рядом с программой Arma Commander Server.".to_string()
+    })?;
+
+    let _ = std::fs::create_dir_all(data_dir);
+    let svc_bin = data_dir.join("arma-commander-server.exe");
+    let log_path = data_dir.join("service-install.log");
+
+    let src_bin_ps = src_bin.to_string_lossy().replace('\'', "''");
+    let svc_bin_ps = svc_bin.to_string_lossy().replace('\'', "''");
+    let data_ps = data_dir.to_string_lossy().replace('\'', "''");
+    let log_ps = log_path.to_string_lossy().replace('\'', "''");
 
     let script = format!(
-        r#"
-$ErrorActionPreference = 'SilentlyContinue'
-sc.exe stop "{svc}" | Out-Null
-Start-Sleep -Seconds 1
-sc.exe delete "{svc}" | Out-Null
-Start-Sleep -Seconds 1
-$binPath = '"{bin}" --service --port {port} --data-dir "{data}"'
-sc.exe create "{svc}" binPath= $binPath start= auto DisplayName= "{disp}" | Out-Null
-sc.exe description "{svc}" "Arma Commander 2.0 Native Rust 24/7 RCON & MariaDB Control Server" | Out-Null
-sc.exe failure "{svc}" reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
-sc.exe start "{svc}" | Out-Null
-"#,
+        "\u{FEFF}$ErrorActionPreference = 'Stop'
+$log = '{log}'
+function Log($m) {{
+  Add-Content -LiteralPath $log -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] ' + $m) -Encoding UTF8
+}}
+try {{
+  New-Item -ItemType Directory -Force -Path '{data}' | Out-Null
+  Set-Content -LiteralPath $log -Value '' -Encoding UTF8
+  Log 'Начало установки службы {svc}...'
+
+  $existing = Get-Service -Name '{svc}' -ErrorAction SilentlyContinue
+  if ($existing) {{
+    Log 'Найдена существующая служба — останавливаем и удаляем...'
+    try {{ Stop-Service -Name '{svc}' -Force -ErrorAction SilentlyContinue }} catch {{}}
+    Start-Sleep -Seconds 2
+    & sc.exe delete '{svc}' | Out-Null
+    Start-Sleep -Seconds 2
+  }}
+
+  if ('{src_bin}' -ne '{svc_bin}') {{
+    Log 'Копирование бинарника службы в {svc_bin}...'
+    Copy-Item -LiteralPath '{src_bin}' -Destination '{svc_bin}' -Force
+  }}
+
+  $binPathName = '\"{svc_bin}\" --service --port {port} --data-dir \"{data}\"'
+  Log ('Создание службы: ' + $binPathName)
+  New-Service -Name '{svc}' -BinaryPathName $binPathName -DisplayName '{disp}' -Description 'Arma Commander Native Rust 24/7 RCON & MariaDB Control Server' -StartupType Automatic | Out-Null
+
+  Log 'Настройка автоперезапуска службы при сбоях...'
+  & sc.exe failure '{svc}' reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+
+  Log 'Запуск службы {svc}...'
+  Start-Service -Name '{svc}'
+  Start-Sleep -Seconds 1
+  $st = (Get-Service -Name '{svc}').Status
+  Log ('Готово! Текущий статус службы: ' + $st)
+  exit 0
+}} catch {{
+  Log ('ОШИБКА: ' + $_.Exception.Message)
+  exit 1
+}}
+",
         svc = WINDOWS_SERVICE_NAME,
         disp = WINDOWS_SERVICE_DISPLAY,
-        bin = bin_str,
+        src_bin = src_bin_ps,
+        svc_bin = svc_bin_ps,
         port = port,
-        data = data_str,
+        data = data_ps,
+        log = log_ps,
     );
 
-    let script_path = std::env::temp_dir().join("install-arma2-service.ps1");
-    std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
+    let script_path = std::env::temp_dir().join("install-arma-commander-service.ps1");
+    std::fs::write(&script_path, script).map_err(|e| format!("Не удалось создать скрипт установки: {e}"))?;
 
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &format!(
-                "Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'",
-                script_path.to_string_lossy()
-            ),
-        ])
-        .status()
-        .map_err(|e| format!("Не удалось запросить права администратора: {e}"))?;
+    let launcher_cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}'; exit $p.ExitCode",
+        script_path.to_string_lossy().replace('\'', "''")
+    );
+
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &launcher_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Не удалось запросить права администратора (UAC): {e}"))?;
 
     let _ = std::fs::remove_file(&script_path);
-    if !status.success() {
-        return Err("Установка службы была отменена или не получила права администратора".into());
+
+    // Wait briefly for Windows SCM to settle
+    let mut final_status = query_windows_service_status();
+    for _ in 0..6 {
+        if final_status.installed && final_status.running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        final_status = query_windows_service_status();
     }
-    Ok(())
+
+    if !out.status.success() || !final_status.installed {
+        let log_tail = std::fs::read_to_string(&log_path)
+            .ok()
+            .and_then(|s| s.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.to_string()))
+            .unwrap_or_default();
+        return Err(if log_tail.is_empty() {
+            format!(
+                "Установка службы не выполнена (отменено UAC или нет прав администратора). Лог: {}",
+                log_path.to_string_lossy()
+            )
+        } else {
+            format!("{log_tail}\n\nПодробный лог: {}", log_path.to_string_lossy())
+        });
+    }
+
+    Ok(final_status)
 }
 
 #[cfg(windows)]
 pub fn uninstall_windows_service_elevated() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
     let script = format!(
-        r#"
-$ErrorActionPreference = 'SilentlyContinue'
-sc.exe stop "{svc}" | Out-Null
+        "\u{FEFF}$ErrorActionPreference = 'SilentlyContinue'
+Stop-Service -Name '{svc}' -Force
+Start-Sleep -Seconds 2
+& sc.exe delete '{svc}' | Out-Null
 Start-Sleep -Seconds 1
-sc.exe delete "{svc}" | Out-Null
-"#,
+exit 0
+",
         svc = WINDOWS_SERVICE_NAME,
     );
-    let script_path = std::env::temp_dir().join("uninstall-arma2-service.ps1");
+    let script_path = std::env::temp_dir().join("uninstall-arma-commander-service.ps1");
     std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
 
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &format!(
-                "Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'",
-                script_path.to_string_lossy()
-            ),
-        ])
-        .status()
+    let launcher_cmd = format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}'; exit $p.ExitCode",
+        script_path.to_string_lossy().replace('\'', "''")
+    );
+
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &launcher_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
         .map_err(|e| format!("Не удалось запросить права администратора: {e}"))?;
 
     let _ = std::fs::remove_file(&script_path);
-    if !status.success() {
-        return Err("Удаление службы было отменено".into());
+    if !out.status.success() {
+        return Err("Удаление службы было отменено или не получило права администратора".into());
     }
     Ok(())
 }

@@ -586,24 +586,77 @@ pub fn run() {
                         "toggle_service" => {
                             let port_now = st.port;
                             let dir_now = st.data_dir.clone();
+                            let bind_err_arc = st.bind_error.clone();
                             let srv_item = service_item_click.clone();
                             let app_handle = app.clone();
                             std::thread::spawn(move || {
                                 let cur_svc = winservice::query_windows_service_status();
                                 if cur_svc.installed {
                                     #[cfg(windows)]
-                                    let _ = winservice::uninstall_windows_service_elevated();
+                                    match winservice::uninstall_windows_service_elevated() {
+                                        Ok(()) => {
+                                            // Restart embedded in-process server now that Windows Service is removed
+                                            let st_inner = app_handle.state::<ServerGuiRuntimeState>();
+                                            let new_tx = spawn_embedded_server(port_now, dir_now.clone(), bind_err_arc.clone());
+                                            if let Ok(mut g) = st_inner.shutdown_tx.lock() {
+                                                *g = Some(new_tx);
+                                            }
+                                            winservice::show_windows_message_box(
+                                                "Arma Commander Server — Служба Windows",
+                                                "Служба Windows «ArmaCommanderServer» успешно остановлена и удалена.\n\nВстроенный сервер продолжил работу в обычном режиме (в трее).",
+                                                false,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            winservice::show_windows_message_box(
+                                                "Ошибка удаления службы Windows",
+                                                &err,
+                                                true,
+                                            );
+                                        }
+                                    }
                                 } else {
-                                    // Stop in-process server first so the Windows Service binds the port cleanly
+                                    // Stop in-process server first so the Windows Service binds port cleanly
                                     let st_inner = app_handle.state::<ServerGuiRuntimeState>();
                                     if let Ok(mut g) = st_inner.shutdown_tx.lock() {
                                         if let Some(tx) = g.take() {
                                             let _ = tx.send(true);
                                         }
                                     }
-                                    std::thread::sleep(std::time::Duration::from_millis(600));
+                                    std::thread::sleep(std::time::Duration::from_millis(800));
                                     #[cfg(windows)]
-                                    let _ = winservice::install_windows_service_elevated(port_now, &dir_now);
+                                    match winservice::install_windows_service_elevated(port_now, &dir_now) {
+                                        Ok(st_after) => {
+                                            let state_label = if st_after.running {
+                                                "УСТАНОВЛЕНА и ЗАПУЩЕНА (Работает)"
+                                            } else {
+                                                "УСТАНОВЛЕНА (запускается...)"
+                                            };
+                                            winservice::show_windows_message_box(
+                                                "Arma Commander Server — Служба Windows",
+                                                &format!(
+                                                    "Служба Windows «{}» ({}) успешно {}!\n\nТеперь сервер работает 24/7 автоматически после перезагрузки ПК даже до входа пользователя.\n\nПроверить можно в: Диспетчер задач → Службы → {}",
+                                                    winservice::WINDOWS_SERVICE_DISPLAY,
+                                                    winservice::WINDOWS_SERVICE_NAME,
+                                                    state_label,
+                                                    winservice::WINDOWS_SERVICE_NAME
+                                                ),
+                                                false,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            // Restore embedded server so admin is not left offline
+                                            let new_tx = spawn_embedded_server(port_now, dir_now.clone(), bind_err_arc.clone());
+                                            if let Ok(mut g) = st_inner.shutdown_tx.lock() {
+                                                *g = Some(new_tx);
+                                            }
+                                            winservice::show_windows_message_box(
+                                                "Ошибка установки службы Windows",
+                                                &err,
+                                                true,
+                                            );
+                                        }
+                                    }
                                 }
                                 let after = winservice::query_windows_service_status();
                                 let _ = srv_item.set_text(if after.installed {
