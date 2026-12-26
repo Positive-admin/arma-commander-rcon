@@ -152,6 +152,18 @@ try {{
   Log 'Настройка автоперезапуска службы при сбоях...'
   & sc.exe failure '{svc}' reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
 
+  Log 'Открытие входящего порта TCP {port} в Брандмауэре Windows для службы...'
+  try {{
+    & netsh advfirewall firewall delete rule name=\"Arma Commander Server (TCP {port})\" | Out-Null
+    & netsh advfirewall firewall add rule name=\"Arma Commander Server (TCP {port})\" dir=in action=allow protocol=TCP localport={port} profile=any | Out-Null
+    & netsh advfirewall firewall delete rule name=\"Arma Commander Server Service\" | Out-Null
+    & netsh advfirewall firewall add rule name=\"Arma Commander Server Service\" dir=in action=allow program=\"{svc_bin}\" profile=any | Out-Null
+    & netsh advfirewall firewall delete rule name=\"Arma Commander Server Service (Out)\" | Out-Null
+    & netsh advfirewall firewall add rule name=\"Arma Commander Server Service (Out)\" dir=out action=allow program=\"{svc_bin}\" profile=any | Out-Null
+  }} catch {{
+    Log ('Предупреждение Брандмауэра: ' + $_.Exception.Message)
+  }}
+
   Log 'Запуск службы {svc}...'
   Start-Service -Name '{svc}'
   Start-Sleep -Seconds 1

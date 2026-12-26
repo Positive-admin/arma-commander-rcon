@@ -1450,27 +1450,56 @@ async fn rcon_connect_and_query_handler(
         None
     };
 
-    let target = srv_from_db.unwrap_or_else(|| FullServerRecord {
-        id: srv_id,
-        name: body.get("serverName").or_else(|| body.get("name")).and_then(|v| v.as_str()).unwrap_or("").into(),
-        ip: body.get("ip").and_then(|v| v.as_str()).unwrap_or("").into(),
-        port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(2302) as u16,
-        rcon_port: body.get("rconPort").and_then(|v| v.as_u64()).unwrap_or(2306) as u16,
-        rcon_password: body.get("rconPassword").or_else(|| body.get("password")).and_then(|v| v.as_str()).unwrap_or("").into(),
-        game_type: body.get("gameType").and_then(|v| v.as_str()).unwrap_or("Arma 3").into(),
-        current_map: String::new(),
-        mission: String::new(),
-        players_online: 0,
-        max_players: 64,
-        server_fps: 50,
-        uptime: String::new(),
-        version: String::new(),
-        is_online: false,
-        query_latency_ms: 0,
-        last_query_time: String::new(),
-        order_index: 0,
-        enabled: true,
-    });
+    let target = match srv_from_db {
+        Some(mut rec) => {
+            if rec.rcon_port == 0 {
+                if let Some(rp) = body.get("rconPort").and_then(|v| v.as_u64()).filter(|p| *p > 0 && *p <= 65535) {
+                    rec.rcon_port = rp as u16;
+                }
+            }
+            if rec.rcon_password.trim().is_empty() {
+                if let Some(raw_pw) = body
+                    .get("rconPassword")
+                    .or_else(|| body.get("password"))
+                    .or_else(|| body.get("encryptedRconPassword"))
+                    .and_then(|v| v.as_str())
+                {
+                    let unwrapped = db::unwrap_legacy_vault(raw_pw);
+                    if !unwrapped.trim().is_empty() {
+                        rec.rcon_password = unwrapped;
+                    }
+                }
+            }
+            rec
+        }
+        None => FullServerRecord {
+            id: srv_id,
+            name: body.get("serverName").or_else(|| body.get("name")).and_then(|v| v.as_str()).unwrap_or("").into(),
+            ip: db::unwrap_legacy_vault(body.get("ip").and_then(|v| v.as_str()).unwrap_or("")),
+            port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(2302) as u16,
+            rcon_port: body.get("rconPort").and_then(|v| v.as_u64()).unwrap_or(2306) as u16,
+            rcon_password: db::unwrap_legacy_vault(
+                body.get("rconPassword")
+                    .or_else(|| body.get("password"))
+                    .or_else(|| body.get("encryptedRconPassword"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            ),
+            game_type: body.get("gameType").and_then(|v| v.as_str()).unwrap_or("Arma 3").into(),
+            current_map: String::new(),
+            mission: String::new(),
+            players_online: 0,
+            max_players: 64,
+            server_fps: 50,
+            uptime: String::new(),
+            version: String::new(),
+            is_online: false,
+            query_latency_ms: 0,
+            last_query_time: String::new(),
+            order_index: 0,
+            enabled: true,
+        },
+    };
 
     Json(rcon_manager::inspect_server_once(&state, &target).await).into_response()
 }
@@ -1587,32 +1616,56 @@ async fn rcon_command_handler(
         None
     };
 
-    let target = srv_from_db.unwrap_or_else(|| FullServerRecord {
-        id: srv_id.to_string(),
-        name: body.get("serverName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        ip: body.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(2302) as u16,
-        rcon_port: body.get("rconPort").and_then(|v| v.as_u64()).unwrap_or(2306) as u16,
-        rcon_password: body
-            .get("rconPassword")
-            .or_else(|| body.get("password"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        game_type: body.get("gameType").and_then(|v| v.as_str()).unwrap_or("Arma 3").to_string(),
-        current_map: String::new(),
-        mission: String::new(),
-        players_online: 0,
-        max_players: 64,
-        server_fps: 50,
-        uptime: String::new(),
-        version: String::new(),
-        is_online: true,
-        query_latency_ms: 0,
-        last_query_time: String::new(),
-        order_index: 0,
-        enabled: true,
-    });
+    let target = match srv_from_db {
+        Some(mut rec) => {
+            if rec.rcon_port == 0 {
+                if let Some(rp) = body.get("rconPort").and_then(|v| v.as_u64()).filter(|p| *p > 0 && *p <= 65535) {
+                    rec.rcon_port = rp as u16;
+                }
+            }
+            if rec.rcon_password.trim().is_empty() {
+                if let Some(raw_pw) = body
+                    .get("rconPassword")
+                    .or_else(|| body.get("password"))
+                    .or_else(|| body.get("encryptedRconPassword"))
+                    .and_then(|v| v.as_str())
+                {
+                    let unwrapped = db::unwrap_legacy_vault(raw_pw);
+                    if !unwrapped.trim().is_empty() {
+                        rec.rcon_password = unwrapped;
+                    }
+                }
+            }
+            rec
+        }
+        None => FullServerRecord {
+            id: srv_id.to_string(),
+            name: body.get("serverName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            ip: db::unwrap_legacy_vault(body.get("ip").and_then(|v| v.as_str()).unwrap_or("")),
+            port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(2302) as u16,
+            rcon_port: body.get("rconPort").and_then(|v| v.as_u64()).unwrap_or(2306) as u16,
+            rcon_password: db::unwrap_legacy_vault(
+                body.get("rconPassword")
+                    .or_else(|| body.get("password"))
+                    .or_else(|| body.get("encryptedRconPassword"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            ),
+            game_type: body.get("gameType").and_then(|v| v.as_str()).unwrap_or("Arma 3").to_string(),
+            current_map: String::new(),
+            mission: String::new(),
+            players_online: 0,
+            max_players: 64,
+            server_fps: 50,
+            uptime: String::new(),
+            version: String::new(),
+            is_online: true,
+            query_latency_ms: 0,
+            last_query_time: String::new(),
+            order_index: 0,
+            enabled: true,
+        },
+    };
 
     let started = std::time::Instant::now();
     let mut command_results = serde_json::Map::new();
@@ -2835,6 +2888,7 @@ pub async fn run_server_with_shutdown(
         server_runtime_json: Arc::new(RwLock::new(initial_runtime_json)),
         moderation_engine: Arc::new(RwLock::new(ModerationRuntimeEngine::default())),
         persistent_rcon: Arc::new(RwLock::new(HashMap::new())),
+        rcon_connect_locks: Arc::new(RwLock::new(HashMap::new())),
         live_sessions: Arc::new(RwLock::new(HashMap::new())),
         recent_events: Arc::new(RwLock::new(VecDeque::with_capacity(200))),
         audit_logs: Arc::new(RwLock::new(VecDeque::with_capacity(1000))),

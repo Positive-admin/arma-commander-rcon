@@ -3620,10 +3620,18 @@ export default function App() {
               ...((matchedDossier?.allIps || []).map(i => filterNonServerIp(i.ip))),
             ].filter(Boolean)
           );
+          const matchedDosGuid = String(matchedDossier?.playerGuid || '').trim();
+          const hasRealDosGuid = /^[0-9a-f]{32}$/i.test(matchedDosGuid) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(matchedDosGuid);
+          const resolvedGuid =
+            lp.guid && lp.guid !== '-'
+              ? lp.guid
+              : hasRealDosGuid
+              ? matchedDosGuid
+              : '';
           merged.push({
             ...lp,
-            id: `${srv.id}:${gKey && gKey !== '-' ? gKey : `name-${nKey || idx}`}`,
-            guid: lp.guid === '-' ? '' : lp.guid || '',
+            id: `${srv.id}:${resolvedGuid ? resolvedGuid.toLowerCase() : `name-${nKey || idx}`}`,
+            guid: resolvedGuid,
             slotId: typeof lp.slotId === 'number' ? lp.slotId : idx,
             ipAddress: cleanLpIp || cleanDosIp || Array.from(combinedIpSet)[0] || '',
             country: lp.country || matchedDossier?.country || 'RU',

@@ -1,10 +1,13 @@
-use crate::db::{load_servers_from_sql, upsert_live_player_dossier, FullServerRecord};
+use crate::db::{
+    load_kv_json, load_servers_from_sql, save_kv_json, upsert_live_player_dossier, FullServerRecord,
+};
 use crate::state::{AppState, LiveRconSessionSnapshot};
 use arma_moderation_core::{LivePlayerState, ModerationAction};
 use arma_rcon_core::{
     is_reforger_or_system_noise_message, is_reforger_server_descriptor, parse_incoming_chat_line,
     parse_players_output, query_a2s_info, query_a2s_players, split_battleye_say_command,
-    BattlEyeClient, LiveRconBroadcast, PersistentBattlEyeSession, BATTLEYE_RCON_MAX_PAYLOAD_BYTES,
+    BattlEyeClient, LiveRconBroadcast, PersistentBattlEyeSession, RconError,
+    BATTLEYE_RCON_MAX_PAYLOAD_BYTES,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -36,42 +39,124 @@ async fn dispatch_moderation_actions(
     }
 }
 
+/// Builds deduplicated BattlEye RCON candidate ports in priority order:
+/// 1) configured `rcon_port`
+/// 2) game `port` (some Arma 2 / Arma 3 servers listen on the game port)
+/// 3) `port - 1` (standard Arma 3 `RConPort`, e.g. 2601 for game port 2602 or 2301 for 2302)
+/// 4) `port + 4` (classic BattlEye default, e.g. 2306 for game port 2302)
+pub fn build_rcon_candidate_ports(srv: &FullServerRecord) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(4);
+    let mut push_unique = |p: u16| {
+        if p > 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    };
+    push_unique(srv.rcon_port);
+    push_unique(srv.port);
+    if srv.port > 1 {
+        push_unique(srv.port - 1);
+    }
+    if srv.port > 0 && srv.port <= u16::MAX - 4 {
+        push_unique(srv.port + 4);
+    }
+    ports
+}
+
+fn format_rcon_connect_error(addr: SocketAddr, err: &RconError) -> String {
+    match err {
+        RconError::AuthFailed => format!(
+            "Неверный RCON-пароль ({addr}) — проверьте RConPassword в beserver_x64.cfg"
+        ),
+        RconError::Timeout => format!(
+            "Таймаут UDP на {addr} (проверьте RConPort, RConIP, лимит MaxRConAdmins и файрвол)"
+        ),
+        RconError::Io(io_err) => format!("Ошибка UDP-сокета ({addr}): {io_err}"),
+        RconError::InvalidPacket(msg) => format!("Некорректный пакет BattlEye ({addr}): {msg}"),
+    }
+}
+
 /// Ensures a persistent full-duplex UDP BattlEye RCON session is open for `srv`
-/// (strictly keyed by `srv.id`), with live `0x02` chat & player event capture + real-time BattlEye moderation.
+/// (strictly keyed by `srv.id`), serialized by a per-server mutex so parallel requests
+/// never open duplicate `RCon admin #N` slots on BattlEye.
 pub async fn ensure_persistent_session(
     state: &AppState,
     srv: &FullServerRecord,
-) -> Option<Arc<PersistentBattlEyeSession>> {
-    if !srv.enabled || srv.rcon_port == 0 || srv.rcon_password.is_empty() {
-        return None;
+) -> Result<Arc<PersistentBattlEyeSession>, String> {
+    if !srv.enabled {
+        return Err("Сервер отключён в настройках".into());
+    }
+    if srv.ip.trim().is_empty() {
+        return Err("Не задан IP-адрес сервера в БД".into());
+    }
+    if srv.rcon_password.trim().is_empty() {
+        return Err("Не задан RCON-пароль в настройках сервера".into());
     }
 
-    // Reuse existing healthy session
+    // Fast path: reuse existing healthy session without taking connect mutex
     if let Some(existing) = state.persistent_rcon.read().await.get(&srv.id).cloned() {
         if existing.is_alive() {
-            return Some(existing);
+            return Ok(existing);
         }
     }
 
-    let mut candidate_ports = vec![srv.rcon_port];
-    if srv.port > 0 && srv.port != srv.rcon_port {
-        candidate_ports.push(srv.port);
+    // Serialize connection attempts per game server to prevent concurrent duplicate logins
+    let srv_lock = state.rcon_connect_lock(&srv.id).await;
+    let _connect_guard = srv_lock.lock().await;
+
+    // Re-check after acquiring per-server lock (another task may have just connected)
+    if let Some(existing) = state.persistent_rcon.read().await.get(&srv.id).cloned() {
+        if existing.is_alive() {
+            return Ok(existing);
+        }
+        state.persistent_rcon.write().await.remove(&srv.id);
     }
+
+    let candidate_ports = build_rcon_candidate_ports(srv);
+    if candidate_ports.is_empty() {
+        return Err("Не задан RCON-порт сервера".into());
+    }
+
     let mut connected_pair = None;
+    let mut connected_port = srv.rcon_port;
+    let mut last_err = "BattlEye RCON недоступен".to_string();
+    let mut tried_ports = Vec::new();
+
     for rport in candidate_ports {
-        if let Ok(addr) = format!("{}:{}", srv.ip.trim(), rport).parse::<SocketAddr>() {
-            match PersistentBattlEyeSession::connect(addr, &srv.rcon_password, 3500).await {
-                Ok(pair) => {
-                    connected_pair = Some(pair);
-                    break;
-                }
-                Err(e) => {
-                    warn!("BattlEye RCON connect failed for [{}] ({addr}): {e}", srv.name);
+        let Ok(addr) = format!("{}:{}", srv.ip.trim(), rport).parse::<SocketAddr>() else {
+            last_err = format!("Некорректный адрес {}:{}", srv.ip.trim(), rport);
+            continue;
+        };
+        tried_ports.push(rport.to_string());
+        match PersistentBattlEyeSession::connect(addr, &srv.rcon_password, 2600).await {
+            Ok(pair) => {
+                connected_pair = Some(pair);
+                connected_port = rport;
+                break;
+            }
+            Err(e) => {
+                let is_auth_failed = matches!(e, RconError::AuthFailed);
+                let msg = format_rcon_connect_error(addr, &e);
+                warn!("BattlEye RCON connect failed for [{}] ({addr}): {e}", srv.name);
+                last_err = msg;
+                // Wrong password on an actively responding BattlEye port — fail fast without trying other ports
+                if is_auth_failed {
+                    return Err(last_err);
                 }
             }
         }
     }
-    let (session, mut rx) = connected_pair?;
+
+    let Some((session, mut rx)) = connected_pair else {
+        return Err(if tried_ports.len() > 1 {
+            format!(
+                "Нет ответа BattlEye RCON от {} (порты: {}) — проверьте RConPort, RConIP, MaxRConAdmins и файрвол",
+                srv.ip.trim(),
+                tried_ports.join(", ")
+            )
+        } else {
+            last_err
+        });
+    };
 
     let session_arc = Arc::new(session);
     state
@@ -384,9 +469,9 @@ pub async fn ensure_persistent_session(
 
     info!(
         "Persistent BattlEye UDP session established for [{}] ({}:{})",
-        srv.name, srv.ip, srv.rcon_port
+        srv.name, srv.ip, connected_port
     );
-    Some(session_arc)
+    Ok(session_arc)
 }
 
 /// Formats multi-chunk RCON responses into clean Russian text without duplicating "Delivered".
@@ -434,45 +519,43 @@ pub async fn execute_rcon_on_server(
 
     let chunks = split_battleye_say_command(trimmed, BATTLEYE_RCON_MAX_PAYLOAD_BYTES);
 
-    // 1. Try existing (or newly established) persistent session first
-    if let Some(sess) = ensure_persistent_session(state, srv).await {
-        let mut out = Vec::new();
-        let mut session_failed = false;
-        for ch in &chunks {
-            match sess.execute(ch, 3000).await {
-                Ok(s) => out.push(s),
-                Err(e) => {
-                    warn!(
-                        "Persistent RCON session failed for [{}] on command (will evict & reconnect): {e}",
-                        srv.name
-                    );
-                    session_failed = true;
-                    break;
+    // 1. On Active Leader (or standalone without MySQL), reuse or establish the persistent session first.
+    // On Hot Standby, NEVER spawn a duplicate persistent 0x02 chat/moderation listener — use a clean one-shot client.
+    let use_persistent = state.is_ha_leader().await || state.db_pool.read().await.is_none();
+    if use_persistent {
+        if let Ok(sess) = ensure_persistent_session(state, srv).await {
+            let mut out = Vec::new();
+            let mut session_failed = false;
+            for ch in &chunks {
+                match sess.execute(ch, 3000).await {
+                    Ok(s) => out.push(s),
+                    Err(e) => {
+                        warn!(
+                            "Persistent RCON session failed for [{}] on command (will evict & reconnect): {e}",
+                            srv.name
+                        );
+                        session_failed = true;
+                        break;
+                    }
                 }
             }
+            if !session_failed {
+                return Ok(format_rcon_responses(out));
+            }
+            // Evict stale/dead persistent session immediately before clean reconnect retry
+            state.persistent_rcon.write().await.remove(&srv.id);
         }
-        if !session_failed {
-            return Ok(format_rcon_responses(out));
-        }
-        // Evict stale/dead persistent session immediately before clean reconnect retry
-        state.persistent_rcon.write().await.remove(&srv.id);
     }
 
-    // 2. Clean fresh BattlEye RCON login + verified 0x01 <seq> ACK delivery (tries rcon_port, then game port fallback)
-    let mut candidate_ports = vec![srv.rcon_port];
-    if srv.port > 0 && srv.port != srv.rcon_port {
-        candidate_ports.push(srv.port);
-    }
+    // 2. Clean fresh BattlEye RCON login + verified 0x01 <seq> ACK delivery (tries rcon_port, game port, port-1, port+4)
+    let candidate_ports = build_rcon_candidate_ports(srv);
     let mut last_err = "BattlEye RCON недоступен".to_string();
     for rport in candidate_ports {
-        if rport == 0 {
-            continue;
-        }
         let Ok(addr) = format!("{}:{}", srv.ip.trim(), rport).parse::<SocketAddr>() else {
             last_err = "Некорректный IP:RCON порт".to_string();
             continue;
         };
-        match BattlEyeClient::connect(addr, &srv.rcon_password, 3500).await {
+        match BattlEyeClient::connect(addr, &srv.rcon_password, 3000).await {
             Ok(mut client) => {
                 let mut out = Vec::new();
                 let mut ok = true;
@@ -491,16 +574,24 @@ pub async fn execute_rcon_on_server(
                 }
             }
             Err(e) => {
-                last_err = format!("Ошибка подключения RCON ({addr}): {e}");
+                let is_auth = matches!(e, RconError::AuthFailed);
+                last_err = format_rcon_connect_error(addr, &e);
+                if is_auth {
+                    break;
+                }
             }
         }
     }
     Err(last_err)
 }
 
+fn live_rcon_snapshot_kv_key(server_id: &str) -> String {
+    format!("live_rcon_snapshot:{server_id}")
+}
+
 /// Inspects a single configured Arma server via Steam A2S + persistent BattlEye UDP RCON,
 /// enforcing Arma Reforger "status and players only" mode, strict `serverId` isolation,
-/// live dossier upsert, telemetry recording, and BattlEye enforcement.
+/// live dossier upsert, telemetry recording, HA Leader->Standby live snapshot sharing, and BattlEye enforcement.
 pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Value {
     if !srv.enabled {
         state.persistent_rcon.write().await.remove(&srv.id);
@@ -517,7 +608,34 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
         });
     }
 
+    let now_ms = Utc::now().timestamp_millis();
     let is_reforger = is_reforger_server_descriptor(Some(&srv.game_type), Some(&srv.name));
+    let pool_opt_for_ha = state.db_pool.read().await.clone();
+    let is_standby = pool_opt_for_ha.is_some() && !state.is_ha_leader().await;
+
+    // HA Hot Standby fast-path:
+    // Reuse the Active Leader's fresh (< 45s) authoritative RCON snapshot from MySQL instead of
+    // opening duplicate BattlEye RCON logins that exhaust MaxRConAdmins or get killed every 15s!
+    if is_standby {
+        if let Some(pool) = &pool_opt_for_ha {
+            if let Some(snap) = load_kv_json(pool, &live_rcon_snapshot_kv_key(&srv.id)).await {
+                let updated_ms = snap.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                let age_ms = now_ms.saturating_sub(updated_ms);
+                let snap_rcon_ok = snap
+                    .get("rconAuthenticated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if age_ms >= 0 && age_ms <= 45_000 && snap_rcon_ok {
+                    let mut resp = snap.clone();
+                    if let Some(obj) = resp.as_object_mut() {
+                        obj.insert("servedFromHaLeader".into(), json!(true));
+                    }
+                    return resp;
+                }
+            }
+        }
+    }
+
     let query_port = srv.port.saturating_add(1);
     let mut a2s_info = None;
     let mut a2s_players = Vec::new();
@@ -542,62 +660,135 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
     let mut rcon_error: Option<String> = None;
     let mut players_json: Vec<Value> = Vec::new();
     let mut live_states: Vec<LivePlayerState> = Vec::new();
-    let now_ms = Utc::now().timestamp_millis();
 
-    if srv.rcon_port > 0 && !srv.rcon_password.is_empty() {
-        if let Some(sess) = ensure_persistent_session(state, srv).await {
-            rcon_authenticated = true;
-            if let Ok(raw_players) = sess.execute("players", 2800).await {
-                let parsed = parse_players_output(&raw_players);
-                let pool_opt = state.db_pool.read().await.clone();
-                for p in parsed {
-                    if let Some(pool) = &pool_opt {
-                        if !p.guid.is_empty() && p.guid != "-" {
-                            let _ = upsert_live_player_dossier(
-                                pool,
-                                &p.guid,
-                                &p.name,
-                                &p.ip,
-                                &srv.id,
-                                &srv.name,
-                                p.slot_id as i32,
-                                p.ping as i32,
-                                true,
-                            )
-                            .await;
+    if !srv.rcon_password.trim().is_empty() {
+        let mut raw_players_opt: Option<String> = None;
+        let mut active_sess_opt: Option<Arc<PersistentBattlEyeSession>> = None;
+
+        if is_standby {
+            // Standby fallback (only when leader snapshot is missing/stale): use one-shot BattlEyeClient
+            // without spawning a duplicate 0x02 chat/moderation listener
+            let mut last_err = "BattlEye RCON недоступен".to_string();
+            for rport in build_rcon_candidate_ports(srv) {
+                let Ok(addr) = format!("{}:{}", srv.ip.trim(), rport).parse::<SocketAddr>() else {
+                    continue;
+                };
+                match BattlEyeClient::connect(addr, &srv.rcon_password, 2600).await {
+                    Ok(mut client) => match client.execute("players", 2800).await {
+                        Ok(raw) => {
+                            rcon_authenticated = true;
+                            raw_players_opt = Some(raw);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!("Ошибка чтения списка игроков RCON ({addr}): {e}");
+                        }
+                    },
+                    Err(e) => {
+                        let is_auth = matches!(e, RconError::AuthFailed);
+                        last_err = format_rcon_connect_error(addr, &e);
+                        if is_auth {
+                            break;
                         }
                     }
-                    live_states.push(LivePlayerState {
-                        slot_id: p.slot_id,
-                        name: p.name.clone(),
-                        guid: p.guid.clone(),
-                        in_lobby: p.in_lobby,
-                        joined_at_ms: now_ms as u64,
-                    });
-                    let clean_guid = if p.guid == "-" { "" } else { p.guid.as_str() };
-                    let unique_id = if !clean_guid.is_empty() {
-                        format!("{}:{}", srv.id, clean_guid)
-                    } else {
-                        format!("{}:slot-{}:{}", srv.id, p.slot_id, p.name)
-                    };
-                    players_json.push(json!({
-                        "id": unique_id,
-                        "slotId": p.slot_id,
-                        "name": p.name,
-                        "ip": p.ip.clone(),
-                        "ipAddress": p.ip,
-                        "ping": p.ping,
-                        "guid": clean_guid,
-                        "verified": p.verified,
-                        "inLobby": p.in_lobby,
-                        "status": if p.in_lobby { "Lobby" } else { "In Game" },
-                        "connectionState": if p.in_lobby { "lobby" } else { "in_game" },
-                        "isAlive": !p.in_lobby,
-                        "serverId": srv.id,
-                    }));
                 }
+            }
+            if !rcon_authenticated {
+                rcon_error = Some(last_err);
+            }
+        } else {
+            // Active Leader (or standalone): use persistent session with auto-evict + single clean reconnect retry
+            match ensure_persistent_session(state, srv).await {
+                Ok(sess) => match sess.execute("players", 3000).await {
+                    Ok(raw) => {
+                        rcon_authenticated = true;
+                        raw_players_opt = Some(raw);
+                        active_sess_opt = Some(sess);
+                    }
+                    Err(first_err) => {
+                        warn!(
+                            "Persistent RCON `players` failed for [{}] ({first_err}) — evicting stale session and reconnecting once",
+                            srv.name
+                        );
+                        state.persistent_rcon.write().await.remove(&srv.id);
+                        match ensure_persistent_session(state, srv).await {
+                            Ok(fresh_sess) => match fresh_sess.execute("players", 3000).await {
+                                Ok(raw) => {
+                                    rcon_authenticated = true;
+                                    raw_players_opt = Some(raw);
+                                    active_sess_opt = Some(fresh_sess);
+                                }
+                                Err(retry_err) => {
+                                    state.persistent_rcon.write().await.remove(&srv.id);
+                                    rcon_error = Some(format!(
+                                        "Команда `players` не ответила после переподключения ({retry_err})"
+                                    ));
+                                }
+                            },
+                            Err(e) => {
+                                rcon_error = Some(e);
+                            }
+                        }
+                    }
+                },
+                Err(e) => {
+                    rcon_error = Some(e);
+                }
+            }
+        }
 
-                // BattlEye periodic enforcement (nickValidation, whitelist, reservedSlots, lobbyIdle)
+        if let Some(raw_players) = raw_players_opt {
+            let parsed = parse_players_output(&raw_players);
+            let pool_opt = state.db_pool.read().await.clone();
+            for p in parsed {
+                if let Some(pool) = &pool_opt {
+                    if !p.guid.is_empty() && p.guid != "-" {
+                        let _ = upsert_live_player_dossier(
+                            pool,
+                            &p.guid,
+                            &p.name,
+                            &p.ip,
+                            &srv.id,
+                            &srv.name,
+                            p.slot_id as i32,
+                            p.ping as i32,
+                            true,
+                        )
+                        .await;
+                    }
+                }
+                live_states.push(LivePlayerState {
+                    slot_id: p.slot_id,
+                    name: p.name.clone(),
+                    guid: p.guid.clone(),
+                    in_lobby: p.in_lobby,
+                    joined_at_ms: now_ms as u64,
+                });
+                let clean_guid = if p.guid == "-" { "" } else { p.guid.as_str() };
+                let unique_id = if !clean_guid.is_empty() {
+                    format!("{}:{}", srv.id, clean_guid)
+                } else {
+                    format!("{}:slot-{}:{}", srv.id, p.slot_id, p.name)
+                };
+                players_json.push(json!({
+                    "id": unique_id,
+                    "slotId": p.slot_id,
+                    "name": p.name,
+                    "ip": p.ip.clone(),
+                    "ipAddress": p.ip,
+                    "ping": p.ping,
+                    "guid": clean_guid,
+                    "verified": p.verified,
+                    "inLobby": p.in_lobby,
+                    "status": if p.in_lobby { "Lobby" } else { "In Game" },
+                    "connectionState": if p.in_lobby { "lobby" } else { "in_game" },
+                    "isAlive": !p.in_lobby,
+                    "serverId": srv.id,
+                }));
+            }
+
+            // BattlEye periodic enforcement (nickValidation, whitelist, reservedSlots, lobbyIdle) — Active Leader only
+            if let Some(sess) = active_sess_opt {
                 if !is_reforger && !live_states.is_empty() {
                     let profile_opt = state.moderation_profiles.read().await.get(&srv.id).cloned();
                     if let Some(profile) = profile_opt {
@@ -628,9 +819,9 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                     }
                 }
             }
-        } else {
-            rcon_error = Some("RCON unreachable or auth failed".into());
         }
+    } else if !is_reforger {
+        rcon_error = Some("Не задан RCON-пароль в настройках сервера".into());
     }
 
     // Fallback to Steam A2S_PLAYER list if BattlEye RCON did not return players (Reforger or temporary RCON error)
@@ -872,7 +1063,7 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
         )
         .await;
 
-    json!({
+    let result_payload = json!({
         "success": is_online,
         "rconAuthenticated": rcon_authenticated,
         "isAuthoritativePlayers": rcon_authenticated,
@@ -886,10 +1077,21 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
         "currentMap": current_map,
         "mission": mission,
         "latencyMs": latency_ms,
+        "updatedAtMs": now_ms,
         "serverMessages": [],
         "playerEvents": [],
         "availableMissions": [],
-    })
+    });
+
+    // Publish authoritative live RCON snapshot to MySQL when Active Leader succeeds so Hot Standby
+    // Control Servers can serve live player IPs/GUIDs/pings instantly with zero duplicate RCON logins.
+    if rcon_authenticated && state.is_ha_leader().await {
+        if let Some(pool) = state.db_pool.read().await.clone() {
+            let _ = save_kv_json(&pool, &live_rcon_snapshot_kv_key(&srv.id), &result_payload).await;
+        }
+    }
+
+    result_payload
 }
 
 pub fn spawn_background_poller(state: AppState) {

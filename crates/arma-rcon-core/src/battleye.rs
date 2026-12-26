@@ -271,6 +271,72 @@ pub fn split_battleye_say_command(cmd: &str, max_payload_bytes: usize) -> Vec<St
     chunks
 }
 
+/// Performs a resilient BattlEye UDP RCON `0x00` login handshake:
+/// - Retransmits the login datagram once if the first UDP packet is dropped in transit
+/// - ACKs and skips stray `0x02` server broadcasts or non-login packets while waiting for `0x00`
+/// - Fails immediately on `AuthFailed` (`0x00 0x00`) without waiting out the full timeout
+async fn perform_be_login_handshake(
+    socket: &UdpSocket,
+    password: &str,
+    timeout_ms: u64,
+) -> Result<(), RconError> {
+    let mut login_payload = Vec::with_capacity(1 + password.len());
+    login_payload.push(0x00);
+    login_payload.extend_from_slice(password.as_bytes());
+    let pkt = build_be_packet(&login_payload);
+    socket.send(&pkt).await?;
+
+    let mut buf = [0u8; 8192];
+    let total_budget = Duration::from_millis(timeout_ms.max(1500));
+    let retry_after = Duration::from_millis((timeout_ms.max(1500) / 2).clamp(600, 1800));
+    let start = Instant::now();
+    let mut resent_once = false;
+
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= total_budget {
+            return Err(RconError::Timeout);
+        }
+        let remaining = total_budget - elapsed;
+        let wait_slice = if !resent_once {
+            remaining.min(retry_after)
+        } else {
+            remaining
+        };
+
+        match timeout(wait_slice, socket.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                let Ok(parsed) = parse_be_packet(&buf[..n]) else {
+                    continue;
+                };
+                match parsed {
+                    BattlEyePacket::LoginResponse { success: true } => return Ok(()),
+                    BattlEyePacket::LoginResponse { success: false } => {
+                        return Err(RconError::AuthFailed)
+                    }
+                    BattlEyePacket::ServerMessage { seq: msg_seq, .. } => {
+                        // ACK any 0x02 broadcast that arrived during login and keep waiting for 0x00
+                        let ack = build_be_packet(&[0x02, msg_seq]);
+                        let _ = socket.send(&ack).await;
+                    }
+                    BattlEyePacket::CommandResponse { .. } => {
+                        // Ignore stale command responses and continue waiting for 0x00
+                    }
+                }
+            }
+            Ok(Err(e)) => return Err(RconError::Io(e)),
+            Err(_) => {
+                if !resent_once && start.elapsed() < total_budget {
+                    resent_once = true;
+                    let _ = socket.send(&pkt).await;
+                } else {
+                    return Err(RconError::Timeout);
+                }
+            }
+        }
+    }
+}
+
 /// One-shot / session BattlEye UDP RCON client built on Tokio.
 pub struct BattlEyeClient {
     socket: UdpSocket,
@@ -282,24 +348,8 @@ impl BattlEyeClient {
         let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
         let socket = UdpSocket::bind(bind_addr).await?;
         socket.connect(addr).await?;
-
-        let mut login_payload = Vec::with_capacity(1 + password.len());
-        login_payload.push(0x00);
-        login_payload.extend_from_slice(password.as_bytes());
-        let pkt = build_be_packet(&login_payload);
-        socket.send(&pkt).await?;
-
-        let mut buf = [0u8; 8192];
-        let deadline = Duration::from_millis(timeout_ms.max(1000));
-        let n = timeout(deadline, socket.recv(&mut buf))
-            .await
-            .map_err(|_| RconError::Timeout)??;
-
-        match parse_be_packet(&buf[..n])? {
-            BattlEyePacket::LoginResponse { success: true } => Ok(Self { socket, seq: 0 }),
-            BattlEyePacket::LoginResponse { success: false } => Err(RconError::AuthFailed),
-            _ => Err(RconError::InvalidPacket("Unexpected packet during login".into())),
-        }
+        perform_be_login_handshake(&socket, password, timeout_ms).await?;
+        Ok(Self { socket, seq: 0 })
     }
 
     pub async fn execute(&mut self, command: &str, timeout_ms: u64) -> Result<String, RconError> {
@@ -424,23 +474,7 @@ impl PersistentBattlEyeSession {
         let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
         let socket = Arc::new(UdpSocket::bind(bind_addr).await?);
         socket.connect(addr).await?;
-
-        let mut login_payload = Vec::with_capacity(1 + password.len());
-        login_payload.push(0x00);
-        login_payload.extend_from_slice(password.as_bytes());
-        socket.send(&build_be_packet(&login_payload)).await?;
-
-        let mut buf = [0u8; 8192];
-        let deadline = Duration::from_millis(timeout_ms.max(1500));
-        let n = timeout(deadline, socket.recv(&mut buf))
-            .await
-            .map_err(|_| RconError::Timeout)??;
-
-        match parse_be_packet(&buf[..n])? {
-            BattlEyePacket::LoginResponse { success: true } => {}
-            BattlEyePacket::LoginResponse { success: false } => return Err(RconError::AuthFailed),
-            _ => return Err(RconError::InvalidPacket("Unexpected packet during login".into())),
-        }
+        perform_be_login_handshake(&socket, password, timeout_ms).await?;
 
         let (tx, rx) = mpsc::unbounded_channel();
         let pending_cmds: Arc<Mutex<HashMap<u8, oneshot::Sender<String>>>> =
@@ -712,5 +746,28 @@ mod tests {
                 chunk.len()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn login_handshake_acks_stray_broadcast_before_login_response() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (_n, client_addr) = server_sock.recv_from(&mut buf).await.unwrap();
+            // Send a stray 0x02 broadcast BEFORE the 0x00 login response
+            let stray = build_be_packet(&[0x02, 0x00, b'H', b'i']);
+            server_sock.send_to(&stray, client_addr).await.unwrap();
+            // Expect client to ACK the 0x02 broadcast, then send 0x00 login success
+            let (ack_n, _) = server_sock.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[7..ack_n], &[0x02, 0x00]);
+            let login_ok = build_be_packet(&[0x00, 0x01]);
+            server_sock.send_to(&login_ok, client_addr).await.unwrap();
+        });
+
+        let client = BattlEyeClient::connect(server_addr, "secret123", 2000).await;
+        assert!(client.is_ok(), "Login handshake must tolerate stray 0x02 packets");
+        server_task.await.unwrap();
     }
 }

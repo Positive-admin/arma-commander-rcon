@@ -286,6 +286,7 @@ pub struct AppState {
     pub server_runtime_json: Arc<RwLock<serde_json::Value>>,
     pub moderation_engine: Arc<RwLock<ModerationRuntimeEngine>>,
     pub persistent_rcon: Arc<RwLock<HashMap<String, Arc<PersistentBattlEyeSession>>>>,
+    pub rcon_connect_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub live_sessions: Arc<RwLock<HashMap<String, LiveRconSessionSnapshot>>>,
     pub recent_events: Arc<RwLock<VecDeque<RealtimeEventEnvelope>>>,
     pub audit_logs: Arc<RwLock<VecDeque<AdminAuditLogRecord>>>,
@@ -376,6 +377,17 @@ impl AppState {
 
     pub async fn is_ha_leader(&self) -> bool {
         self.ha_leader_status.read().await.is_leader
+    }
+
+    pub async fn rcon_connect_lock(&self, server_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self.rcon_connect_locks.read().await.get(server_id).cloned() {
+            return lock;
+        }
+        let mut guard = self.rcon_connect_locks.write().await;
+        guard
+            .entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn load_or_create_session_secret(data_dir: &PathBuf) -> String {

@@ -692,14 +692,15 @@ pub async fn upsert_live_player_dossier(
     Ok(())
 }
 
-/// Decodes legacy `ENCv2:` / `ENCv1:` vault-obfuscated strings stored by v1.0.x clients,
+/// Decodes legacy `ENCv2:` / `ENCv1:` / `ENCc1:` vault-obfuscated strings stored by v1.0.x clients,
 /// leaving plaintext strings untouched.
 pub fn unwrap_legacy_vault(raw: &str) -> String {
     use base64::Engine;
     let mut cur = raw.trim().to_string();
     let key_bytes = b"ARMA_COMMANDER_AES256_VAULT_KEY_V1";
+    let fallback_v1_key = b"CHANGE_ME_AES256_VAULT_KEY";
     let salt_bytes = b"ArmaCommander_Vault_v1_Salt";
-    for _ in 0..3 {
+    for _ in 0..6 {
         if let Some(payload) = cur.strip_prefix("ENCv2:") {
             let norm = payload.trim().replace('-', "+").replace('_', "/");
             let pad = (4 - (norm.len() % 4)) % 4;
@@ -713,8 +714,10 @@ pub fn unwrap_legacy_vault(raw: &str) -> String {
                     out.push(b ^ mask);
                 }
                 if let Ok(decoded) = String::from_utf8(out) {
-                    cur = decoded;
-                    continue;
+                    if decoded != cur {
+                        cur = decoded.trim().to_string();
+                        continue;
+                    }
                 }
             }
         } else if let Some(payload) = cur.strip_prefix("ENCv1:") {
@@ -722,15 +725,54 @@ pub fn unwrap_legacy_vault(raw: &str) -> String {
             let pad = (4 - (norm.len() % 4)) % 4;
             let padded = format!("{norm}{}", "=".repeat(pad));
             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&padded) {
-                let mut out = Vec::with_capacity(bytes.len());
-                for (i, b) in bytes.iter().enumerate() {
-                    let k = key_bytes[(i * 7 + 13) % key_bytes.len()];
-                    let mask = k ^ (((i * 31 + 17) & 0xff) as u8);
-                    out.push(b ^ mask);
+                let mut best: Option<String> = None;
+                for cand_key in [key_bytes.as_slice(), fallback_v1_key.as_slice()] {
+                    let mut out = Vec::with_capacity(bytes.len());
+                    for (i, b) in bytes.iter().enumerate() {
+                        let k = cand_key[(i * 7 + 13) % cand_key.len()];
+                        let mask = k ^ (((i * 31 + 17) & 0xff) as u8);
+                        out.push(b ^ mask);
+                    }
+                    if let Ok(decoded) = String::from_utf8(out) {
+                        let clean = !decoded
+                            .chars()
+                            .any(|c| (c as u32) < 0x20 || c == '\x7f' || c == '\u{FFFD}');
+                        if best.is_none() {
+                            best = Some(decoded.clone());
+                        }
+                        if clean {
+                            best = Some(decoded);
+                            break;
+                        }
+                    }
                 }
-                if let Ok(decoded) = String::from_utf8(out) {
-                    cur = decoded;
-                    continue;
+                if let Some(decoded) = best {
+                    if decoded != cur {
+                        cur = decoded.trim().to_string();
+                        continue;
+                    }
+                }
+            }
+        } else if let Some(payload) = cur.strip_prefix("ENCc1:") {
+            let norm = payload.trim().replace('-', "+").replace('_', "/");
+            let pad = (4 - (norm.len() % 4)) % 4;
+            let padded = format!("{norm}{}", "=".repeat(pad));
+            if let Ok(hex_bytes) = base64::engine::general_purpose::STANDARD.decode(&padded) {
+                if let Ok(hex_str) = String::from_utf8(hex_bytes) {
+                    let clean_hex = hex_str.trim();
+                    if let Ok(raw_bytes) = hex::decode(clean_hex) {
+                        let mut out = Vec::with_capacity(raw_bytes.len());
+                        for (i, b) in raw_bytes.iter().enumerate() {
+                            let s = salt_bytes[i % salt_bytes.len()];
+                            out.push(b ^ s ^ (((i * 31) & 0xff) as u8));
+                        }
+                        if let Ok(decoded) = String::from_utf8(out) {
+                            if decoded != cur {
+                                cur = decoded.trim().to_string();
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -740,31 +782,100 @@ pub fn unwrap_legacy_vault(raw: &str) -> String {
 }
 
 pub async fn load_servers_from_sql(pool: &MySqlPool) -> Result<Vec<FullServerRecord>, String> {
-    let rows = sqlx::query(
-        "SELECT `id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`,
-                `current_map`, `mission`, `players_online`, `max_players`, `server_fps`,
+    let rows = match sqlx::query(
+        "SELECT `id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `encrypted_credentials`,
+                `game_type`, `current_map`, `mission`, `players_online`, `max_players`, `server_fps`,
                 `uptime`, `version`, `is_online`, `query_latency_ms`, `last_query_time`,
                 `order_index`, `enabled`
          FROM `arma_servers` ORDER BY `order_index` ASC, `id` ASC",
     )
     .fetch_all(pool)
     .await
-    .map_err(|e| e.to_string())?;
+    {
+        Ok(r) => r,
+        Err(_) => sqlx::query(
+            "SELECT `id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`,
+                    `current_map`, `mission`, `players_online`, `max_players`, `server_fps`,
+                    `uptime`, `version`, `is_online`, `query_latency_ms`, `last_query_time`,
+                    `order_index`, `enabled`
+             FROM `arma_servers` ORDER BY `order_index` ASC, `id` ASC",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|e| e.to_string())?,
+    };
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
+        let mut ip = unwrap_legacy_vault(&r.try_get::<String, _>("ip").unwrap_or_default());
+        let mut port = r.try_get::<i32, _>("port").unwrap_or(2302).max(0) as u16;
+        let mut rcon_port = r.try_get::<i32, _>("rcon_port").unwrap_or(0).max(0) as u16;
+        let mut rcon_password = unwrap_legacy_vault(
+            &r.try_get::<Option<String>, _>("rcon_password")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
+
+        // Fallback to legacy v1 `encrypted_credentials` JSON blob when direct columns are empty/zero
+        if let Some(enc_raw) = r
+            .try_get::<Option<String>, _>("encrypted_credentials")
+            .ok()
+            .flatten()
+        {
+            if let Ok(cred_json) = serde_json::from_str::<Value>(&enc_raw) {
+                if ip.trim().is_empty() {
+                    if let Some(v) = cred_json.get("ip").and_then(|x| x.as_str()) {
+                        let u = unwrap_legacy_vault(v);
+                        if !u.trim().is_empty() {
+                            ip = u;
+                        }
+                    }
+                }
+                if port == 0 {
+                    if let Some(v) = cred_json.get("port") {
+                        let p = v
+                            .as_u64()
+                            .or_else(|| v.as_str().and_then(|s| unwrap_legacy_vault(s).parse().ok()))
+                            .unwrap_or(0);
+                        if p > 0 && p <= 65535 {
+                            port = p as u16;
+                        }
+                    }
+                }
+                if rcon_port == 0 {
+                    if let Some(v) = cred_json.get("rconPort").or_else(|| cred_json.get("rcon_port")) {
+                        let rp = v
+                            .as_u64()
+                            .or_else(|| v.as_str().and_then(|s| unwrap_legacy_vault(s).parse().ok()))
+                            .unwrap_or(0);
+                        if rp > 0 && rp <= 65535 {
+                            rcon_port = rp as u16;
+                        }
+                    }
+                }
+                if rcon_password.trim().is_empty() {
+                    if let Some(v) = cred_json
+                        .get("rconPassword")
+                        .or_else(|| cred_json.get("rcon_password"))
+                        .and_then(|x| x.as_str())
+                    {
+                        let u = unwrap_legacy_vault(v);
+                        if !u.trim().is_empty() {
+                            rcon_password = u;
+                        }
+                    }
+                }
+            }
+        }
+
         out.push(FullServerRecord {
             id: r.try_get("id").unwrap_or_default(),
             name: r.try_get("name").unwrap_or_default(),
-            ip: unwrap_legacy_vault(&r.try_get::<String, _>("ip").unwrap_or_default()),
-            port: r.try_get::<i32, _>("port").unwrap_or(2302) as u16,
-            rcon_port: r.try_get::<i32, _>("rcon_port").unwrap_or(2306) as u16,
-            rcon_password: unwrap_legacy_vault(
-                &r.try_get::<Option<String>, _>("rcon_password")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-            ),
+            ip,
+            port: if port == 0 { 2302 } else { port },
+            rcon_port,
+            rcon_password,
             game_type: r.try_get::<Option<String>, _>("game_type").ok().flatten().unwrap_or_else(|| "Arma 3".into()),
             current_map: r.try_get::<Option<String>, _>("current_map").ok().flatten().unwrap_or_default(),
             mission: r.try_get::<Option<String>, _>("mission").ok().flatten().unwrap_or_default(),
