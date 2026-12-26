@@ -374,3 +374,22 @@ CREATE TABLE IF NOT EXISTS `admin_revoked_sessions` (
   INDEX `idx_revoked_admin` (`admin_id`),
   INDEX `idx_revoked_exp` (`expires_at_ms`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 21. Кластерная аренда лидера HA Active/Standby (гарантирует 1 активного RCON-бота и планировщика)
+CREATE TABLE IF NOT EXISTS `arma_scheduler_leader_lease` (
+  `lease_key` VARCHAR(64) PRIMARY KEY,
+  `leader_id` VARCHAR(128) NOT NULL,
+  `leader_host` VARCHAR(255) NOT NULL DEFAULT '',
+  `lease_until` DATETIME NOT NULL,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 22. Атомарная дедупликация слотов выполнения автосообщений и RCON-команд при переключении лидера
+CREATE TABLE IF NOT EXISTS `scheduled_task_claims` (
+  `task_id` VARCHAR(64) NOT NULL,
+  `slot_key` VARCHAR(64) NOT NULL,
+  `claimed_by` VARCHAR(128) NOT NULL DEFAULT '',
+  `claimed_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`task_id`, `slot_key`),
+  INDEX `idx_task_claims_time` (`claimed_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
