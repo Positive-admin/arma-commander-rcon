@@ -1068,6 +1068,20 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
     }
   }, [subScreen, loadAdminChatFromDb]);
 
+  // Auto-fetch mission list via RCON when opening «Карты, сценарии и RCON»
+  useEffect(() => {
+    if (subScreen !== 'missions_control' || !currentServer || !onFetchServerMissions) return;
+    if ((serverMissionsMap[currentServer.id] || []).length > 0) return;
+    let cancelled = false;
+    setLoadingMissions(true);
+    void onFetchServerMissions(currentServer).finally(() => {
+      if (!cancelled) setLoadingMissions(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [subScreen, currentServer?.id]);
+
   // Merge DB admin chat messages with live incoming SSE/WS admin_team messages
   const mergedAdminChatItems = useMemo(() => {
     const map = new Map<string, ChatMessage>();

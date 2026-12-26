@@ -5492,6 +5492,54 @@ export default function App() {
     }
   };
 
+  const [isLoadingPcMissions, setIsLoadingPcMissions] = useState(false);
+
+  const fetchServerMissionsViaRcon = useCallback(
+    async (srv: ArmaServer, silent = false): Promise<string[]> => {
+      setIsLoadingPcMissions(true);
+      try {
+        const res = await executeRealRconCommand(srv, 'missions', { forceReauth: false });
+        if (!res.authenticated && !res.success) {
+          if (!silent) {
+            showToast(
+              `Не удалось получить список карт (${srv.name}): ${res.error || 'нет связи с RCON'}`
+            );
+          }
+          return [];
+        }
+        const raw = String(
+          (res.commandResults && res.commandResults['missions']) ||
+            res.response ||
+            (res as any).output ||
+            ''
+        ).trim();
+        const parsed = Array.from(
+          new Set(
+            raw
+              .split(/\r?\n/)
+              .map(line => line.trim())
+              .filter(
+                line =>
+                  line &&
+                  !line.toLowerCase().startsWith('missions on server') &&
+                  !line.startsWith('---') &&
+                  !/^\(\d+\s+missions/i.test(line)
+              )
+              .map(line => line.replace(/\.pbo$/i, '').trim())
+              .filter(Boolean)
+          )
+        );
+        if (parsed.length > 0) {
+          setServerMissionsMap(prev => ({ ...prev, [srv.id]: parsed }));
+        }
+        return parsed;
+      } finally {
+        setIsLoadingPcMissions(false);
+      }
+    },
+    []
+  );
+
   const executeChangeMapSubmitNow = async () => {
     if (!currentServer || !currentUser) return;
 
@@ -16910,25 +16958,7 @@ export default function App() {
           onUpdateMobileAlerts={updateMobileAlertSettings}
           serverMissionsMap={serverMissionsMap}
           forbiddenNicksConfig={forbiddenNicksConfig}
-          onFetchServerMissions={async (srv) => {
-            const res = await executeRealRconCommand(srv, 'missions');
-            const raw = String(res.response || '').trim();
-            const parsed = raw
-              .split(/\r?\n/)
-              .map((line) => line.trim())
-              .filter(
-                (line) =>
-                  line &&
-                  !line.toLowerCase().startsWith('missions on server') &&
-                  !line.startsWith('---')
-              )
-              .map((line) => line.replace(/\.pbo$/i, '').trim())
-              .filter(Boolean);
-            if (parsed.length > 0) {
-              setServerMissionsMap((prev) => ({ ...prev, [srv.id]: parsed }));
-            }
-            return parsed;
-          }}
+          onFetchServerMissions={async (srv) => fetchServerMissionsViaRcon(srv, false)}
           onExecuteScheduledTask={async (task) => {
             await executeScheduledTask(task);
           }}
@@ -16996,10 +17026,63 @@ export default function App() {
             })
           }
           onSendChatOrRcon={async (srv, text, isRawCommand) => {
-            const cmd = isRawCommand ? text : `say -1 [${currentUser.nickname}]: ${text}`;
-            const res = await executeRealRconCommand(srv, cmd);
-            if (res.success && res.authenticated) {
-              showToast(isRawCommand ? `RCON выполнено: ${text}` : `Сообщение доставлено на ${srv.name}`);
+            const cleanText = String(text || '').trim();
+            if (!cleanText) return;
+            const isMissionCmd = isRawCommand && cleanText.toLowerCase().startsWith('#mission ');
+            const missionName = isMissionCmd ? cleanText.slice('#mission '.length).trim() : '';
+            const cmdsToRun = isMissionCmd
+              ? [
+                  `say -1 [RCON ${currentUser.nickname}]: Смена миссии на ${missionName}...`,
+                  `#mission ${missionName}`,
+                ]
+              : [isRawCommand ? cleanText : `say -1 [${currentUser.nickname}]: ${cleanText}`];
+
+            const res = await executeRealRconCommand(srv, cmdsToRun);
+            const ok = Boolean(res.success && res.authenticated);
+
+            logChatMessage({
+              serverId: srv.id,
+              serverName: srv.name,
+              channel: 'admin',
+              senderName: `[Админ ${currentUser.nickname}]`,
+              senderGuid: 'admin-console',
+              message: isRawCommand
+                ? `[RCON ЗАПРОС]: ${cleanText}`
+                : `${cleanText} ${
+                    ok
+                      ? '✓ [Доставлено в системный чат игры]'
+                      : `⚠ [Не доставлено: ${res.error || 'нет связи с RCON'}]`
+                  }`,
+              timestamp: Date.now(),
+              createdAt: new Date().toISOString(),
+              rconLatencyMs: res.latencyMs,
+            }).catch(() => {});
+
+            if (ok && isRawCommand && res.response) {
+              logChatMessage({
+                serverId: srv.id,
+                serverName: srv.name,
+                channel: 'admin',
+                senderName: '[ОТВЕТ СЕРВЕРА RCON]',
+                senderGuid: 'rcon-engine',
+                message: res.response,
+                timestamp: Date.now() + 1,
+                createdAt: new Date().toISOString(),
+                rconLatencyMs: res.latencyMs,
+              }).catch(() => {});
+            }
+
+            if (ok) {
+              showToast(
+                isMissionCmd
+                  ? `Миссия «${missionName}» запущена на ${srv.name}`
+                  : isRawCommand
+                  ? `RCON выполнено: ${cleanText}`
+                  : `Сообщение доставлено на ${srv.name}`
+              );
+              if (isMissionCmd) {
+                setTimeout(() => void handleRefreshAllServers(), 2500);
+              }
             } else {
               showToast(`Не доставлено (RCON): ${res.error || 'нет подтверждения от BattlEye'}`);
             }
@@ -17515,6 +17598,16 @@ export default function App() {
                       setSelectedNewMission(knownMissions.length > 0 ? knownMissions[0] : 'custom');
                       setShowChangeMapModal(true);
                       handleRefreshServerQuery();
+                      void fetchServerMissionsViaRcon(currentServer, true).then(list => {
+                        if (list.length > 0 && knownMissions.length === 0) {
+                          setSelectedNewMission(list[0]);
+                          setCustomMissionInput(list[0]);
+                          const dotIdx = list[0].lastIndexOf('.');
+                          if (dotIdx > 0) {
+                            setCustomMapInput(list[0].substring(dotIdx + 1));
+                          }
+                        }
+                      });
                     }}
                     className="px-2 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/40 font-sans font-bold flex items-center space-x-1 cursor-pointer"
                     data-tooltip={`Сменить карту или миссию на сервере ${currentServer.name}`}
@@ -34202,9 +34295,32 @@ function createWindow() {
 
               {/* Mission Selection from Real Server BattlEye `missions` output */}
               <div className="space-y-1.5">
-                <label className="text-slate-300 font-semibold uppercase tracking-wider text-[11px]">
-                  Миссия (.pbo) с вашего сервера (по данным RCON `missions`):
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-slate-300 font-semibold uppercase tracking-wider text-[11px]">
+                    Миссия (.pbo) с вашего сервера (по данным RCON `missions`):
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isLoadingPcMissions}
+                    onClick={() => {
+                      void fetchServerMissionsViaRcon(currentServer, false).then(list => {
+                        if (list.length > 0) {
+                          showToast(`Загружено миссий с сервера: ${list.length}`);
+                          if (selectedNewMission === 'custom') {
+                            setSelectedNewMission(list[0]);
+                            setCustomMissionInput(list[0]);
+                            const dotIdx = list[0].lastIndexOf('.');
+                            if (dotIdx > 0) setCustomMapInput(list[0].substring(dotIdx + 1));
+                          }
+                        }
+                      });
+                    }}
+                    className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-black border border-amber-500/40 text-[10px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingPcMissions ? 'animate-spin' : ''}`} />
+                    <span>{isLoadingPcMissions ? 'Загрузка...' : 'Загрузить с сервера'}</span>
+                  </button>
+                </div>
                 {(() => {
                   const serverMissions = serverMissionsMap[currentServer.id] || [];
                   const effectiveMissionSelectVal = serverMissions.includes(selectedNewMission)

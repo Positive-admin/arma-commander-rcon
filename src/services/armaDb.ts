@@ -4525,6 +4525,7 @@ export async function executeRealRconCommand(
       encryptedPort: server.encryptedPort,
       encryptedRconPort: plainRconPort > 0 ? String(plainRconPort) : undefined,
       encryptedRconPassword: plainRconPassword ? server.encryptedRconPassword : undefined,
+      command: cmdArray[0] || '',
       commands: cmdArray,
       forceReconnect: Boolean(options.forceReauth),
       isAutomated: Boolean(options.isAutomated),
@@ -4534,10 +4535,19 @@ export async function executeRealRconCommand(
 
     let result = await callRconBridge<any>('/api/rcon/command', payload);
     const isAuthenticated = Boolean(result.authenticated || result.success);
+    const normalizedResponse =
+      typeof result?.response === 'string'
+        ? result.response
+        : typeof result?.output === 'string'
+        ? result.output
+        : '';
 
     const totalElapsedMs = Math.max(1, Date.now() - startMs);
     result = {
       ...result,
+      response: normalizedResponse,
+      commandResults: result?.commandResults && typeof result.commandResults === 'object' ? result.commandResults : {},
+      serverMessages: Array.isArray(result?.serverMessages) ? result.serverMessages : [],
       latencyMs: Math.max(1, Number(result?.latencyMs) || totalElapsedMs),
     };
 
@@ -4687,7 +4697,10 @@ export async function executeRconKickPlayer(
       }
     }
 
-    const slotToken = resolvedSlot !== null ? String(resolvedSlot) : '{SLOT}';
+    const hasRealGuid = isRealBattlEyeGuidClient(player.guid);
+    // STRICT GUID-FIRST: when a real BattlEye GUID is known, ALWAYS let the Rust server
+    // verify the live BattlEye `players` table strictly by GUID before kicking (never trust cached slotId!).
+    const slotToken = hasRealGuid ? '{SLOT}' : resolvedSlot !== null ? String(resolvedSlot) : '{SLOT}';
     const isBattlEyeAutoKick = Boolean(options?.broadcastAsBattlEye) || adminNickname === 'BattlEye';
     const shouldAnnounce = options?.announceGlobalChat !== false;
     const cmds = [`kick ${slotToken} ${reason}`];
@@ -4700,7 +4713,10 @@ export async function executeRconKickPlayer(
     }
 
     const kickRes = await executeRealRconCommand(server, cmds, {
-      targetPlayer: resolvedSlot === null ? player : undefined,
+      targetPlayer:
+        slotToken === '{SLOT}'
+          ? ({ ...player, slotId: undefined, requireLiveVerification: hasRealGuid } as any)
+          : undefined,
     });
     if (resolvedSlot === null && typeof kickRes.resolvedSlotId === 'number') {
       resolvedSlot = kickRes.resolvedSlotId;
@@ -4771,6 +4787,42 @@ export function isRealBattlEyeGuidClient(rawGuid?: string | null): boolean {
   );
 }
 
+export function isValidRealPlayerIpClient(rawIp?: string | null): boolean {
+  const ip = String(rawIp || '').trim();
+  if (!ip) return false;
+  const parts = ip.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map(p => (/^\d{1,3}$/.test(p) ? Number(p) : -1));
+  if (nums.some(n => n < 0 || n > 255)) return false;
+  if (nums[0] === 0 || nums[0] === 127 || nums[0] >= 224) return false;
+  if (nums[0] === 169 && nums[1] === 254) return false;
+  if (ip === '0.0.0.0' || ip === '255.255.255.255') return false;
+  // Reject any configured game server's own IP so we never ban or record our own server
+  for (const s of mariaStore.servers || []) {
+    const sIp = resolveServerPlainIp(s);
+    if (sIp && sIp.trim() === ip) return false;
+  }
+  return true;
+}
+
+function resolveRealPlayerIpFromLocalDossiers(guid?: string | null, fallbackIp?: string | null): string {
+  if (isValidRealPlayerIpClient(fallbackIp)) return String(fallbackIp).trim();
+  const cleanGuid = String(guid || '').trim().toLowerCase();
+  if (isRealBattlEyeGuidClient(cleanGuid)) {
+    const dos = (mariaStore.dossiers || []).find(
+      d => String(d?.playerGuid || '').trim().toLowerCase() === cleanGuid
+    );
+    if (dos) {
+      if (isValidRealPlayerIpClient(dos.lastIp)) return String(dos.lastIp).trim();
+      for (const item of Array.isArray(dos.allIps) ? dos.allIps : []) {
+        const ipStr = typeof item === 'string' ? item : String((item as any)?.ip || '');
+        if (isValidRealPlayerIpClient(ipStr)) return ipStr.trim();
+      }
+    }
+  }
+  return '';
+}
+
 export async function executeRconBanPlayer(
   server: ArmaServer,
   params: {
@@ -4801,8 +4853,8 @@ export async function executeRconBanPlayer(
   try {
     const cleanGuid = String(params.playerGuid || '').trim();
     const hasRealGuid = isRealBattlEyeGuidClient(cleanGuid);
-    const cleanIp = String(params.targetIp || '').trim();
-    const hasValidIp = Boolean(cleanIp && cleanIp !== '0.0.0.0' && cleanIp !== '127.0.0.1');
+    const cleanIp = resolveRealPlayerIpFromLocalDossiers(cleanGuid, params.targetIp);
+    const hasValidIp = isValidRealPlayerIpClient(cleanIp);
 
     const mins = Math.max(0, Math.round(params.rconMinutes || 0));
     const cleanReason = (params.reason || 'Нарушение правил').trim();
@@ -4823,23 +4875,25 @@ export async function executeRconBanPlayer(
 
     // 2. CRITICAL SAFETY RULE:
     // NEVER send `ban <cachedSlot>` when banning by GUID or IP!
-    // In BattlEye, `ban <slot#>` bans WHOEVER currently occupies `<slot#>` (which can be a completely
-    // different innocent player if the target disconnected, was offline with slotId=0, or slots shifted!).
-    // Instead:
-    //   - Always use exact `addBan <GUID>` and/or `addBan <IP>`
-    //   - Persist via `writeBans` + `loadBans`
-    //   - Kick via `kick {SLOT}` ONLY after the server verifies the live slot's GUID on the current `players` table!
+    // Always use exact `addBan <GUID>` and/or `addBan <REAL_IP>` (with server-side GUID->IP lookup if needed),
+    // persist via `writeBans` + `loadBans`, and kick via `kick {SLOT}` ONLY after strict GUID verification!
     let addedDirectBan = false;
     if ((params.banType === 'guid' || params.banType === 'both') && hasRealGuid) {
       commandsExecuted.push(`addBan ${cleanGuid} ${mins} ${battlEyeBanReason}`);
       addedDirectBan = true;
     }
-    if ((params.banType === 'ip' || params.banType === 'both') && hasValidIp) {
-      commandsExecuted.push(`addBan ${cleanIp} ${mins} ${battlEyeBanReason}`);
-      addedDirectBan = true;
+    if (params.banType === 'ip' || params.banType === 'both') {
+      if (hasValidIp) {
+        commandsExecuted.push(`addBan ${cleanIp} ${mins} ${battlEyeBanReason}`);
+        addedDirectBan = true;
+      } else if (hasRealGuid) {
+        // Ask Rust server to resolve the player's real IP strictly by GUID from live BattlEye `players` or MariaDB
+        commandsExecuted.push(`addBan {REAL_IP} ${mins} ${battlEyeBanReason}`);
+        addedDirectBan = true;
+      }
     }
     if (!addedDirectBan) {
-      // Fallback ONLY when neither a real GUID nor a valid IP exists (e.g. unverified/A2S player)
+      // Fallback ONLY when neither a real GUID nor a valid IP exists
       commandsExecuted.push(`ban {SLOT} ${mins} ${battlEyeBanReason}`);
     }
     commandsExecuted.push('writeBans');
@@ -5695,11 +5749,16 @@ export async function sendPrivateRconMessageToPlayer(
       }
     }
 
+    const hasRealGuid = isRealBattlEyeGuidClient(player.guid);
     const formattedDirectMsg = `[ЛС от Админа ${adminNickname} -> ${player.name}]: ${messageText}`;
-    const targetSlotToken = foundSlot !== null ? String(foundSlot) : '{SLOT}';
+    // STRICT GUID-FIRST: always resolve live slot by exact GUID on the server before `say <slot>`
+    const targetSlotToken = hasRealGuid ? '{SLOT}' : foundSlot !== null ? String(foundSlot) : '{SLOT}';
     const rconCmd = `say ${targetSlotToken} ${formattedDirectMsg}`;
     const res = await executeRealRconCommand(server, [rconCmd], {
-      targetPlayer: foundSlot === null ? player : undefined,
+      targetPlayer:
+        targetSlotToken === '{SLOT}'
+          ? ({ ...player, slotId: undefined, requireLiveVerification: hasRealGuid } as any)
+          : undefined,
     });
     if (resolvedSlot === null && typeof res.resolvedSlotId === 'number') {
       resolvedSlot = res.resolvedSlotId;
@@ -9739,19 +9798,28 @@ export function computePlayerEffectiveBanCount(
 
 export async function addBan(ban: Omit<BanRecord, 'id'>) {
   const id = `ban-${Date.now()}`;
-  const newBan: BanRecord = { ...ban, id };
+  const bGuidRaw = (ban.playerGuid || ban.targetGuid || '').trim();
+  const bRealGuid = isRealBattlEyeGuidClient(bGuidRaw) ? bGuidRaw.toLowerCase() : '';
+  const bSteam = (ban.steamId || '').trim();
+  const rawIp = (ban.targetIp || ban.ipAddress || '').trim();
+  const bIp = resolveRealPlayerIpFromLocalDossiers(bRealGuid, rawIp);
+  const bNameLower = (ban.playerName || '').trim().toLowerCase();
+  const nowIso = ban.bannedAt || new Date().toISOString();
+
+  const newBan: BanRecord = {
+    ...ban,
+    id,
+    playerGuid: bRealGuid || undefined,
+    targetGuid: bRealGuid || undefined,
+    targetIp: bIp || undefined,
+    ipAddress: bIp || undefined,
+  };
   recentlyDeletedBanIds.delete(id);
   recentlyModifiedBans.set(id, { ban: newBan, timestamp: Date.now() });
 
   mariaStore.bans.unshift(newBan);
   notifyBanListeners();
 
-  const bGuidRaw = (ban.playerGuid || ban.targetGuid || '').trim();
-  const bRealGuid = isRealBattlEyeGuidClient(bGuidRaw) ? bGuidRaw.toLowerCase() : '';
-  const bSteam = (ban.steamId || '').trim();
-  const bIp = (ban.targetIp || ban.ipAddress || '').trim();
-  const bNameLower = (ban.playerName || '').trim().toLowerCase();
-  const nowIso = ban.bannedAt || new Date().toISOString();
   const resolvedServerName =
     ban.serverName ||
     (ban.serverId && ban.serverId !== 'all'
@@ -9774,8 +9842,8 @@ export async function addBan(ban: Omit<BanRecord, 'id'>) {
     serverId: ban.serverId,
     serverName: resolvedServerName,
     playerName: ban.playerName,
-    targetGuid: bRealGuid ? bGuidRaw : undefined,
-    targetIp: bIp && bIp !== '0.0.0.0' ? bIp : undefined,
+    targetGuid: bRealGuid || undefined,
+    targetIp: bIp || undefined,
     active: true,
   };
 
@@ -9834,16 +9902,17 @@ export async function addBan(ban: Omit<BanRecord, 'id'>) {
     mariaStore.dossiers[dossierIdx] = updatedDossier;
     notifyDossierListeners();
     savePlayerDossier(updatedDossier).catch(() => {});
-  } else if (bRealGuid || bNameLower) {
-    const canonicalGuid = ban.playerGuid || ban.targetGuid || `ban-guid-${Date.now()}`;
+  } else if (bRealGuid) {
+    // STRICT: only create a new dossier when we have a real verified BattlEye GUID (never create `ban-guid-*` or `0.0.0.0` dummies!)
+    const realValidIp = resolveRealPlayerIpFromLocalDossiers(bRealGuid, bIp);
     const newDossier: PlayerDossier = {
-      id: `dos-${canonicalGuid.substring(0, 16)}`,
-      playerGuid: canonicalGuid,
+      id: `dos-${bRealGuid.substring(0, 16)}`,
+      playerGuid: bRealGuid,
       steamId: ban.steamId || '',
       currentNickname: ban.playerName || 'Unknown',
       allNicknames: [{ name: ban.playerName || 'Unknown', lastUsed: nowIso }],
-      allIps: bIp && bIp !== '0.0.0.0' ? [{ ip: bIp, lastUsed: nowIso, country: 'RU' }] : [],
-      lastIp: bIp || '0.0.0.0',
+      allIps: realValidIp ? [{ ip: realValidIp, lastUsed: nowIso, country: 'RU' }] : [],
+      lastIp: realValidIp || '',
       country: 'RU',
       firstSeen: nowIso,
       lastSeen: nowIso,
@@ -9863,9 +9932,14 @@ export async function addBan(ban: Omit<BanRecord, 'id'>) {
     savePlayerDossier(newDossier).catch(() => {});
   }
 
-  await mutateMariaDBRemote('addBan', newBan);
-  broadcastRealtimeDbEvent('ban:mutation', { action: 'add', ban: newBan }, { banId: id }).catch(() => {});
-  return newBan;
+  const sanitizedBan: BanRecord = {
+    ...newBan,
+    targetGuid: bRealGuid || undefined,
+    targetIp: resolveRealPlayerIpFromLocalDossiers(bRealGuid, bIp) || undefined,
+  };
+  await mutateMariaDBRemote('addBan', sanitizedBan);
+  broadcastRealtimeDbEvent('ban:mutation', { action: 'add', ban: sanitizedBan }, { banId: id }).catch(() => {});
+  return sanitizedBan;
 }
 
 export async function updateBanRecord(ban: BanRecord) {

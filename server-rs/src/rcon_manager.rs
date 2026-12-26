@@ -425,6 +425,9 @@ pub async fn execute_rcon_on_server(
 ) -> Result<String, String> {
     let is_reforger = is_reforger_server_descriptor(Some(&srv.game_type), Some(&srv.name));
     let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Пустая RCON-команда отклонена".to_string());
+    }
     if is_reforger && trimmed.to_ascii_lowercase().starts_with("say ") {
         return Ok("Arma Reforger: say -1 пропущен".to_string());
     }

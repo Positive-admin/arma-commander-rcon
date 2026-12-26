@@ -1475,6 +1475,73 @@ async fn rcon_connect_and_query_handler(
     Json(rcon_manager::inspect_server_once(&state, &target).await).into_response()
 }
 
+fn extract_rcon_commands_from_body(body: &Value) -> Vec<String> {
+    let mut cmds = Vec::new();
+    if let Some(arr) = body.get("commands").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    cmds.push(t.to_string());
+                }
+            }
+        }
+    }
+    if cmds.is_empty() {
+        if let Some(single) = body.get("command").and_then(|v| v.as_str()) {
+            let t = single.trim();
+            if !t.is_empty() {
+                cmds.push(t.to_string());
+            }
+        }
+    }
+    cmds
+}
+
+fn match_live_player_strict<'a>(
+    players: &'a [arma_rcon_core::parsers::ParsedPlayer],
+    target_guid: &str,
+    target_name: &str,
+    target_ip: &str,
+) -> Option<&'a arma_rcon_core::parsers::ParsedPlayer> {
+    let g_clean = target_guid.trim().to_ascii_lowercase();
+    let has_real_guid = db::is_valid_battleye_guid(&g_clean);
+
+    // STRICT GUID-FIRST RULE:
+    // Whenever a real BattlEye/Reforger GUID is provided, match EXCLUSIVELY by that exact GUID.
+    // Never fall back to nickname or IP if the GUID is offline — prevents ever hitting an innocent player.
+    if has_real_guid {
+        return players
+            .iter()
+            .find(|p| p.guid.trim().to_ascii_lowercase() == g_clean);
+    }
+
+    // Fallback ONLY when no real GUID exists (e.g. unverified/connecting player)
+    let n_clean = target_name.trim().to_lowercase();
+    if !n_clean.is_empty() {
+        if let Some(p) = players.iter().find(|p| p.name.trim().to_lowercase() == n_clean) {
+            return Some(p);
+        }
+    }
+    let ip_clean = target_ip.trim();
+    if db::is_valid_player_ip(ip_clean, &[]) {
+        if let Some(p) = players.iter().find(|p| p.ip.trim() == ip_clean) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn match_live_slot_from_players(
+    players: &[arma_rcon_core::parsers::ParsedPlayer],
+    target_guid: &str,
+    target_name: &str,
+    target_ip: &str,
+) -> Option<u32> {
+    match_live_player_strict(players, target_guid, target_name, target_ip).map(|p| p.slot_id)
+}
+
 async fn rcon_command_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1490,12 +1557,22 @@ async fn rcon_command_handler(
         .or_else(|| body.get("id"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let cmd_str = body
-        .get("command")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let cmds = extract_rcon_commands_from_body(&body);
+    if cmds.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "success": false,
+                "authenticated": false,
+                "error": "Не передана RCON-команда (command / commands пусты)",
+                "response": "",
+                "output": "",
+                "commandResults": {},
+                "serverMessages": []
+            })),
+        )
+            .into_response();
+    }
 
     let srv_from_db = if !srv_id.is_empty() {
         if let Some(pool) = state.db_pool.read().await.clone() {
@@ -1516,7 +1593,12 @@ async fn rcon_command_handler(
         ip: body.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(2302) as u16,
         rcon_port: body.get("rconPort").and_then(|v| v.as_u64()).unwrap_or(2306) as u16,
-        rcon_password: body.get("rconPassword").or_else(|| body.get("password")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        rcon_password: body
+            .get("rconPassword")
+            .or_else(|| body.get("password"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         game_type: body.get("gameType").and_then(|v| v.as_str()).unwrap_or("Arma 3").to_string(),
         current_map: String::new(),
         mission: String::new(),
@@ -1532,37 +1614,211 @@ async fn rcon_command_handler(
         enabled: true,
     });
 
-    match rcon_manager::execute_rcon_on_server(&state, &target, &cmd_str).await {
-        Ok(out) => {
-            state
-                .record_audit(
-                    Some(&admin),
-                    "rcon:command",
-                    "arma_server",
-                    srv_id,
-                    &target.name,
-                    &cmd_str,
-                    &client_ip_from_headers(&headers),
-                )
-                .await;
-            if cmd_str.to_ascii_lowercase().starts_with("kick ") {
-                webhooks::dispatch_webhook_event(
-                    state.clone(),
-                    webhooks::WebhookEventKind::Kick,
-                    format!("👢 Кик игрока на сервере {}", target.name),
-                    format!("Команда: {cmd_str}\nАдминистратор: {}", admin.nickname),
-                    0xF59E0B,
-                );
-            }
-            Json(json!({
-                "success": true,
-                "authenticated": true,
-                "output": out,
-            }))
-            .into_response()
+    let started = std::time::Instant::now();
+    let mut command_results = serde_json::Map::new();
+    let mut outputs: Vec<String> = Vec::new();
+    let client_ip = client_ip_from_headers(&headers);
+
+    let blocked_server_ips: Vec<String> = if let Some(pool) = state.db_pool.read().await.clone() {
+        let mut list = db::load_configured_server_ips(&pool).await;
+        if !target.ip.trim().is_empty() && !list.iter().any(|x| x == target.ip.trim()) {
+            list.push(target.ip.trim().to_string());
         }
-        Err(e) => Json(json!({ "success": false, "authenticated": false, "error": e })).into_response(),
+        list
+    } else if !target.ip.trim().is_empty() {
+        vec![target.ip.trim().to_string()]
+    } else {
+        Vec::new()
+    };
+
+    // Resolve live BattlEye `{SLOT}` & verified `{REAL_IP}` strictly by player GUID
+    let needs_slot = cmds.iter().any(|c| c.contains("{SLOT}"));
+    let needs_real_ip = cmds.iter().any(|c| {
+        c.contains("{REAL_IP}")
+            || c.to_ascii_lowercase().starts_with("addban 0.0.0.0 ")
+            || c.to_ascii_lowercase().starts_with("addban 127.0.0.1 ")
+    });
+    let mut resolved_slot_id: Option<u32> = None;
+    let mut resolved_real_ip: Option<String> = None;
+
+    let effective_cmds: Vec<String> = if needs_slot || needs_real_ip {
+        let tp = body.get("targetPlayer");
+        let tp_guid = tp.and_then(|v| v.get("guid")).and_then(|v| v.as_str()).unwrap_or("");
+        let tp_name = tp.and_then(|v| v.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+        let tp_ip = tp
+            .and_then(|v| v.get("ipAddress").or_else(|| v.get("ip")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let require_live = tp
+            .and_then(|v| v.get("requireLiveVerification"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let fallback_slot = tp
+            .and_then(|v| v.get("slotId"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+
+        if let Ok(raw_players) = rcon_manager::execute_rcon_on_server(&state, &target, "players").await {
+            command_results.insert("players".to_string(), Value::String(raw_players.clone()));
+            let parsed = arma_rcon_core::parsers::parse_players_output(&raw_players);
+            if let Some(matched_p) = match_live_player_strict(&parsed, tp_guid, tp_name, tp_ip) {
+                resolved_slot_id = Some(matched_p.slot_id);
+                if db::is_valid_player_ip(&matched_p.ip, &blocked_server_ips) {
+                    resolved_real_ip = Some(matched_p.ip.trim().to_string());
+                }
+            }
+        }
+        if resolved_slot_id.is_none() && !require_live && !db::is_valid_battleye_guid(tp_guid) {
+            resolved_slot_id = fallback_slot;
+        }
+        if resolved_real_ip.is_none() && db::is_valid_player_ip(tp_ip, &blocked_server_ips) {
+            resolved_real_ip = Some(tp_ip.trim().to_string());
+        }
+        if resolved_real_ip.is_none() && db::is_valid_battleye_guid(tp_guid) {
+            if let Some(pool) = state.db_pool.read().await.clone() {
+                resolved_real_ip =
+                    db::resolve_real_player_ip_from_db(&pool, tp_guid, &blocked_server_ips).await;
+            }
+        }
+
+        let mut built: Vec<String> = Vec::with_capacity(cmds.len());
+        for raw_c in &cmds {
+            let mut c = raw_c.clone();
+            // Rewrite accidental placeholder IP bans to {REAL_IP} so they never ban 0.0.0.0 / 127.0.0.1
+            if c.to_ascii_lowercase().starts_with("addban 0.0.0.0 ") {
+                c = format!("addBan {{REAL_IP}} {}", c[15..].trim());
+            } else if c.to_ascii_lowercase().starts_with("addban 127.0.0.1 ") {
+                c = format!("addBan {{REAL_IP}} {}", c[17..].trim());
+            }
+            if c.contains("{REAL_IP}") {
+                if let Some(ref ip_val) = resolved_real_ip {
+                    c = c.replace("{REAL_IP}", ip_val);
+                } else {
+                    // Never send invalid IP ban; skip cleanly (GUID ban will still apply)
+                    continue;
+                }
+            }
+            if c.contains("{SLOT}") {
+                if let Some(slot) = resolved_slot_id {
+                    c = c.replace("{SLOT}", &slot.to_string());
+                } else {
+                    // Player is offline: skip live-only {SLOT} commands (e.g. kick {SLOT} during offline GUID ban)
+                    continue;
+                }
+            }
+            // Extra safety: never allow `addBan <blocked_server_ip>` or `addBan 0.0.0.0`
+            if c.to_ascii_lowercase().starts_with("addban ") {
+                let parts: Vec<&str> = c.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let target_tok = parts[1];
+                    if target_tok.contains('.')
+                        && !db::is_valid_player_ip(target_tok, &blocked_server_ips)
+                    {
+                        continue;
+                    }
+                }
+            }
+            built.push(c);
+        }
+
+        if built.is_empty() {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            return Json(json!({
+                "success": false,
+                "authenticated": false,
+                "error": if needs_slot {
+                    "Игрок с таким GUID не найден в живом списке BattlEye (возможно, уже вышел с сервера)"
+                } else {
+                    "Не удалось определить реальный IP игрока для IP-бана (пустышка 0.0.0.0 отклонена)"
+                },
+                "output": "",
+                "response": "",
+                "commandResults": Value::Object(command_results),
+                "serverMessages": [],
+                "resolvedSlotId": serde_json::Value::Null,
+                "resolvedIp": resolved_real_ip,
+                "latencyMs": elapsed_ms,
+            }))
+            .into_response();
+        }
+        built
+    } else {
+        // Even for direct commands without placeholders, block accidental `addBan 0.0.0.0` / `addBan <serverIp>`
+        cmds.iter()
+            .filter(|c| {
+                if c.to_ascii_lowercase().starts_with("addban ") {
+                    let parts: Vec<&str> = c.split_whitespace().collect();
+                    if parts.len() >= 2 && parts[1].contains('.') {
+                        return db::is_valid_player_ip(parts[1], &blocked_server_ips);
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    };
+
+    for cmd_str in &effective_cmds {
+        match rcon_manager::execute_rcon_on_server(&state, &target, cmd_str).await {
+            Ok(out) => {
+                command_results.insert(cmd_str.clone(), Value::String(out.clone()));
+                if !out.trim().is_empty() {
+                    outputs.push(out);
+                }
+                state
+                    .record_audit(
+                        Some(&admin),
+                        "rcon:command",
+                        "arma_server",
+                        srv_id,
+                        &target.name,
+                        cmd_str,
+                        &client_ip,
+                    )
+                    .await;
+                if cmd_str.to_ascii_lowercase().starts_with("kick ") {
+                    webhooks::dispatch_webhook_event(
+                        state.clone(),
+                        webhooks::WebhookEventKind::Kick,
+                        format!("👢 Кик игрока на сервере {}", target.name),
+                        format!("Команда: {cmd_str}\nАдминистратор: {}", admin.nickname),
+                        0xF59E0B,
+                    );
+                }
+            }
+            Err(e) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let partial = outputs.join("\n");
+                return Json(json!({
+                    "success": false,
+                    "authenticated": false,
+                    "error": e,
+                    "output": partial,
+                    "response": partial,
+                    "commandResults": Value::Object(command_results),
+                    "serverMessages": [],
+                    "resolvedSlotId": resolved_slot_id,
+                    "latencyMs": elapsed_ms,
+                }))
+                .into_response();
+            }
+        }
     }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let combined = outputs.join("\n");
+    Json(json!({
+        "success": true,
+        "authenticated": true,
+        "output": combined,
+        "response": combined,
+        "commandResults": Value::Object(command_results),
+        "serverMessages": [],
+        "resolvedSlotId": resolved_slot_id,
+        "resolvedIp": resolved_real_ip,
+        "latencyMs": elapsed_ms,
+    }))
+    .into_response()
 }
 
 async fn rcon_peek_events_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2771,4 +3027,66 @@ pub async fn run_server_with_shutdown(
 
     append_server_log(&log_dir_final, "Server stopped gracefully");
     Ok(())
+}
+
+#[cfg(test)]
+mod rcon_handler_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_plural_commands_array_and_singular_command_and_rejects_empty() {
+        let plural = json!({
+            "serverId": "srv-1",
+            "commands": ["say -1 [Admin]: hello", "  #mission Altis_Evo  ", ""]
+        });
+        assert_eq!(
+            extract_rcon_commands_from_body(&plural),
+            vec!["say -1 [Admin]: hello", "#mission Altis_Evo"]
+        );
+
+        let singular = json!({ "serverId": "srv-1", "command": "missions" });
+        assert_eq!(extract_rcon_commands_from_body(&singular), vec!["missions"]);
+
+        let empty = json!({ "serverId": "srv-1", "commands": ["  "], "command": "" });
+        assert!(extract_rcon_commands_from_body(&empty).is_empty());
+
+        let players = vec![
+            arma_rcon_core::parsers::ParsedPlayer {
+                slot_id: 4,
+                ip: "198.51.100.10".into(),
+                port: 2304,
+                ping: 42,
+                guid: "abcdef1234567890abcdef1234567890".into(),
+                verified: true,
+                name: "TestPlayer".into(),
+                in_lobby: false,
+            },
+        ];
+        assert_eq!(
+            match_live_slot_from_players(&players, "ABCDEF1234567890ABCDEF1234567890", "", ""),
+            Some(4)
+        );
+        // STRICT GUID: if a real GUID does not match, NEVER match another player with same nickname!
+        assert_eq!(
+            match_live_slot_from_players(&players, "11111111111111111111111111111111", "TestPlayer", "198.51.100.10"),
+            None
+        );
+        assert_eq!(
+            match_live_slot_from_players(&players, "", "testplayer", ""),
+            Some(4)
+        );
+        assert_eq!(
+            match_live_slot_from_players(&players, "", "Other", "198.51.100.99"),
+            None
+        );
+        // Strict GUID and real IP validators
+        assert!(db::is_valid_battleye_guid("abcdef1234567890abcdef1234567890"));
+        assert!(!db::is_valid_battleye_guid("a2s-1234567890abcdef"));
+        assert!(!db::is_valid_battleye_guid("ban-guid-1700000000"));
+        assert!(!db::is_valid_battleye_guid("connecting-slot-0"));
+        assert!(db::is_valid_player_ip("198.51.100.10", &["203.0.113.5".into()]));
+        assert!(!db::is_valid_player_ip("0.0.0.0", &[]));
+        assert!(!db::is_valid_player_ip("127.0.0.1", &[]));
+        assert!(!db::is_valid_player_ip("203.0.113.5", &["203.0.113.5".into()]));
+    }
 }

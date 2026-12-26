@@ -418,6 +418,166 @@ pub async fn upsert_admin_in_sql(pool: &MySqlPool, admin: &AdminAccountRecord) -
 
 /// Upserts a live player into `arma_player_dossiers`, preserving and merging all nicknames,
 /// all IPs, and servers played under the single `player_guid`.
+/// Strict validator for real BattlEye (16–64 hex) or Arma Reforger UUID GUIDs.
+/// Rejects empty strings, dashes, and any synthetic placeholder GUIDs (`a2s-*`, `connecting-*`, `ban-guid-*`, etc.).
+pub fn is_valid_battleye_guid(raw: &str) -> bool {
+    let g = raw.trim().to_ascii_lowercase();
+    if g.len() < 16 || g.len() > 64 {
+        return false;
+    }
+    if g == "-"
+        || g == "unknown"
+        || g == "n/a"
+        || g == "system"
+        || g.starts_with("a2s-")
+        || g.starts_with("connecting-")
+        || g.starts_with("ban-guid-")
+        || g.starts_with("chat-")
+        || g.starts_with("manual-")
+        || g.starts_with("admin-")
+        || g.starts_with("rcon-")
+        || g.starts_with("be-")
+    {
+        return false;
+    }
+    let is_pure_hex = g.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_pure_hex {
+        return true;
+    }
+    // UUID format (8-4-4-4-12) used by Arma Reforger
+    let parts: Vec<&str> = g.split('-').collect();
+    parts.len() == 5
+        && parts[0].len() == 8
+        && parts[1].len() == 4
+        && parts[2].len() == 4
+        && parts[3].len() == 4
+        && parts[4].len() == 12
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Strict validator for real player IPv4 addresses.
+/// Rejects `0.0.0.0`, `127.x.x.x`, broadcast, link-local, multicast, non-IPv4, and any configured game server IP.
+pub fn is_valid_player_ip(raw: &str, blocked_server_ips: &[String]) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let octets = ip.octets();
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_broadcast()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || octets[0] == 0
+    {
+        return false;
+    }
+    if blocked_server_ips
+        .iter()
+        .any(|srv_ip| srv_ip.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn parse_and_clean_nicknames_json(raw: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(s) = raw else { return out };
+    let Ok(val) = serde_json::from_str::<Value>(s) else { return out };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            let candidate = if let Some(st) = item.as_str() {
+                st.trim()
+            } else if let Some(obj) = item.as_object() {
+                obj.get("name")
+                    .or_else(|| obj.get("nickname"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+            } else {
+                ""
+            };
+            if !candidate.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(candidate)) {
+                out.push(candidate.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_and_clean_ips_json(raw: Option<&str>, blocked_server_ips: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(s) = raw else { return out };
+    let Ok(val) = serde_json::from_str::<Value>(s) else { return out };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            let candidate = if let Some(st) = item.as_str() {
+                st.trim()
+            } else if let Some(obj) = item.as_object() {
+                obj.get("ip")
+                    .or_else(|| obj.get("ipAddress"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+            } else {
+                ""
+            };
+            if is_valid_player_ip(candidate, blocked_server_ips)
+                && !out.iter().any(|x: &String| x == candidate)
+            {
+                out.push(candidate.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub async fn load_configured_server_ips(pool: &MySqlPool) -> Vec<String> {
+    sqlx::query_scalar::<_, String>("SELECT DISTINCT `ip` FROM `arma_servers`")
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub async fn resolve_real_player_ip_from_db(
+    pool: &MySqlPool,
+    guid: &str,
+    blocked_server_ips: &[String],
+) -> Option<String> {
+    let clean_guid = guid.trim().to_ascii_lowercase();
+    if !is_valid_battleye_guid(&clean_guid) {
+        return None;
+    }
+    let row = sqlx::query(
+        "SELECT `last_ip`, `all_ips_json` FROM `arma_player_dossiers` WHERE LOWER(`player_guid`) = ? LIMIT 1",
+    )
+    .bind(&clean_guid)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+
+    if let Ok(Some(last_ip)) = row.try_get::<Option<String>, _>("last_ip") {
+        if is_valid_player_ip(&last_ip, blocked_server_ips) {
+            return Some(last_ip.trim().to_string());
+        }
+    }
+    let raw_all = row
+        .try_get::<Option<String>, _>("all_ips_json")
+        .ok()
+        .flatten();
+    let cleaned = parse_and_clean_ips_json(raw_all.as_deref(), blocked_server_ips);
+    cleaned.into_iter().next()
+}
+
 pub async fn upsert_live_player_dossier(
     pool: &MySqlPool,
     guid: &str,
@@ -431,9 +591,17 @@ pub async fn upsert_live_player_dossier(
 ) -> Result<(), String> {
     let clean_guid = guid.trim().to_ascii_lowercase();
     let clean_nick = nickname.trim();
-    if clean_guid.is_empty() || clean_guid == "-" || clean_nick.is_empty() {
+    // STRICT: never create or touch a dossier without a real verified BattlEye/Reforger GUID
+    if !is_valid_battleye_guid(&clean_guid) || clean_nick.is_empty() {
         return Ok(());
     }
+
+    let blocked_ips = load_configured_server_ips(pool).await;
+    let incoming_real_ip = if is_valid_player_ip(ip, &blocked_ips) {
+        Some(ip.trim().to_string())
+    } else {
+        None
+    };
 
     let existing = sqlx::query(
         "SELECT `all_nicknames_json`, `all_ips_json`, `servers_played_json`, `last_ip`
@@ -447,39 +615,36 @@ pub async fn upsert_live_player_dossier(
     let mut nicks: Vec<String> = Vec::new();
     let mut ips: Vec<String> = Vec::new();
     let mut servers: Vec<String> = Vec::new();
-    let mut prev_ip = String::new();
+    let mut prev_real_ip = String::new();
 
     if let Some(row) = existing {
-        if let Ok(Some(s)) = row.try_get::<Option<String>, _>("all_nicknames_json") {
-            if let Ok(v) = serde_json::from_str::<Vec<String>>(&s) {
-                nicks = v;
-            }
-        }
-        if let Ok(Some(s)) = row.try_get::<Option<String>, _>("all_ips_json") {
-            if let Ok(v) = serde_json::from_str::<Vec<String>>(&s) {
-                ips = v;
-            }
-        }
+        let raw_nicks = row.try_get::<Option<String>, _>("all_nicknames_json").ok().flatten();
+        nicks = parse_and_clean_nicknames_json(raw_nicks.as_deref());
+
+        let raw_ips = row.try_get::<Option<String>, _>("all_ips_json").ok().flatten();
+        ips = parse_and_clean_ips_json(raw_ips.as_deref(), &blocked_ips);
+
         if let Ok(Some(s)) = row.try_get::<Option<String>, _>("servers_played_json") {
             if let Ok(v) = serde_json::from_str::<Vec<String>>(&s) {
                 servers = v;
             }
         }
-        prev_ip = row
+        let stored_last = row
             .try_get::<Option<String>, _>("last_ip")
             .ok()
             .flatten()
             .unwrap_or_default();
+        if is_valid_player_ip(&stored_last, &blocked_ips) {
+            prev_real_ip = stored_last.trim().to_string();
+        } else if let Some(first_valid) = ips.first() {
+            prev_real_ip = first_valid.clone();
+        }
     }
 
     if !nicks.iter().any(|n| n.eq_ignore_ascii_case(clean_nick)) {
         nicks.push(clean_nick.to_string());
     }
-    let effective_ip = if !ip.trim().is_empty() {
-        ip.trim().to_string()
-    } else {
-        prev_ip
-    };
+    let effective_ip = incoming_real_ip.unwrap_or(prev_real_ip);
     if !effective_ip.is_empty() && !ips.iter().any(|x| x == &effective_ip) {
         ips.push(effective_ip.clone());
     }
@@ -1104,43 +1269,69 @@ pub async fn mutate_mariadb(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim()
-                .to_string();
-            let nick = str_field("currentNickname");
-            let ip = str_field("lastIp");
-            let nicks_json = payload.get("allNicknames").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
-            let ips_json = payload.get("allIps").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
-            let srvs_json = payload.get("serversPlayed").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
-            let ban_hist = payload.get("banHistory").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
-            let total_bans = payload.get("totalBans").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            sqlx::query(
-                "INSERT INTO `arma_player_dossiers`
-                 (`id`, `player_guid`, `steam_id`, `current_nickname`, `last_ip`, `country`, `all_nicknames_json`, `all_ips_json`, `servers_played_json`, `total_bans`, `ban_history_json`)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON DUPLICATE KEY UPDATE
-                   `current_nickname` = VALUES(`current_nickname`),
-                   `last_ip` = IF(VALUES(`last_ip`) <> '', VALUES(`last_ip`), `last_ip`),
-                   `all_nicknames_json` = VALUES(`all_nicknames_json`),
-                   `all_ips_json` = VALUES(`all_ips_json`),
-                   `servers_played_json` = VALUES(`servers_played_json`),
-                   `total_bans` = VALUES(`total_bans`),
-                   `ban_history_json` = VALUES(`ban_history_json`),
-                   `last_seen` = CURRENT_TIMESTAMP",
-            )
-            .bind(&guid)
-            .bind(&guid)
-            .bind(str_field("steamId"))
-            .bind(&nick)
-            .bind(&ip)
-            .bind(str_field("country"))
-            .bind(&nicks_json)
-            .bind(&ips_json)
-            .bind(&srvs_json)
-            .bind(total_bans)
-            .bind(&ban_hist)
-            .execute(&pool)
-            .await
-            .map(|_| json!({ "success": true, "guid": guid }))
-            .map_err(|e| e.to_string())
+                .to_ascii_lowercase();
+            // Reject dummy/synthetic GUIDs so no placeholder dossiers are ever persisted
+            if !is_valid_battleye_guid(&guid) {
+                Ok(json!({ "success": true, "skipped": true, "reason": "non-real GUID rejected" }))
+            } else {
+                let blocked_ips = load_configured_server_ips(&pool).await;
+                let nick = str_field("currentNickname");
+                let raw_ip = str_field("lastIp");
+                let raw_ips_str = payload.get("allIps").map(|v| v.to_string());
+                let mut clean_ips = parse_and_clean_ips_json(raw_ips_str.as_deref(), &blocked_ips);
+                let clean_last_ip = if is_valid_player_ip(&raw_ip, &blocked_ips) {
+                    let ip_s = raw_ip.trim().to_string();
+                    if !clean_ips.iter().any(|x| x == &ip_s) {
+                        clean_ips.insert(0, ip_s.clone());
+                    }
+                    ip_s
+                } else {
+                    clean_ips.first().cloned().unwrap_or_default()
+                };
+                let raw_nicks_str = payload.get("allNicknames").map(|v| v.to_string());
+                let mut clean_nicks = parse_and_clean_nicknames_json(raw_nicks_str.as_deref());
+                if !nick.trim().is_empty()
+                    && !clean_nicks.iter().any(|n| n.eq_ignore_ascii_case(nick.trim()))
+                {
+                    clean_nicks.insert(0, nick.trim().to_string());
+                }
+                let nicks_json = serde_json::to_string(&clean_nicks).unwrap_or_else(|_| "[]".into());
+                let ips_json = serde_json::to_string(&clean_ips).unwrap_or_else(|_| "[]".into());
+                let srvs_json = payload.get("serversPlayed").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                let ban_hist = payload.get("banHistory").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                let total_bans = payload.get("totalBans").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                sqlx::query(
+                    "INSERT INTO `arma_player_dossiers`
+                     (`id`, `player_guid`, `steam_id`, `current_nickname`, `last_ip`, `country`, `all_nicknames_json`, `all_ips_json`, `servers_played_json`, `total_bans`, `ban_history_json`)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                       `steam_id` = IF(VALUES(`steam_id`) <> '', VALUES(`steam_id`), `steam_id`),
+                       `country` = IF(VALUES(`country`) <> '', VALUES(`country`), `country`),
+                       `current_nickname` = VALUES(`current_nickname`),
+                       `last_ip` = IF(VALUES(`last_ip`) <> '', VALUES(`last_ip`), `last_ip`),
+                       `all_nicknames_json` = VALUES(`all_nicknames_json`),
+                       `all_ips_json` = VALUES(`all_ips_json`),
+                       `servers_played_json` = VALUES(`servers_played_json`),
+                       `total_bans` = VALUES(`total_bans`),
+                       `ban_history_json` = VALUES(`ban_history_json`),
+                       `last_seen` = CURRENT_TIMESTAMP",
+                )
+                .bind(&guid)
+                .bind(&guid)
+                .bind(str_field("steamId"))
+                .bind(&nick)
+                .bind(&clean_last_ip)
+                .bind(str_field("country"))
+                .bind(&nicks_json)
+                .bind(&ips_json)
+                .bind(&srvs_json)
+                .bind(total_bans)
+                .bind(&ban_hist)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true, "guid": guid }))
+                .map_err(|e| e.to_string())
+            }
         }
         "deleteDossier" => {
             let guid = payload
@@ -1167,6 +1358,8 @@ pub async fn mutate_mariadb(
             let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100).clamp(1, 500);
             let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
             let server_id = str_field("serverId").trim().to_string();
+            let time_range = str_field("timeRange").trim().to_ascii_lowercase();
+            let sort_by = str_field("sortBy").trim().to_ascii_lowercase();
             let mut where_sql = String::from(" WHERE 1=1");
             let mut binds: Vec<String> = Vec::new();
             if !server_id.is_empty() && !server_id.eq_ignore_ascii_case("all") {
@@ -1174,13 +1367,29 @@ pub async fn mutate_mariadb(
                 binds.push(server_id.clone());
                 binds.push(format!("%{server_id}%"));
             }
+            match time_range.as_str() {
+                "online" => where_sql.push_str(" AND `is_online` = 1"),
+                "24h" | "today" => where_sql.push_str(" AND `last_seen` >= DATE_SUB(NOW(), INTERVAL 1 DAY)"),
+                "7d" | "7days" | "week" => where_sql.push_str(" AND `last_seen` >= DATE_SUB(NOW(), INTERVAL 7 DAY)"),
+                "30d" | "30days" | "month" => where_sql.push_str(" AND `last_seen` >= DATE_SUB(NOW(), INTERVAL 30 DAY)"),
+                "banned" => where_sql.push_str(" AND `total_bans` > 0"),
+                _ => {}
+            }
             if !q.is_empty() {
                 let pattern = format!("%{q}%");
-                where_sql.push_str(" AND (`current_nickname` LIKE ? OR `player_guid` LIKE ? OR `last_ip` LIKE ? OR `all_nicknames_json` LIKE ? OR `all_ips_json` LIKE ?)");
-                for _ in 0..5 {
+                where_sql.push_str(" AND (`current_nickname` LIKE ? OR `player_guid` LIKE ? OR `steam_id` LIKE ? OR `last_ip` LIKE ? OR `all_nicknames_json` LIKE ? OR `all_ips_json` LIKE ?)");
+                for _ in 0..6 {
                     binds.push(pattern.clone());
                 }
             }
+
+            let order_sql = match sort_by.as_str() {
+                "totalbans" | "bans" => "ORDER BY `total_bans` DESC, `last_seen` DESC",
+                "playtime" | "totalplayminutes" => "ORDER BY `total_play_minutes` DESC, `last_seen` DESC",
+                "sessions" | "totalsessions" => "ORDER BY `total_sessions` DESC, `last_seen` DESC",
+                "nickname" | "name" => "ORDER BY `current_nickname` ASC",
+                _ => "ORDER BY `last_seen` DESC",
+            };
 
             let count_sql = format!("SELECT COUNT(*) FROM `arma_player_dossiers`{where_sql}");
             let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -1194,9 +1403,11 @@ pub async fn mutate_mariadb(
                         CAST(`first_seen` AS CHAR) AS first_seen_s,
                         CAST(`last_seen` AS CHAR) AS last_seen_s,
                         `total_bans`, `total_sessions`, `total_play_minutes`, `is_online`,
-                        `server_id`, `server_name`, `all_nicknames_json`, `all_ips_json`, `servers_played_json`
+                        `server_id`, `server_name`, `side`, `ping`, `slot_id`,
+                        `ban_count_reset_at`, `ban_history_json`,
+                        `all_nicknames_json`, `all_ips_json`, `servers_played_json`
                  FROM `arma_player_dossiers`{where_sql}
-                 ORDER BY `last_seen` DESC LIMIT ? OFFSET ?"
+                 {order_sql} LIMIT ? OFFSET ?"
             );
             let mut rq = sqlx::query(&rows_sql);
             for b in &binds {
@@ -1229,6 +1440,12 @@ pub async fn mutate_mariadb(
                                 .flatten()
                                 .and_then(|s| serde_json::from_str(&s).ok())
                                 .unwrap_or_else(|| json!([]));
+                            let ban_hist: Value = r
+                                .try_get::<Option<String>, _>("ban_history_json")
+                                .ok()
+                                .flatten()
+                                .and_then(|s| serde_json::from_str(&s).ok())
+                                .unwrap_or_else(|| json!([]));
                             json!({
                                 "id": guid.clone(),
                                 "playerGuid": guid.clone(),
@@ -1245,6 +1462,11 @@ pub async fn mutate_mariadb(
                                 "isOnlineNow": r.try_get::<i8, _>("is_online").unwrap_or(0) != 0,
                                 "serverId": r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_default(),
                                 "serverName": r.try_get::<Option<String>, _>("server_name").ok().flatten().unwrap_or_default(),
+                                "side": r.try_get::<Option<String>, _>("side").ok().flatten().unwrap_or_else(|| "BLUFOR".into()),
+                                "ping": r.try_get::<i32, _>("ping").unwrap_or(0),
+                                "slotId": r.try_get::<i32, _>("slot_id").unwrap_or(-1),
+                                "banCountResetAt": r.try_get::<Option<String>, _>("ban_count_reset_at").ok().flatten().unwrap_or_default(),
+                                "banHistory": ban_hist,
                                 "allNicknames": nicks,
                                 "allIps": ips,
                                 "serversPlayed": srvs,
@@ -1261,9 +1483,25 @@ pub async fn mutate_mariadb(
                 let s = str_field("id");
                 if s.is_empty() { format!("ban-{}", Utc::now().timestamp_millis()) } else { s }
             };
-            let target_guid = {
+            let raw_guid = {
                 let tg = str_field("targetGuid");
                 if tg.is_empty() { str_field("playerGuid") } else { tg }
+            };
+            let target_guid = if is_valid_battleye_guid(&raw_guid) {
+                raw_guid.trim().to_ascii_lowercase()
+            } else {
+                String::new()
+            };
+            let blocked_ips = load_configured_server_ips(&pool).await;
+            let raw_ip = str_field("targetIp");
+            let target_ip = if is_valid_player_ip(&raw_ip, &blocked_ips) {
+                raw_ip.trim().to_string()
+            } else if !target_guid.is_empty() {
+                resolve_real_player_ip_from_db(&pool, &target_guid, &blocked_ips)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                String::new()
             };
             let active = if payload.get("active").and_then(|v| v.as_bool()).unwrap_or(true) { 1i8 } else { 0i8 };
             sqlx::query(
@@ -1271,6 +1509,7 @@ pub async fn mutate_mariadb(
                  (`id`, `player_name`, `player_guid`, `ban_type`, `target_guid`, `target_ip`, `steam_id`, `reason`, `duration`, `admin_id`, `banned_by`, `expires_at`, `server_id`, `active`)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON DUPLICATE KEY UPDATE
+                   `target_ip` = IF(VALUES(`target_ip`) <> '', VALUES(`target_ip`), `target_ip`),
                    `reason` = VALUES(`reason`),
                    `duration` = VALUES(`duration`),
                    `expires_at` = VALUES(`expires_at`),
@@ -1281,7 +1520,7 @@ pub async fn mutate_mariadb(
             .bind(&target_guid)
             .bind(payload.get("banType").and_then(|v| v.as_str()).unwrap_or("guid"))
             .bind(&target_guid)
-            .bind(str_field("targetIp"))
+            .bind(&target_ip)
             .bind(str_field("steamId"))
             .bind(str_field("reason"))
             .bind(str_field("duration"))
@@ -1292,7 +1531,7 @@ pub async fn mutate_mariadb(
             .bind(active)
             .execute(&pool)
             .await
-            .map(|_| json!({ "success": true, "id": id }))
+            .map(|_| json!({ "success": true, "id": id, "targetGuid": target_guid, "targetIp": target_ip }))
             .map_err(|e| e.to_string())
         }
         "removeBan" => {
@@ -2199,6 +2438,7 @@ pub async fn mutate_mariadb(
         "batchImportDossiers" => {
             let mut imported_dossiers: u64 = 0;
             let mut imported_comments: u64 = 0;
+            let blocked_ips = load_configured_server_ips(&pool).await;
             if let Some(arr) = payload.get("dossiers").and_then(|v| v.as_array()) {
                 for d in arr {
                     let guid = d
@@ -2206,16 +2446,35 @@ pub async fn mutate_mariadb(
                         .or_else(|| d.get("guid"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .trim();
-                    if guid.is_empty() {
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !is_valid_battleye_guid(&guid) {
                         continue;
                     }
                     let nick = d.get("currentNickname").and_then(|v| v.as_str()).unwrap_or("Unknown");
-                    let ip = d.get("lastIp").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_ip = d.get("lastIp").and_then(|v| v.as_str()).unwrap_or("");
                     let steam = d.get("steamId").and_then(|v| v.as_str()).unwrap_or("");
                     let country = d.get("country").and_then(|v| v.as_str()).unwrap_or("");
-                    let nicks_json = d.get("allNicknames").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
-                    let ips_json = d.get("allIps").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
+                    let raw_nicks_str = d.get("allNicknames").map(|v| v.to_string());
+                    let mut clean_nicks = parse_and_clean_nicknames_json(raw_nicks_str.as_deref());
+                    if !nick.trim().is_empty()
+                        && !clean_nicks.iter().any(|n| n.eq_ignore_ascii_case(nick.trim()))
+                    {
+                        clean_nicks.insert(0, nick.trim().to_string());
+                    }
+                    let raw_ips_str = d.get("allIps").map(|v| v.to_string());
+                    let mut clean_ips = parse_and_clean_ips_json(raw_ips_str.as_deref(), &blocked_ips);
+                    let ip = if is_valid_player_ip(raw_ip, &blocked_ips) {
+                        let s = raw_ip.trim().to_string();
+                        if !clean_ips.iter().any(|x| x == &s) {
+                            clean_ips.insert(0, s.clone());
+                        }
+                        s
+                    } else {
+                        clean_ips.first().cloned().unwrap_or_default()
+                    };
+                    let nicks_json = serde_json::to_string(&clean_nicks).unwrap_or_else(|_| "[]".into());
+                    let ips_json = serde_json::to_string(&clean_ips).unwrap_or_else(|_| "[]".into());
                     let srvs_json = d.get("serversPlayed").map(|v| v.to_string()).unwrap_or_else(|| "[]".into());
                     let total_bans = d.get("totalBans").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                     if sqlx::query(
@@ -2230,11 +2489,11 @@ pub async fn mutate_mariadb(
                            `servers_played_json` = VALUES(`servers_played_json`),
                            `total_bans` = GREATEST(`total_bans`, VALUES(`total_bans`))",
                     )
-                    .bind(guid)
-                    .bind(guid)
+                    .bind(&guid)
+                    .bind(&guid)
                     .bind(steam)
                     .bind(nick)
-                    .bind(ip)
+                    .bind(&ip)
                     .bind(country)
                     .bind(&nicks_json)
                     .bind(&ips_json)
@@ -2307,12 +2566,52 @@ pub async fn mutate_mariadb(
         "deleteSingleBanFromHistory" => {
             let ban_id = str_field("banId");
             let id = if ban_id.is_empty() { str_field("id") } else { ban_id };
-            sqlx::query("DELETE FROM `player_bans` WHERE `id` = ?")
+            let p_guid = payload
+                .get("playerGuid")
+                .or_else(|| payload.get("guid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let _ = sqlx::query("DELETE FROM `player_bans` WHERE `id` = ?")
                 .bind(&id)
                 .execute(&pool)
-                .await
-                .map(|_| json!({ "success": true, "id": id }))
-                .map_err(|e| e.to_string())
+                .await;
+            let mut new_total: i32 = payload
+                .get("newTotalBans")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.max(0) as i32)
+                .unwrap_or(0);
+            if !p_guid.is_empty() {
+                if let Some(hist_val) = payload.get("banHistory") {
+                    let hist_str = hist_val.to_string();
+                    let _ = sqlx::query(
+                        "UPDATE `arma_player_dossiers` SET `total_bans` = ?, `ban_history_json` = ? WHERE `player_guid` = ?",
+                    )
+                    .bind(new_total)
+                    .bind(&hist_str)
+                    .bind(&p_guid)
+                    .execute(&pool)
+                    .await;
+                } else {
+                    let _ = sqlx::query(
+                        "UPDATE `arma_player_dossiers` SET `total_bans` = GREATEST(0, `total_bans` - 1) WHERE `player_guid` = ?",
+                    )
+                    .bind(&p_guid)
+                    .execute(&pool)
+                    .await;
+                    if let Ok(cnt) = sqlx::query_scalar::<_, i32>(
+                        "SELECT `total_bans` FROM `arma_player_dossiers` WHERE `player_guid` = ?",
+                    )
+                    .bind(&p_guid)
+                    .fetch_one(&pool)
+                    .await
+                    {
+                        new_total = cnt.max(0);
+                    }
+                }
+            }
+            Ok(json!({ "success": true, "id": id, "newTotalBans": new_total }))
         }
         "scanDatabaseDuplicatesAndInvalidIps" => {
             let bad_ips: i64 = sqlx::query_scalar(
@@ -2343,16 +2642,35 @@ pub async fn mutate_mariadb(
             .map(|r| r.rows_affected())
             .unwrap_or(0);
             let del_empty = sqlx::query(
-                "DELETE FROM `arma_player_dossiers` WHERE `player_guid` = '' OR `player_guid` = '-'",
+                "DELETE FROM `arma_player_dossiers`
+                 WHERE `player_guid` = '' OR `player_guid` = '-'
+                    OR LOWER(`player_guid`) LIKE 'a2s-%'
+                    OR LOWER(`player_guid`) LIKE 'connecting-%'
+                    OR LOWER(`player_guid`) LIKE 'ban-guid-%'
+                    OR LOWER(`player_guid`) LIKE 'chat-%'
+                    OR LOWER(`player_guid`) LIKE 'manual-%'",
             )
             .execute(&pool)
             .await
             .map(|r| r.rows_affected())
             .unwrap_or(0);
+            let cleaned_ips = sqlx::query(
+                "UPDATE `arma_player_dossiers` SET `last_ip` = '' WHERE `last_ip` IN ('0.0.0.0', '127.0.0.1', '255.255.255.255')",
+            )
+            .execute(&pool)
+            .await
+            .map(|r| r.rows_affected())
+            .unwrap_or(0);
+            let _ = sqlx::query(
+                "UPDATE `player_bans` SET `target_ip` = '' WHERE `target_ip` IN ('0.0.0.0', '127.0.0.1', '255.255.255.255')",
+            )
+            .execute(&pool)
+            .await;
             Ok(json!({
                 "success": true,
                 "removedSpamChats": del_spam,
                 "removedEmptyDossiers": del_empty,
+                "cleanedInvalidIps": cleaned_ips,
             }))
         }
         "optimizeDatabaseTables" => {
