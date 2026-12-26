@@ -300,7 +300,7 @@ pub struct AppState {
     pub ha_leader_status: Arc<RwLock<HaLeaderStatus>>,
     pub data_dir: PathBuf,
     pub updates_dir: PathBuf,
-    pub session_secret: Arc<String>,
+    pub session_secret: Arc<RwLock<String>>,
     pub http_client: reqwest::Client,
     pub sql_config: Arc<RwLock<SqlConnectionConfig>>,
     pub db_pool: Arc<RwLock<Option<MySqlPool>>>,
@@ -413,6 +413,10 @@ impl AppState {
             .entry(server_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    pub async fn session_secret_str(&self) -> String {
+        self.session_secret.read().await.clone()
     }
 
     pub fn load_or_create_session_secret(data_dir: &PathBuf) -> String {

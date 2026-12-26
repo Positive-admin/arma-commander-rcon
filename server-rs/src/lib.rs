@@ -59,11 +59,29 @@ fn client_ip_from_headers(headers: &HeaderMap) -> String {
 // HEALTH, STATUS, TELEMETRY & SERVER CONFIG
 // ============================================================================
 
+async fn build_cluster_summary_json(state: &AppState) -> Value {
+    let ha = state.ha_leader_status.read().await.clone();
+    let peers = if let Some(pool) = state.db_pool.read().await.clone() {
+        scheduler::load_live_ha_cluster_peers(&pool).await
+    } else {
+        Vec::new()
+    };
+    json!({
+        "serverId": state.instance_id.as_str(),
+        "role": if ha.is_leader { "primary" } else { "standby" },
+        "name": state.host_label.as_str(),
+        "activeLeaderId": ha.active_leader_id,
+        "activeLeaderHost": ha.active_leader_host,
+        "failoverServers": peers,
+    })
+}
+
 async fn health_handler(State(state): State<AppState>) -> Json<Value> {
     let mysql_ok = state.db_pool.read().await.is_some();
     let cfg = state.sql_config.read().await.clone();
     let upnp = state.upnp_state.read().await.clone();
     let ha_leader = state.ha_leader_status.read().await.clone();
+    let cluster = build_cluster_summary_json(&state).await;
     Json(json!({
         "ok": true,
         "mode": "server",
@@ -75,6 +93,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<Value> {
         "updateSourceType": cfg.update_source_type,
         "upnp": upnp,
         "haLeader": ha_leader,
+        "cluster": cluster,
     }))
 }
 
@@ -84,6 +103,7 @@ async fn server_status_handler(State(state): State<AppState>) -> Json<Value> {
     let sessions_count = state.live_sessions.read().await.len();
     let persistent_count = state.persistent_rcon.read().await.len();
     let ha_leader = state.ha_leader_status.read().await.clone();
+    let cluster = build_cluster_summary_json(&state).await;
     Json(json!({
         "ok": true,
         "mode": "server",
@@ -96,6 +116,7 @@ async fn server_status_handler(State(state): State<AppState>) -> Json<Value> {
         "persistentRconSessions": persistent_count,
         "listeningPort": state.listening_port,
         "haLeader": ha_leader,
+        "cluster": cluster,
     }))
 }
 
@@ -584,7 +605,8 @@ async fn auth_login_handler(
             let _ = upsert_admin_in_sql(&pool, &master).await;
         }
         state.rate_limiter.write().await.record_success(&rate_key);
-        let session_token = issue_session_token(&master, &state.session_secret);
+        let secret = state.session_secret_str().await;
+        let session_token = issue_session_token(&master, &secret);
         return Json(json!({
             "success": true,
             "account": master.sanitize_for_client(),
@@ -652,7 +674,8 @@ async fn auth_login_handler(
     }
 
     state.rate_limiter.write().await.record_success(&rate_key);
-    let session_token = issue_session_token(&found, &state.session_secret);
+    let secret = state.session_secret_str().await;
+    let session_token = issue_session_token(&found, &secret);
 
     state
         .record_audit(
@@ -713,7 +736,8 @@ async fn auth_first_login_handler(
     if let Some(pool) = state.db_pool.read().await.clone() {
         let _ = upsert_admin_in_sql(&pool, &updated).await;
     }
-    let session_token = issue_session_token(&updated, &state.session_secret);
+    let secret = state.session_secret_str().await;
+    let session_token = issue_session_token(&updated, &secret);
     Json(json!({
         "success": true,
         "account": updated.sanitize_for_client(),
@@ -727,10 +751,11 @@ async fn auth_verify_session_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    let secret = state.session_secret_str().await;
     if let Some(tok) = extract_token_from_headers(&headers)
         .or_else(|| body.get("sessionToken").and_then(|v| v.as_str()).map(|s| s.to_string()))
     {
-        if let Some((aid, _, _)) = verify_session_token(&tok, &state.session_secret) {
+        if let Some((aid, _, _)) = verify_session_token(&tok, &secret) {
             if let Some(acc) = state
                 .cached_admins
                 .read()
@@ -770,7 +795,7 @@ async fn auth_verify_session_handler(
                 }
             }
             if let Some(acc) = found_acc {
-                let session_token = issue_session_token(&acc, &state.session_secret);
+                let session_token = issue_session_token(&acc, &secret);
                 return Json(json!({
                     "success": true,
                     "account": acc.sanitize_for_client(),
@@ -821,7 +846,8 @@ async fn auth_emergency_recovery_handler(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    if !is_local && key_provided != state.session_secret.as_str() {
+    let secret = state.session_secret_str().await;
+    if !is_local && key_provided != secret.as_str() {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "success": false, "error": "Аварийное восстановление доступно локально с сервера или по Recovery Key" })),
@@ -2716,7 +2742,8 @@ async fn is_realtime_stream_authorized(
     let Some(token_str) = tok else {
         return false;
     };
-    auth::verify_session_token(&token_str, &state.session_secret).is_some()
+    let secret = state.session_secret_str().await;
+    auth::verify_session_token(&token_str, &secret).is_some()
 }
 
 async fn sse_events_handler(
@@ -2865,6 +2892,34 @@ fn append_server_log(data_dir: &PathBuf, line: &str) {
     }
 }
 
+/// Atomically synchronizes a single cluster-wide HMAC session signing secret in MySQL
+/// (`arma_kv_settings` key `cluster_session_secret`) so desktop & Android clients seamlessly
+/// fail over between Ведущий and any Ведомый server without losing their admin login session.
+async fn sync_cluster_session_secret(
+    pool: &sqlx::MySqlPool,
+    data_dir: &std::path::Path,
+    local_secret: &str,
+) -> String {
+    let payload = json!({ "secret": local_secret }).to_string();
+    let _ = sqlx::query(
+        "INSERT IGNORE INTO `arma_kv_settings` (`setting_key`, `setting_value`) VALUES ('cluster_session_secret', ?)",
+    )
+    .bind(&payload)
+    .execute(pool)
+    .await;
+
+    if let Some(val) = load_kv_json(pool, "cluster_session_secret").await {
+        if let Some(shared) = val.get("secret").and_then(|v| v.as_str()) {
+            let trimmed = shared.trim();
+            if trimmed.len() >= 32 {
+                let _ = std::fs::write(data_dir.join(".session-secret"), trimmed);
+                return trimmed.to_string();
+            }
+        }
+    }
+    local_secret.to_string()
+}
+
 pub async fn run_server_with_shutdown(
     opts: ServerLaunchOptions,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -2883,7 +2938,7 @@ pub async fn run_server_with_shutdown(
         ),
     );
 
-    let session_secret = AppState::load_or_create_session_secret(&data_dir);
+    let mut session_secret = AppState::load_or_create_session_secret(&data_dir);
     let mut sql_cfg = AppState::load_persisted_sql_config(&data_dir);
     let mut initial_runtime_json = AppState::load_persisted_runtime_config(&data_dir, port);
     let http_client = reqwest::Client::builder()
@@ -2988,6 +3043,12 @@ pub async fn run_server_with_shutdown(
         last_checked_at: String::new(),
     };
 
+    // Sync a shared HMAC cluster session secret via MySQL so clients failing over from
+    // Ведущий to any Ведомый stay authenticated seamlessly with zero re-login prompts!
+    if let Some(pool) = &initial_pool {
+        session_secret = sync_cluster_session_secret(pool, &data_dir, &session_secret).await;
+    }
+
     let state = AppState {
         started_at: Utc::now(),
         listening_port: port,
@@ -2996,7 +3057,7 @@ pub async fn run_server_with_shutdown(
         ha_leader_status: Arc::new(RwLock::new(initial_ha_status)),
         data_dir,
         updates_dir,
-        session_secret: Arc::new(session_secret),
+        session_secret: Arc::new(RwLock::new(session_secret)),
         http_client,
         sql_config: Arc::new(RwLock::new(sql_cfg)),
         db_pool: Arc::new(RwLock::new(initial_pool)),
@@ -3092,6 +3153,9 @@ pub async fn run_server_with_shutdown(
                         }
                         *st_db.db_pool.write().await = Some(pool.clone());
                         *st_db.last_mysql_error.write().await = None;
+                        let cur_sec = st_db.session_secret_str().await;
+                        let synced_sec = sync_cluster_session_secret(&pool, &st_db.data_dir, &cur_sec).await;
+                        *st_db.session_secret.write().await = synced_sec;
                         let _ = scheduler::try_acquire_or_renew_leader_lease(&pool, &st_db).await;
                         info!("Auto-reconnected to MariaDB after boot/outage — full 24/7 services active");
                         append_server_log(

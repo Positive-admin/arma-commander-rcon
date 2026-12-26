@@ -168,7 +168,8 @@ pub async fn require_admin(
         )
     })?;
 
-    let (aid, _login, _role) = verify_session_token(&token, &state.session_secret).ok_or_else(|| {
+    let secret = state.session_secret_str().await;
+    let (aid, _login, _role) = verify_session_token(&token, &secret).ok_or_else(|| {
         (
             StatusCode::UNAUTHORIZED,
             "Сессия недействительна или истекла. Выполните вход повторно.".to_string(),

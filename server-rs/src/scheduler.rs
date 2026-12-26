@@ -146,7 +146,103 @@ pub async fn try_acquire_or_renew_leader_lease(pool: &MySqlPool, state: &AppStat
             .await;
     }
 
+    // Heartbeat this node's endpoint in MySQL (`ha_node:<instance_id>`) so all desktop/mobile clients
+    // and peer servers automatically discover every live Ведущий / Ведомый node for zero-config failover!
+    let upnp_snap = state.upnp_state.read().await.clone();
+    let advertised_ip = if !upnp_snap.external_ip.trim().is_empty() {
+        upnp_snap.external_ip.trim().to_string()
+    } else if !upnp_snap.local_ip.trim().is_empty() && upnp_snap.local_ip != "127.0.0.1" {
+        upnp_snap.local_ip.trim().to_string()
+    } else {
+        String::new()
+    };
+    let advertised_url = if !advertised_ip.is_empty() {
+        format!("http://{advertised_ip}:{}", state.listening_port)
+    } else {
+        String::new()
+    };
+    let local_url = if !upnp_snap.local_ip.trim().is_empty() && upnp_snap.local_ip != "127.0.0.1" {
+        format!("http://{}:{}", upnp_snap.local_ip.trim(), state.listening_port)
+    } else {
+        String::new()
+    };
+    let node_payload = json!({
+        "id": self_id,
+        "name": self_host,
+        "url": advertised_url,
+        "localUrl": local_url,
+        "port": state.listening_port,
+        "role": if is_leader { "primary" } else { "standby" },
+        "isLeader": is_leader,
+        "priority": if is_leader { 1 } else { 10 },
+        "status": "online",
+        "lastHeartbeatAt": Utc::now().timestamp_millis(),
+    });
+    let _ = crate::db::save_kv_json(pool, &format!("ha_node:{self_id}"), &node_payload).await;
+
     is_leader
+}
+
+/// Loads all live HA cluster nodes (Ведущий + Ведомые) registered in MySQL within the last 90 seconds,
+/// merged with any manually configured `server_cluster_config.peers`.
+pub async fn load_live_ha_cluster_peers(pool: &MySqlPool) -> Vec<Value> {
+    let now_ms = Utc::now().timestamp_millis();
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Ok(rows) = sqlx::query(
+        "SELECT `setting_key`, `setting_value` FROM `arma_kv_settings` WHERE `setting_key` LIKE 'ha_node:%'",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        for r in rows {
+            let key: String = r.try_get("setting_key").unwrap_or_default();
+            let raw: String = r.try_get("setting_value").unwrap_or_default();
+            if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                let hb = v.get("lastHeartbeatAt").and_then(|x| x.as_i64()).unwrap_or(0);
+                if now_ms.saturating_sub(hb) > 90_000 {
+                    // Prune stale dead nodes older than 5 minutes
+                    if now_ms.saturating_sub(hb) > 300_000 {
+                        let _ = sqlx::query("DELETE FROM `arma_kv_settings` WHERE `setting_key` = ?")
+                            .bind(&key)
+                            .execute(pool)
+                            .await;
+                    }
+                    continue;
+                }
+                let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let local_url = v.get("localUrl").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let primary_candidate = if !url.is_empty() { url } else { local_url.clone() };
+                if !primary_candidate.is_empty() && seen_urls.insert(primary_candidate.to_ascii_lowercase()) {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("url".into(), json!(primary_candidate));
+                        obj.insert("source".into(), json!("api"));
+                    }
+                    out.push(v);
+                }
+            }
+        }
+    }
+
+    // Also include any manually configured peers from `server_cluster_config`
+    if let Some(cfg) = load_kv_json(pool, "server_cluster_config").await {
+        if let Some(peers) = cfg.get("peers").and_then(|x| x.as_array()) {
+            for p in peers {
+                let u = p.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                if !u.is_empty() && seen_urls.insert(u.to_ascii_lowercase()) {
+                    out.push(p.clone());
+                }
+            }
+        }
+    }
+
+    out.sort_by_key(|v| {
+        let is_leader = v.get("isLeader").and_then(|x| x.as_bool()).unwrap_or(false);
+        let prio = v.get("priority").and_then(|x| x.as_i64()).unwrap_or(50);
+        (if is_leader { 0 } else { 1 }, prio)
+    });
+    out
 }
 
 /// Forces THIS Control Server instance to immediately take over the HA Active Leader lease

@@ -282,12 +282,44 @@ export function ingestServerClusterTopology(
   const originResolved =
     currentBase || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3000');
 
-  clientClusterState.primaryUrl = normalizeServerBaseUrl(originResolved) || originResolved;
+  if (!clientClusterState.primaryUrl) {
+    clientClusterState.primaryUrl = normalizeServerBaseUrl(originResolved) || originResolved;
+  }
   clientClusterState.activeUrl = currentBase || getClientServerBaseUrl();
-  clientClusterState.activeRole = 'primary';
-  clientClusterState.activeName = String(cluster.name || 'Основной сервер');
-  clientClusterState.isFailoverActive = false;
-  clientClusterState.failoverServers = [];
+  clientClusterState.activeRole = cluster.role === 'standby' ? 'standby' : 'primary';
+  clientClusterState.activeName = String(
+    cluster.name || (clientClusterState.activeRole === 'primary' ? 'Ведущий сервер' : 'Ведомый сервер')
+  );
+  clientClusterState.isFailoverActive =
+    Boolean(clientClusterState.primaryUrl) &&
+    normalizeServerBaseUrl(clientClusterState.activeUrl) !==
+      normalizeServerBaseUrl(clientClusterState.primaryUrl);
+
+  const incomingPeers = Array.isArray(cluster.failoverServers) ? cluster.failoverServers : [];
+  const mergedMap = new Map<string, ClusterFailoverServer>();
+  for (const prev of clientClusterState.failoverServers) {
+    const norm = normalizeServerBaseUrl(prev.url);
+    if (norm) mergedMap.set(norm, { ...prev, url: norm });
+  }
+  for (const raw of incomingPeers) {
+    const norm = normalizeServerBaseUrl(raw?.url);
+    if (!norm) continue;
+    mergedMap.set(norm, {
+      id: String(raw.id || norm),
+      name: String(raw.name || norm),
+      url: norm,
+      role: raw.role === 'primary' ? 'primary' : 'standby',
+      priority: typeof raw.priority === 'number' ? raw.priority : 10,
+      source: raw.source || 'api',
+      status: raw.status === 'offline' ? 'offline' : 'online',
+      lastHeartbeatAt: raw.lastHeartbeatAt,
+      latencyMs: raw.latencyMs,
+      metrics: raw.metrics,
+    });
+  }
+  clientClusterState.failoverServers = Array.from(mergedMap.values()).sort(
+    (a, b) => (a.role === 'primary' ? 0 : 1) - (b.role === 'primary' ? 0 : 1) || a.priority - b.priority
+  );
 
   emitClusterStateChange();
 }
@@ -704,19 +736,100 @@ export async function switchActiveClusterServer(
 }
 
 /**
- * Single-flight automatic failover across known backup servers (and back to Primary if needed).
+ * Single-flight automatic failover across all live HA cluster servers (Ведущий / Ведомые).
+ * When the current Control Server becomes unreachable, probes every known peer from MySQL HA
+ * auto-discovery (and primaryUrl), prefers the newly elected Active Leader, and switches seamlessly.
  */
-export async function failoverToAvailableServer(_reason = 'Основной сервер недоступен'): Promise<{
+export async function failoverToAvailableServer(reason = 'Ведущий сервер недоступен'): Promise<{
   switched: boolean;
   newBaseUrl?: string;
   serverName?: string;
   isPrimary?: boolean;
 }> {
-  void inFlightFailoverPromise;
-  void lastFailoverAttemptAt;
-  void getCurrentNormalizedEndpoint;
-  void quickProbeStatusUrl;
-  return { switched: false };
+  if (inFlightFailoverPromise) {
+    return inFlightFailoverPromise;
+  }
+  const now = Date.now();
+  if (now - lastFailoverAttemptAt < 2500) {
+    return { switched: false };
+  }
+  lastFailoverAttemptAt = now;
+
+  inFlightFailoverPromise = (async () => {
+    try {
+      const currentUrl = normalizeServerBaseUrl(getCurrentNormalizedEndpoint());
+      const candidates: Array<{ url: string; name: string; priority: number }> = [];
+      const seen = new Set<string>();
+      if (currentUrl) seen.add(currentUrl);
+
+      const addCandidate = (rawUrl?: string, name?: string, priority = 10) => {
+        const norm = normalizeServerBaseUrl(rawUrl);
+        if (!norm || seen.has(norm)) return;
+        seen.add(norm);
+        candidates.push({ url: norm, name: name || norm, priority });
+      };
+
+      for (const peer of clientClusterState.failoverServers) {
+        addCandidate(
+          peer.url,
+          peer.name,
+          peer.role === 'primary' ? 1 : (peer.priority || 10)
+        );
+      }
+      if (clientClusterState.primaryUrl) {
+        addCandidate(clientClusterState.primaryUrl, 'Основной сервер', 5);
+      }
+
+      if (candidates.length === 0) {
+        return { switched: false };
+      }
+
+      candidates.sort((a, b) => a.priority - b.priority);
+
+      // Probe all candidates in parallel to find the fastest live server (preferring the new Active Leader)
+      const probes = await Promise.all(
+        candidates.map(async (c) => {
+          const probe = await quickProbeStatusUrl(c.url, 2500);
+          return { candidate: c, probe };
+        })
+      );
+
+      const healthy = probes
+        .filter((p) => p.probe.ok)
+        .sort((a, b) => {
+          const aLeader = a.probe.data?.haLeader?.isLeader ? 0 : 1;
+          const bLeader = b.probe.data?.haLeader?.isLeader ? 0 : 1;
+          return aLeader - bLeader || a.probe.latencyMs - b.probe.latencyMs;
+        });
+
+      const best = healthy[0];
+      if (!best) {
+        return { switched: false };
+      }
+
+      const sw = await switchActiveClusterServer(best.candidate.url, {
+        reason,
+        isManual: false,
+        persist: false,
+      });
+      if (!sw.switched) {
+        return { switched: false };
+      }
+
+      return {
+        switched: true,
+        newBaseUrl: best.candidate.url,
+        serverName: best.probe.data?.cluster?.name || best.candidate.name,
+        isPrimary: Boolean(best.probe.data?.haLeader?.isLeader),
+      };
+    } catch {
+      return { switched: false };
+    } finally {
+      inFlightFailoverPromise = null;
+    }
+  })();
+
+  return inFlightFailoverPromise;
 }
 
 const primaryRecoveryTimer: any = null;
