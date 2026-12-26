@@ -69,6 +69,7 @@ import {
   normalizeServerBaseUrl,
   getClientClusterState,
   subscribeClientClusterState,
+  subscribeActiveAdminAuthContext,
   setActiveAdminAuthContext,
   getActiveAdminAuthHeaders,
   type ClientClusterState,
@@ -9134,14 +9135,23 @@ export default function App() {
       stopAndroidBackgroundService();
       return;
     }
-    syncConfigToAndroidNative({
-      mobileAlerts: mobileAlertSettings,
-      masterEnabled: adminNotificationSettings.masterEnabled,
-      onlyOtherAdmins: adminNotificationSettings.onlyOtherAdmins,
-      adminNickname: currentUser.nickname || currentUser.login || '',
-      watchlistEnabled: Boolean(currentUiAnimations.watchlistEnabled),
-      watchlistKeywords: currentUiAnimations.watchlistKeywords || [],
-    });
+    const pushNow = () => {
+      syncConfigToAndroidNative({
+        mobileAlerts: mobileAlertSettings,
+        masterEnabled: adminNotificationSettings.masterEnabled,
+        onlyOtherAdmins: adminNotificationSettings.onlyOtherAdmins,
+        adminNickname: currentUser.nickname || currentUser.login || '',
+        watchlistEnabled: Boolean(currentUiAnimations.watchlistEnabled),
+        watchlistKeywords: currentUiAnimations.watchlistKeywords || [],
+      });
+    };
+    pushNow();
+    const unsubAuth = subscribeActiveAdminAuthContext(pushNow);
+    const unsubCluster = subscribeClientClusterState(pushNow);
+    return () => {
+      unsubAuth();
+      unsubCluster();
+    };
   }, [
     currentUser,
     mobileAlertSettings,

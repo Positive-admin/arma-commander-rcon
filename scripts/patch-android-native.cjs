@@ -35,11 +35,32 @@ for (const file of ktFiles) {
   console.log(`[patch-android-native] Installed Kotlin file: ${file}`);
 }
 
-// 2. Patch AndroidManifest.xml
+// 2. Create res/xml/network_security_config.xml to guarantee cleartext HTTP (http://<ip>:3000) on Android 9-16
+const xmlDir = path.join(androidAppMain, 'res', 'xml');
+fs.mkdirSync(xmlDir, { recursive: true });
+const netSecPath = path.join(xmlDir, 'network_security_config.xml');
+fs.writeFileSync(
+  netSecPath,
+  `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
+`,
+  'utf8'
+);
+console.log(`[patch-android-native] Wrote ${netSecPath}`);
+
+// 3. Patch AndroidManifest.xml
 let manifest = fs.readFileSync(manifestPath, 'utf8');
 
 const requiredPermissions = [
   'android.permission.INTERNET',
+  'android.permission.ACCESS_NETWORK_STATE',
   'android.permission.VIBRATE',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.FOREGROUND_SERVICE',
@@ -61,12 +82,44 @@ if (permLinesToAdd.length > 0) {
   console.log(`[patch-android-native] Added ${permLinesToAdd.length} permissions to AndroidManifest.xml`);
 }
 
-if (!manifest.includes('android:usesCleartextTraffic')) {
+// CRITICAL: Tauri 2 generates android:usesCleartextTraffic="${usesCleartextTraffic}" which resolves to "false" in release!
+// Always force it to literal "true" AND attach @xml/network_security_config.
+if (/android:usesCleartextTraffic\s*=\s*"[^"]*"/.test(manifest)) {
+  manifest = manifest.replace(
+    /android:usesCleartextTraffic\s*=\s*"[^"]*"/g,
+    'android:usesCleartextTraffic="true"'
+  );
+  console.log('[patch-android-native] Forced existing android:usesCleartextTraffic="true" (replaced placeholder)');
+} else {
   manifest = manifest.replace(
     /<application\b/,
     '<application android:usesCleartextTraffic="true"'
   );
-  console.log('[patch-android-native] Enabled android:usesCleartextTraffic="true"');
+  console.log('[patch-android-native] Added android:usesCleartextTraffic="true"');
+}
+
+if (!manifest.includes('android:networkSecurityConfig')) {
+  manifest = manifest.replace(
+    /<application\b/,
+    '<application android:networkSecurityConfig="@xml/network_security_config"'
+  );
+  console.log('[patch-android-native] Attached android:networkSecurityConfig="@xml/network_security_config"');
+}
+
+// Also patch build.gradle.kts manifestPlaceholders["usesCleartextTraffic"] if present
+const gradlePath = path.join(repoRoot, 'src-tauri', 'gen', 'android', 'app', 'build.gradle.kts');
+if (fs.existsSync(gradlePath)) {
+  let gradleText = fs.readFileSync(gradlePath, 'utf8');
+  if (gradleText.includes('usesCleartextTraffic')) {
+    const updatedGradle = gradleText.replace(
+      /(manifestPlaceholders\["usesCleartextTraffic"\]\s*=\s*)"false"/g,
+      '$1"true"'
+    );
+    if (updatedGradle !== gradleText) {
+      fs.writeFileSync(gradlePath, updatedGradle, 'utf8');
+      console.log('[patch-android-native] Patched build.gradle.kts usesCleartextTraffic="true" for release');
+    }
+  }
 }
 
 const componentsToInsert = [];

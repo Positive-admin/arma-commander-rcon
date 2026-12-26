@@ -13,8 +13,16 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
 
 class ArmaBackgroundService : Service() {
@@ -131,14 +139,43 @@ class ArmaBackgroundService : Service() {
         }
     }
 
+    private fun configureTrustSelfSignedIfHttps(conn: HttpURLConnection) {
+        if (conn !is HttpsURLConnection) return
+        try {
+            val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            })
+            val sc = SSLContext.getInstance("TLS")
+            sc.init(null, trustAll, SecureRandom())
+            conn.sslSocketFactory = sc.socketFactory
+            conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun runSseLoop() {
-        var backoffMs = 4000L
+        var backoffMs = 3000L
         while (running.get()) {
             val cfg = ArmaNativeConfig.load(this)
-            if (!cfg.backgroundServiceEnabled || cfg.serverUrl.isBlank()) {
-                break
+            val baseUrl = cfg.serverUrl.trim().trimEnd('/')
+            if (!cfg.backgroundServiceEnabled || baseUrl.isBlank() || baseUrl.contains("tauri.localhost", ignoreCase = true)) {
+                ArmaAppState.isSseConnected.set(false)
+                updateForegroundStatus("Ожидание адреса сервера...")
+                try {
+                    Thread.sleep(5000L)
+                } catch (_: InterruptedException) {
+                    if (!running.get()) break
+                }
+                continue
             }
-            val streamUrl = "${cfg.serverUrl.trimEnd('/')}/api/events/stream"
+            val tokenParam = if (cfg.authToken.isNotBlank()) {
+                "?token=" + URLEncoder.encode(cfg.authToken, "UTF-8")
+            } else {
+                ""
+            }
+            val streamUrl = "$baseUrl/api/events/stream$tokenParam"
             var conn: HttpURLConnection? = null
             try {
                 conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
@@ -147,18 +184,21 @@ class ArmaBackgroundService : Service() {
                     readTimeout = 65_000
                     setRequestProperty("Accept", "text/event-stream")
                     setRequestProperty("Cache-Control", "no-cache")
+                    setRequestProperty("Connection", "keep-alive")
                     if (cfg.authToken.isNotBlank()) {
                         setRequestProperty("Authorization", "Bearer ${cfg.authToken}")
                         setRequestProperty("X-Admin-Token", cfg.authToken)
                     }
                     useCaches = false
                 }
+                configureTrustSelfSignedIfHttps(conn)
                 activeConnection = conn
 
                 val code = conn.responseCode
                 if (code in 200..299) {
-                    backoffMs = 4000L
+                    backoffMs = 3000L
                     ArmaAppState.isSseConnected.set(true)
+                    ArmaAppState.lastEventSummary.set("Подключено к $baseUrl")
                     updateForegroundStatus("Онлайн • Мониторинг активен в фоне")
                     BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                         val dataBuf = StringBuilder()
@@ -177,12 +217,20 @@ class ArmaBackgroundService : Service() {
                     }
                 } else {
                     ArmaAppState.isSseConnected.set(false)
-                    updateForegroundStatus("Ожидание сервера (HTTP $code)...")
+                    val msg = if (code == 401 || code == 403) {
+                        "Нужен повторный вход (HTTP $code)"
+                    } else {
+                        "Ожидание сервера (HTTP $code)..."
+                    }
+                    ArmaAppState.lastEventSummary.set(msg)
+                    updateForegroundStatus(msg)
                 }
-            } catch (_: Throwable) {
+            } catch (err: Throwable) {
                 ArmaAppState.isSseConnected.set(false)
                 if (running.get()) {
-                    updateForegroundStatus("Переподключение к серверу...")
+                    val reason = (err.message ?: err.javaClass.simpleName ?: "сеть").take(48)
+                    ArmaAppState.lastEventSummary.set("Ошибка: $reason")
+                    updateForegroundStatus("Переподключение... ($reason)")
                 }
             } finally {
                 try {

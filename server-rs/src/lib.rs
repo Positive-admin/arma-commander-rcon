@@ -2304,11 +2304,25 @@ async fn sse_events_handler(
             .into_response();
     }
     let rx = state.sse_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+    let initial = tokio_stream::once(Ok::<Event, Infallible>(
+        Event::default().data(
+            json!({
+                "type": "system:ready",
+                "data": { "version": env!("CARGO_PKG_VERSION") },
+                "meta": {},
+                "timestamp": Utc::now().timestamp_millis()
+            })
+            .to_string(),
+        ),
+    ));
+    let live = BroadcastStream::new(rx).filter_map(|msg| match msg {
         Ok(data) => Some(Ok::<Event, Infallible>(Event::default().data(data))),
         Err(_) => None,
     });
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    let stream = initial.chain(live);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("keep-alive"))
+        .into_response()
 }
 
 async fn ws_handler(

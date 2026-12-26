@@ -304,9 +304,16 @@ export function syncConfigToAndroidNative(params: {
     let serverUrl = getClientServerBaseUrl();
     if (!serverUrl && typeof window !== 'undefined') {
       const origin = window.location.origin || '';
-      if (origin.startsWith('http://') || origin.startsWith('https://')) {
+      const isInternalTauri =
+        origin.includes('tauri.localhost') ||
+        origin.includes('ipc.localhost') ||
+        origin.includes('asset.localhost');
+      if (!isInternalTauri && (origin.startsWith('http://') || origin.startsWith('https://'))) {
         serverUrl = origin;
       }
+    }
+    if (serverUrl && /tauri\.localhost|ipc\.localhost|asset\.localhost/i.test(serverUrl)) {
+      serverUrl = '';
     }
     const authToken = getActiveAdminSessionToken();
     const payload = {

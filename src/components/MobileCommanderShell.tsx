@@ -3084,6 +3084,12 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                 приложение свёрнуто или экран заблокирован, присылая события в шторку и вибрацией.
               </div>
 
+              {androidStatus.available && androidStatus.lastEventSummary && (
+                <div className="rounded-xl bg-slate-950/90 border border-slate-800 px-2.5 py-1.5 text-[10px] font-mono text-slate-300 truncate">
+                  Статус: {androidStatus.lastEventSummary}
+                </div>
+              )}
+
               <div className="flex items-center justify-between py-1 border-t border-slate-800/80">
                 <span className="text-xs text-slate-200 font-semibold">Работать в фоне 24/7</span>
                 <button
