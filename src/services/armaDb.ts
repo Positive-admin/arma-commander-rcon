@@ -12413,6 +12413,29 @@ export async function restartServerSubsystemsRemote(adminId: string): Promise<{
   }
 }
 
+export async function triggerHaLeaderTakeoverRemote(adminId: string): Promise<{
+  success: boolean;
+  haLeader?: any;
+  error?: string;
+}> {
+  try {
+    return await callRconBridge<any>(
+      '/api/server/ha/takeover',
+      { adminId },
+      {
+        method: 'POST',
+        priority: 5,
+        dedupeKey: 'server:ha-takeover',
+        label: 'Перехват роли Активного лидера RCON (Приоритет 5)',
+        headers: { 'X-Arma-Admin-Id': adminId },
+        timeoutMs: 12000,
+      }
+    );
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Ошибка перехвата лидерства HA' };
+  }
+}
+
 export async function compactApplicationDiskSpace(): Promise<{
   success: boolean;
   savedBytes: number;

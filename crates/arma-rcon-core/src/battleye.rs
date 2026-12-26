@@ -452,17 +452,28 @@ pub enum LiveRconBroadcast {
     Disconnected(String),
 }
 
-/// Persistent full-duplex BattlEye UDP RCON session.
+/// Persistent full-duplex BattlEye UDP RCON session (DaRT / BattleNET-grade stability).
 /// Holds a single UDP socket per game server with:
+/// - strict command serialization (`cmd_lock`) so only ONE `0x01 <seq>` command is in flight at a time
 /// - automatic `0x02` ACK + out-of-order multi-packet UTF-8 reassembly
-/// - periodic keepalive (`0x01 <seq>`) every 25s so BattlEye never drops the session
-/// - multiplexed `execute(command)` requests while concurrently receiving live chat & player events
+/// - idle-only keepalive (`0x01 <seq>`) that never collides with active commands
+/// - resilience to brief Arma 3 lag spikes & transient Windows `WSAECONNRESET` bounces
 pub struct PersistentBattlEyeSession {
     socket: Arc<UdpSocket>,
+    cmd_lock: Arc<Mutex<()>>,
     seq: Arc<Mutex<u8>>,
     pending_cmds: Arc<Mutex<HashMap<u8, oneshot::Sender<String>>>>,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    consecutive_timeouts: Arc<std::sync::atomic::AtomicU32>,
+    last_tx_epoch_ms: Arc<std::sync::atomic::AtomicU64>,
     task_handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl PersistentBattlEyeSession {
@@ -477,26 +488,33 @@ impl PersistentBattlEyeSession {
         perform_be_login_handshake(&socket, password, timeout_ms).await?;
 
         let (tx, rx) = mpsc::unbounded_channel();
+        let cmd_lock = Arc::new(Mutex::new(()));
         let pending_cmds: Arc<Mutex<HashMap<u8, oneshot::Sender<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let seq = Arc::new(Mutex::new(0u8));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let consecutive_timeouts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let last_tx_epoch_ms = Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms_now()));
 
         // Reader task: receives 0x02 broadcasts + 0x01 command responses continuously
         let recv_sock = socket.clone();
         let recv_pending = pending_cmds.clone();
         let recv_alive = alive.clone();
+        let recv_timeouts = consecutive_timeouts.clone();
         let recv_tx = tx.clone();
         let reader_handle = tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             let mut broadcast_reassembler = BroadcastReassembler::default();
             let mut cmd_multi: HashMap<u8, (u8, HashMap<u8, Vec<u8>>, Instant)> = HashMap::new();
             let mut last_activity = Instant::now();
+            let mut conn_reset_streak: u32 = 0;
 
             loop {
                 match timeout(Duration::from_secs(45), recv_sock.recv(&mut buf)).await {
                     Ok(Ok(n)) => {
                         last_activity = Instant::now();
+                        conn_reset_streak = 0;
+                        recv_timeouts.store(0, std::sync::atomic::Ordering::SeqCst);
                         let Ok(pkt) = parse_be_packet(&buf[..n]) else {
                             continue;
                         };
@@ -558,13 +576,20 @@ impl PersistentBattlEyeSession {
                         }
                     }
                     Ok(Err(e)) => {
+                        // On Windows, connected UDP sockets can emit transient WSAECONNRESET (10054)
+                        // on brief ICMP bounces. Ignore up to 3 consecutive bounces like DaRT/BattleNET.
+                        if e.kind() == std::io::ErrorKind::ConnectionReset && conn_reset_streak < 3 {
+                            conn_reset_streak += 1;
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            continue;
+                        }
                         recv_alive.store(false, std::sync::atomic::Ordering::SeqCst);
                         let _ = recv_tx.send(LiveRconBroadcast::Disconnected(e.to_string()));
                         break;
                     }
                     Err(_) => {
-                        // Silence for >48s despite 20s keepalives -> connection dead
-                        if last_activity.elapsed() > Duration::from_secs(48) {
+                        // Silence for >50s despite 20s keepalives -> connection dead
+                        if last_activity.elapsed() > Duration::from_secs(50) {
                             recv_alive.store(false, std::sync::atomic::Ordering::SeqCst);
                             let _ = recv_tx.send(LiveRconBroadcast::Disconnected("RCON keepalive timeout".into()));
                             break;
@@ -574,18 +599,29 @@ impl PersistentBattlEyeSession {
             }
         });
 
-        // Keepalive task: sends empty 0x01 command packet every 20s (BattlEye standard keepalive)
+        // Idle-only Keepalive task: sends empty 0x01 command packet every 20s ONLY if no command
+        // was sent recently and no command is currently in flight (strict DaRT serialization).
         let ka_sock = socket.clone();
+        let ka_cmd_lock = cmd_lock.clone();
         let ka_seq = seq.clone();
         let ka_alive = alive.clone();
+        let ka_last_tx = last_tx_epoch_ms.clone();
         let ka_handle = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(20));
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
                 if !ka_alive.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
+                let now_ms = epoch_ms_now();
+                let last_ms = ka_last_tx.load(std::sync::atomic::Ordering::SeqCst);
+                if now_ms.saturating_sub(last_ms) < 18_000 {
+                    continue;
+                }
+                let Ok(_guard) = ka_cmd_lock.try_lock() else {
+                    continue;
+                };
                 let s = {
                     let mut g = ka_seq.lock().await;
                     let cur = *g;
@@ -593,6 +629,7 @@ impl PersistentBattlEyeSession {
                     cur
                 };
                 let pkt = build_be_packet(&[0x01, s]);
+                ka_last_tx.store(epoch_ms_now(), std::sync::atomic::Ordering::SeqCst);
                 if ka_sock.send(&pkt).await.is_err() {
                     ka_alive.store(false, std::sync::atomic::Ordering::SeqCst);
                     break;
@@ -603,9 +640,12 @@ impl PersistentBattlEyeSession {
         Ok((
             Self {
                 socket,
+                cmd_lock,
                 seq,
                 pending_cmds,
                 alive,
+                consecutive_timeouts,
+                last_tx_epoch_ms,
                 task_handles: vec![reader_handle, ka_handle],
             },
             rx,
@@ -620,6 +660,12 @@ impl PersistentBattlEyeSession {
         if !self.is_alive() {
             return Err(RconError::Timeout);
         }
+        // Strictly serialize 0x01 commands on this UDP socket (DaRT / BattleNET discipline)
+        let _cmd_guard = self.cmd_lock.lock().await;
+        if !self.is_alive() {
+            return Err(RconError::Timeout);
+        }
+
         let s = {
             let mut g = self.seq.lock().await;
             let cur = *g;
@@ -634,6 +680,8 @@ impl PersistentBattlEyeSession {
         payload.push(s);
         payload.extend_from_slice(command.as_bytes());
         let pkt = build_be_packet(&payload);
+        self.last_tx_epoch_ms
+            .store(epoch_ms_now(), std::sync::atomic::Ordering::SeqCst);
         if let Err(e) = self.socket.send(&pkt).await {
             self.pending_cmds.lock().await.remove(&s);
             self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -641,10 +689,14 @@ impl PersistentBattlEyeSession {
         }
 
         // Wait up to half budget for BattlEye 0x01 <seq> ACK; if lost on UDP, resend once
-        let total_ms = timeout_ms.max(1800);
+        let total_ms = timeout_ms.max(2500);
         let first_wait = Duration::from_millis(total_ms / 2);
         match timeout(first_wait, &mut rx).await {
-            Ok(Ok(text)) => return Ok(text),
+            Ok(Ok(text)) => {
+                self.consecutive_timeouts
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                return Ok(text);
+            }
             Ok(Err(_)) => {
                 self.pending_cmds.lock().await.remove(&s);
                 self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -652,17 +704,29 @@ impl PersistentBattlEyeSession {
             }
             Err(_) => {
                 // Single UDP retransmit with identical seq number
+                self.last_tx_epoch_ms
+                    .store(epoch_ms_now(), std::sync::atomic::Ordering::SeqCst);
                 let _ = self.socket.send(&pkt).await;
             }
         }
 
         match timeout(Duration::from_millis(total_ms - total_ms / 2), rx).await {
-            Ok(Ok(text)) => Ok(text),
+            Ok(Ok(text)) => {
+                self.consecutive_timeouts
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                Ok(text)
+            }
             _ => {
-                // BattlEye ALWAYS sends a 0x01 <seq> ACK (even with empty payload for `say -1` / `kick`).
-                // No ACK means the persistent session is stale/dead — mark dead so caller reconnects & retries!
                 self.pending_cmds.lock().await.remove(&s);
-                self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                // Tolerate up to 2 transient timeouts (e.g. Arma 3 AI spawn/mission load freeze)
+                // before declaring the persistent session dead — prevents reconnect storms!
+                let streak = self
+                    .consecutive_timeouts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if streak >= 3 {
+                    self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 Err(RconError::Timeout)
             }
         }

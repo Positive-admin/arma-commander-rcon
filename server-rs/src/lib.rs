@@ -159,14 +159,139 @@ async fn restart_services_handler(State(state): State<AppState>, headers: Header
     Json(json!({ "success": true, "mysqlConnected": mysql_ok })).into_response()
 }
 
+fn current_process_memory_mb() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        unsafe {
+            let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
+            pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+                let rss = (pmc.working_set_size / (1024 * 1024)).max(1) as u64;
+                let private_mb = (pmc.pagefile_usage / (1024 * 1024)).max(1) as u64;
+                return (rss, private_mb);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            let mut parts = statm.split_whitespace();
+            let _size = parts.next();
+            if let Some(rss_pages) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                let rss_mb = (rss_pages * 4096) / (1024 * 1024);
+                return (rss_mb.max(1), rss_mb.max(1));
+            }
+        }
+    }
+    (12, 8)
+}
+
+async fn build_server_metrics_json(state: &AppState, upnp: &UpnpState) -> Value {
+    let (rss_mb, heap_mb) = current_process_memory_mb();
+    let sse_clients = state.sse_tx.receiver_count();
+    let live_sessions_map = state.live_sessions.read().await;
+    let rcon_active = live_sessions_map.values().filter(|s| s.authenticated).count();
+    let live_total = live_sessions_map.len();
+    drop(live_sessions_map);
+
+    let sql_pool = state.db_pool.read().await.clone();
+    let sql_connected = sql_pool.is_some();
+    let servers_count = if let Some(pool) = &sql_pool {
+        load_servers_from_sql(pool).await.map(|v| v.len()).unwrap_or(live_total)
+    } else {
+        live_total
+    };
+    let admins_count = state.cached_admins.read().await.len();
+
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "hostname": state.host_label.as_str(),
+        "platform": std::env::consts::OS,
+        "nodeVersion": "Rust Native v2.0",
+        "uptimeSec": (Utc::now() - state.started_at).num_seconds(),
+        "memoryRssMb": rss_mb,
+        "memoryHeapMb": heap_mb,
+        "listeningPort": state.listening_port,
+        "localIp": upnp.local_ip,
+        "externalIp": upnp.external_ip,
+        "activeWsClients": sse_clients,
+        "activeSseClients": sse_clients,
+        "activeSessions": rcon_active,
+        "rconActiveSessions": rcon_active,
+        "sqlConnected": sql_connected,
+        "adminsCount": admins_count,
+        "serversCount": servers_count,
+        "queue": {
+            "inFlight": Value::Null,
+            "queuedCount": 0,
+            "hasPriority5PendingOrRunning": false
+        }
+    })
+}
+
+async fn ha_takeover_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let admin = match require_admin(&state, &headers, Some("master_or_senior")).await {
+        Ok(a) => a,
+        Err((c, m)) => return (c, Json(json!({ "success": false, "error": m }))).into_response(),
+    };
+    let Some(pool) = state.db_pool.read().await.clone() else {
+        return Json(json!({
+            "success": true,
+            "haLeader": state.ha_leader_status.read().await.clone()
+        }))
+        .into_response();
+    };
+    let became_leader = scheduler::force_takeover_leader_lease(&pool, &state).await;
+    let status = state.ha_leader_status.read().await.clone();
+    state
+        .record_audit(
+            Some(&admin),
+            "server:ha_takeover",
+            "ha_cluster",
+            &status.self_instance_id,
+            &status.self_host,
+            &format!("becameLeader={became_leader}"),
+            &client_ip_from_headers(&headers),
+        )
+        .await;
+    Json(json!({
+        "success": became_leader,
+        "haLeader": status
+    }))
+    .into_response()
+}
+
 async fn get_server_config_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err((c, m)) = require_admin(&state, &headers, Some("master_or_senior")).await {
         return (c, Json(json!({ "success": false, "error": m }))).into_response();
     }
     let cfg = state.sql_config.read().await.clone();
     let runtime_val = state.server_runtime_json.read().await.clone();
-    let sessions = state.live_sessions.read().await.len();
     let upnp = state.upnp_state.read().await.clone();
+    let ha_leader = state.ha_leader_status.read().await.clone();
+    let metrics = build_server_metrics_json(&state, &upnp).await;
     Json(json!({
         "success": true,
         "runtime": runtime_val,
@@ -185,16 +310,9 @@ async fn get_server_config_handler(State(state): State<AppState>, headers: Heade
             "backupDatabases": [],
         },
         "upnp": upnp,
-        "metrics": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "pid": std::process::id(),
-            "platform": std::env::consts::OS,
-            "uptimeSec": (Utc::now() - state.started_at).num_seconds(),
-            "listeningPort": state.listening_port,
-            "localIp": upnp.local_ip,
-            "externalIp": upnp.external_ip,
-            "activeSessions": sessions,
-        }
+        "haLeader": ha_leader,
+        "metrics": metrics,
+        "timestamp": Utc::now().timestamp_millis(),
     }))
     .into_response()
 }
@@ -295,8 +413,16 @@ async fn update_server_config_handler(
         )
         .await;
 
-    let upnp = state.upnp_state.read().await.clone();
-    let sessions = state.live_sessions.read().await.len();
+    let apply_upnp_now = body.get("applyUpnpNow").and_then(|v| v.as_bool()).unwrap_or(false)
+        || runtime_val.get("upnpEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let upnp = if apply_upnp_now {
+        let opts = extras::upnp_options_from_runtime(&runtime_val, state.listening_port);
+        extras::perform_upnp_map(&state, opts).await
+    } else {
+        state.upnp_state.read().await.clone()
+    };
+    let ha_leader = state.ha_leader_status.read().await.clone();
+    let metrics = build_server_metrics_json(&state, &upnp).await;
 
     let resp_payload = json!({
         "success": true,
@@ -318,16 +444,9 @@ async fn update_server_config_handler(
             "backupDatabases": [],
         },
         "upnp": upnp,
-        "metrics": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "pid": std::process::id(),
-            "platform": std::env::consts::OS,
-            "uptimeSec": (Utc::now() - state.started_at).num_seconds(),
-            "listeningPort": state.listening_port,
-            "localIp": upnp.local_ip,
-            "externalIp": upnp.external_ip,
-            "activeSessions": sessions,
-        }
+        "haLeader": ha_leader,
+        "metrics": metrics,
+        "timestamp": Utc::now().timestamp_millis(),
     });
 
     state
@@ -2895,12 +3014,27 @@ pub async fn run_server_with_shutdown(
         rate_limiter: Arc::new(RwLock::new(LoginRateLimiter::default())),
         geoip_cache: Arc::new(RwLock::new(HashMap::new())),
         upnp_state: Arc::new(RwLock::new(UpnpState {
+            enabled: false,
             mapped: false,
-            local_ip,
+            protocol: "NONE".into(),
+            internal_port: port,
+            external_port: port,
+            local_ip: local_ip.clone(),
             external_ip: String::new(),
             port,
+            gateway: String::new(),
             gateway_control_url: String::new(),
+            udp_mapped: false,
+            description: "Arma Commander 2.0 Server".into(),
+            lease_ttl_sec: 3600,
+            active_mappings: Vec::new(),
+            error: None,
             last_error: String::new(),
+            nat_pmp_error: None,
+            connect_url_external: String::new(),
+            connect_url_local: format!("http://{local_ip}:{port}"),
+            last_attempt_at: None,
+            last_success_at: None,
             updated_at: Utc::now().to_rfc3339(),
         })),
         webhook_config: Arc::new(RwLock::new(initial_webhook_cfg)),
@@ -2973,8 +3107,10 @@ pub async fn run_server_with_shutdown(
         });
     }
 
-    // Start 24/7 persistent RCON/A2S/Moderation poller + server-side scheduled tasks runner
+    // Start 24/7 persistent RCON/A2S/Moderation poller, HA relay/chat sync, UPnP auto-manager & scheduled tasks runner
     rcon_manager::spawn_background_poller(state.clone());
+    rcon_manager::spawn_ha_relay_and_chat_sync(state.clone());
+    extras::spawn_upnp_auto_manager(state.clone());
     scheduler::spawn_scheduled_tasks_runner(state.clone());
 
     let state_for_shutdown = state.clone();
@@ -2984,6 +3120,7 @@ pub async fn run_server_with_shutdown(
         .route("/api/server/status", get(server_status_handler))
         .route("/api/server/telemetry", get(server_telemetry_handler))
         .route("/api/server/restart-services", post(restart_services_handler))
+        .route("/api/server/ha/takeover", post(ha_takeover_handler))
         .route(
             "/api/server/config",
             get(get_server_config_handler).post(update_server_config_handler),

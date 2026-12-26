@@ -529,6 +529,16 @@ export interface MasterServerConfigResponse {
     }>;
   };
   upnp: ServerUpnpStatus;
+  haLeader?: {
+    isLeader: boolean;
+    role: string;
+    selfInstanceId: string;
+    selfHost: string;
+    activeLeaderId: string;
+    activeLeaderHost: string;
+    leaseTtlSec: number;
+    lastCheckedAt: string;
+  };
   metrics: ServerRuntimeMetrics;
   sqlTestResult?: any;
   upnpStatus?: ServerUpnpStatus;

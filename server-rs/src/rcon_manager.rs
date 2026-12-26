@@ -519,9 +519,21 @@ pub async fn execute_rcon_on_server(
 
     let chunks = split_battleye_say_command(trimmed, BATTLEYE_RCON_MAX_PAYLOAD_BYTES);
 
+    // 0. On HA Hot Standby with MySQL connected: relay the command to the single Active Leader first
+    // so ONLY ONE Control Server ever touches BattlEye RCON (zero duplicate admin slots, zero RConIP conflicts).
+    let pool_opt = state.db_pool.read().await.clone();
+    let is_standby = pool_opt.is_some() && !state.is_ha_leader().await;
+    if is_standby {
+        if let Some(pool) = &pool_opt {
+            if let Some(relayed) = relay_rcon_command_via_leader(pool, state, &srv.id, trimmed).await {
+                return relayed;
+            }
+        }
+    }
+
     // 1. On Active Leader (or standalone without MySQL), reuse or establish the persistent session first.
-    // On Hot Standby, NEVER spawn a duplicate persistent 0x02 chat/moderation listener — use a clean one-shot client.
-    let use_persistent = state.is_ha_leader().await || state.db_pool.read().await.is_none();
+    // On Hot Standby (only if leader relay unavailable), use a clean one-shot client without spawning a 0x02 listener.
+    let use_persistent = !is_standby;
     if use_persistent {
         if let Ok(sess) = ensure_persistent_session(state, srv).await {
             let mut out = Vec::new();
@@ -587,6 +599,285 @@ pub async fn execute_rcon_on_server(
 
 fn live_rcon_snapshot_kv_key(server_id: &str) -> String {
     format!("live_rcon_snapshot:{server_id}")
+}
+
+/// Relays an RCON command from a Hot Standby node to the Active Leader via MySQL (`arma_rcon_command_relay`).
+/// Returns `Some(Ok(output))` or `Some(Err(err))` when handled by the Active Leader, or `None` if the relay
+/// table is unavailable / leader did not respond within 4.5s (allowing caller to fall back cleanly).
+async fn relay_rcon_command_via_leader(
+    pool: &sqlx::MySqlPool,
+    state: &AppState,
+    server_id: &str,
+    command: &str,
+) -> Option<Result<String, String>> {
+    use sqlx::Row;
+    let relay_id = format!("rly-{}-{}", Utc::now().timestamp_millis(), rand::random::<u32>());
+    let now_ms = Utc::now().timestamp_millis();
+    let ins = sqlx::query(
+        "INSERT INTO `arma_rcon_command_relay`
+         (`id`, `server_id`, `command_text`, `requested_by`, `status`, `created_at_ms`)
+         VALUES (?, ?, ?, ?, 'pending', ?)",
+    )
+    .bind(&relay_id)
+    .bind(server_id)
+    .bind(command)
+    .bind(state.host_label.as_str())
+    .bind(now_ms)
+    .execute(pool)
+    .await;
+
+    if ins.is_err() {
+        return None;
+    }
+
+    // Poll up to ~4.5s (every 120ms) for the Active Leader to complete execution
+    for _ in 0..38 {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(Some(row)) = sqlx::query(
+            "SELECT `status`, `result_text` FROM `arma_rcon_command_relay` WHERE `id` = ? LIMIT 1",
+        )
+        .bind(&relay_id)
+        .fetch_optional(pool)
+        .await
+        {
+            let status: String = row.try_get("status").unwrap_or_default();
+            let result_text: String = row
+                .try_get::<Option<String>, _>("result_text")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if status == "done" {
+                return Some(Ok(if result_text.is_empty() {
+                    "Доставлено".into()
+                } else {
+                    result_text
+                }));
+            }
+            if status == "error" {
+                return Some(Err(if result_text.is_empty() {
+                    "Ошибка выполнения RCON на активном лидере".into()
+                } else {
+                    result_text
+                }));
+            }
+        }
+    }
+
+    // Leader did not pick it up in time — cancel pending row so it won't execute late after fallback
+    let _ = sqlx::query(
+        "UPDATE `arma_rcon_command_relay` SET `status` = 'timeout' WHERE `id` = ? AND `status` = 'pending'",
+    )
+    .bind(&relay_id)
+    .execute(pool)
+    .await;
+    None
+}
+
+/// Spawns the HA cluster coordination workers:
+/// - On ACTIVE LEADER: executes relayed RCON commands from Standby nodes every 250ms using the
+///   already-open persistent BattlEye sessions (zero extra logins, zero MaxRConAdmins exhaustion).
+/// - On HOT STANDBY: mirrors new chat rows from MySQL into Standby's SSE/WebSocket stream every 3s
+///   and hydrates `live_sessions` from the Active Leader's MySQL snapshots.
+pub fn spawn_ha_relay_and_chat_sync(state: AppState) {
+    // 1. Active Leader command relay worker (250ms tick)
+    let st_relay = state.clone();
+    tokio::spawn(async move {
+        use sqlx::Row;
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        let mut prune_counter: u32 = 0;
+        loop {
+            ticker.tick().await;
+            if !st_relay.is_ha_leader().await {
+                continue;
+            }
+            let Some(pool) = st_relay.db_pool.read().await.clone() else {
+                continue;
+            };
+            let cutoff_ms = Utc::now().timestamp_millis() - 15_000;
+            let Ok(rows) = sqlx::query(
+                "SELECT `id`, `server_id`, `command_text` FROM `arma_rcon_command_relay`
+                 WHERE `status` = 'pending' AND `created_at_ms` >= ?
+                 ORDER BY `created_at_ms` ASC LIMIT 10",
+            )
+            .bind(cutoff_ms)
+            .fetch_all(&pool)
+            .await
+            else {
+                continue;
+            };
+
+            if !rows.is_empty() {
+                let servers = load_servers_from_sql(&pool).await.unwrap_or_default();
+                for r in rows {
+                    let id: String = r.try_get("id").unwrap_or_default();
+                    let server_id: String = r.try_get("server_id").unwrap_or_default();
+                    let cmd: String = r.try_get("command_text").unwrap_or_default();
+                    // Atomically claim row so even during failover no command runs twice
+                    let claimed = sqlx::query(
+                        "UPDATE `arma_rcon_command_relay` SET `status` = 'running' WHERE `id` = ? AND `status` = 'pending'",
+                    )
+                    .bind(&id)
+                    .execute(&pool)
+                    .await
+                    .map(|res| res.rows_affected() > 0)
+                    .unwrap_or(false);
+                    if !claimed {
+                        continue;
+                    }
+                    let res = if let Some(srv) = servers.iter().find(|s| s.id == server_id) {
+                        execute_rcon_on_server(&st_relay, srv, &cmd).await
+                    } else {
+                        Err(format!("Сервер {server_id} не найден в БД"))
+                    };
+                    let (final_status, final_text) = match res {
+                        Ok(out) => ("done", out),
+                        Err(err) => ("error", err),
+                    };
+                    let _ = sqlx::query(
+                        "UPDATE `arma_rcon_command_relay`
+                         SET `status` = ?, `result_text` = ?, `completed_at_ms` = ?
+                         WHERE `id` = ?",
+                    )
+                    .bind(final_status)
+                    .bind(&final_text)
+                    .bind(Utc::now().timestamp_millis())
+                    .bind(&id)
+                    .execute(&pool)
+                    .await;
+                }
+            }
+
+            prune_counter = prune_counter.wrapping_add(1);
+            if prune_counter % 240 == 0 {
+                let old_ms = Utc::now().timestamp_millis() - 300_000;
+                let _ = sqlx::query("DELETE FROM `arma_rcon_command_relay` WHERE `created_at_ms` < ?")
+                    .bind(old_ms)
+                    .execute(&pool)
+                    .await;
+            }
+        }
+    });
+
+    // 2. Hot Standby live chat & live_sessions mirror (3s tick)
+    let st_sync = state;
+    tokio::spawn(async move {
+        use sqlx::Row;
+        let mut ticker = tokio::time::interval(Duration::from_secs(3));
+        let mut last_chat_ts_ms: i64 = Utc::now().timestamp_millis();
+        let mut seen_chat_ids: std::collections::VecDeque<String> = std::collections::VecDeque::with_capacity(200);
+        let mut snap_tick: u32 = 0;
+
+        loop {
+            ticker.tick().await;
+            if st_sync.is_ha_leader().await {
+                last_chat_ts_ms = Utc::now().timestamp_millis();
+                continue;
+            }
+            let Some(pool) = st_sync.db_pool.read().await.clone() else {
+                continue;
+            };
+
+            // Tail new game_chat_logs rows written by the Active Leader and push to Standby SSE/WS clients
+            if let Ok(rows) = sqlx::query(
+                "SELECT `id`, `server_id`, `server_name`, `channel`, `sender_name`, `sender_guid`, `message`, `timestamp_ms`
+                 FROM `game_chat_logs`
+                 WHERE `timestamp_ms` >= ? AND `channel` NOT IN ('admin_team', 'admin_dm')
+                 ORDER BY `timestamp_ms` ASC LIMIT 60",
+            )
+            .bind(last_chat_ts_ms.saturating_sub(1500))
+            .fetch_all(&pool)
+            .await
+            {
+                for r in rows {
+                    let cid: String = r.try_get("id").unwrap_or_default();
+                    let ts_ms: i64 = r.try_get("timestamp_ms").unwrap_or(0);
+                    if ts_ms > last_chat_ts_ms {
+                        last_chat_ts_ms = ts_ms;
+                    }
+                    if cid.is_empty() || seen_chat_ids.iter().any(|x| x == &cid) {
+                        continue;
+                    }
+                    seen_chat_ids.push_back(cid.clone());
+                    while seen_chat_ids.len() > 200 {
+                        seen_chat_ids.pop_front();
+                    }
+                    let server_id: String = r.try_get::<Option<String>, _>("server_id").ok().flatten().unwrap_or_default();
+                    let server_name: String = r.try_get::<Option<String>, _>("server_name").ok().flatten().unwrap_or_default();
+                    let channel: String = r.try_get::<Option<String>, _>("channel").ok().flatten().unwrap_or_else(|| "global".into());
+                    let sender_name: String = r.try_get::<Option<String>, _>("sender_name").ok().flatten().unwrap_or_default();
+                    let sender_guid: String = r.try_get::<Option<String>, _>("sender_guid").ok().flatten().unwrap_or_default();
+                    let message: String = r.try_get::<Option<String>, _>("message").ok().flatten().unwrap_or_default();
+                    let created_at = chrono::DateTime::from_timestamp_millis(ts_ms)
+                        .unwrap_or_else(Utc::now)
+                        .to_rfc3339();
+                    st_sync
+                        .broadcast_event(
+                            "chat:message",
+                            json!({
+                                "id": cid,
+                                "serverId": server_id,
+                                "serverName": server_name,
+                                "channel": channel,
+                                "senderName": sender_name,
+                                "senderGuid": sender_guid,
+                                "message": message,
+                                "timestamp": ts_ms,
+                                "timestampMs": ts_ms,
+                                "createdAt": created_at,
+                            }),
+                            json!({ "serverId": server_id }),
+                        )
+                        .await;
+                }
+            }
+
+            // Every ~9s refresh Standby's live_sessions mirror from the Active Leader's MySQL snapshots
+            snap_tick = snap_tick.wrapping_add(1);
+            if snap_tick % 3 == 1 {
+                if let Ok(servers) = load_servers_from_sql(&pool).await {
+                    let now_ms = Utc::now().timestamp_millis();
+                    for srv in servers {
+                        if !srv.enabled {
+                            continue;
+                        }
+                        if let Some(snap) = load_kv_json(&pool, &live_rcon_snapshot_kv_key(&srv.id)).await {
+                            let updated_ms = snap.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                            if now_ms.saturating_sub(updated_ms) <= 60_000 {
+                                let players = snap
+                                    .get("players")
+                                    .and_then(|v| v.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let auth = snap
+                                    .get("rconAuthenticated")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                st_sync.live_sessions.write().await.insert(
+                                    srv.id.clone(),
+                                    LiveRconSessionSnapshot {
+                                        key: srv.id.clone(),
+                                        server_id: srv.id.clone(),
+                                        server_name: srv.name.clone(),
+                                        ip: srv.ip.clone(),
+                                        rcon_port: 0,
+                                        has_rcon_port: srv.rcon_port > 0,
+                                        authenticated: auth,
+                                        last_player_event_at: updated_ms,
+                                        last_message_at: last_chat_ts_ms,
+                                        last_players_updated_at: updated_ms,
+                                        pending_player_events_count: 0,
+                                        pending_messages_count: 0,
+                                        known_players_count: players.len(),
+                                        players,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Inspects a single configured Arma server via Steam A2S + persistent BattlEye UDP RCON,
@@ -697,36 +988,57 @@ pub async fn inspect_server_once(state: &AppState, srv: &FullServerRecord) -> Va
                 rcon_error = Some(last_err);
             }
         } else {
-            // Active Leader (or standalone): use persistent session with auto-evict + single clean reconnect retry
+            // Active Leader (or standalone): use persistent DaRT-style serialized session (4500ms timeout
+            // to tolerate Arma 3 AI/mission freezes); only evict & reconnect if the session itself died.
             match ensure_persistent_session(state, srv).await {
-                Ok(sess) => match sess.execute("players", 3000).await {
+                Ok(sess) => match sess.execute("players", 4500).await {
                     Ok(raw) => {
                         rcon_authenticated = true;
                         raw_players_opt = Some(raw);
                         active_sess_opt = Some(sess);
                     }
                     Err(first_err) => {
-                        warn!(
-                            "Persistent RCON `players` failed for [{}] ({first_err}) — evicting stale session and reconnecting once",
-                            srv.name
-                        );
-                        state.persistent_rcon.write().await.remove(&srv.id);
-                        match ensure_persistent_session(state, srv).await {
-                            Ok(fresh_sess) => match fresh_sess.execute("players", 3000).await {
+                        if sess.is_alive() {
+                            // Session is still alive (single transient Arma 3 lag spike) — retry on the SAME socket
+                            // instead of burning a new RCon admin slot!
+                            warn!(
+                                "Transient RCON `players` timeout for [{}] ({first_err}) — retrying on existing session",
+                                srv.name
+                            );
+                            match sess.execute("players", 4500).await {
                                 Ok(raw) => {
                                     rcon_authenticated = true;
                                     raw_players_opt = Some(raw);
-                                    active_sess_opt = Some(fresh_sess);
+                                    active_sess_opt = Some(sess);
                                 }
                                 Err(retry_err) => {
-                                    state.persistent_rcon.write().await.remove(&srv.id);
                                     rcon_error = Some(format!(
-                                        "Команда `players` не ответила после переподключения ({retry_err})"
+                                        "Сервер временно не ответил на `players` ({retry_err})"
                                     ));
                                 }
-                            },
-                            Err(e) => {
-                                rcon_error = Some(e);
+                            }
+                        } else {
+                            warn!(
+                                "Persistent RCON session died for [{}] ({first_err}) — reconnecting once",
+                                srv.name
+                            );
+                            state.persistent_rcon.write().await.remove(&srv.id);
+                            match ensure_persistent_session(state, srv).await {
+                                Ok(fresh_sess) => match fresh_sess.execute("players", 4500).await {
+                                    Ok(raw) => {
+                                        rcon_authenticated = true;
+                                        raw_players_opt = Some(raw);
+                                        active_sess_opt = Some(fresh_sess);
+                                    }
+                                    Err(retry_err) => {
+                                        rcon_error = Some(format!(
+                                            "Команда `players` не ответила после переподключения ({retry_err})"
+                                        ));
+                                    }
+                                },
+                                Err(e) => {
+                                    rcon_error = Some(e);
+                                }
                             }
                         }
                     }

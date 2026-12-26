@@ -20,14 +20,12 @@ pub async fn try_acquire_or_renew_leader_lease(pool: &MySqlPool, state: &AppStat
     let self_host = state.host_label.as_str();
     let ttl = HA_LEASE_TTL_SEC as i64;
 
-    let upsert_res = sqlx::query(
-        "INSERT INTO `arma_scheduler_leader_lease` (`lease_key`, `leader_id`, `leader_host`, `lease_until`, `updated_at`)
-         VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), NOW())
-         ON DUPLICATE KEY UPDATE
-           `leader_id`   = IF(`leader_id` = VALUES(`leader_id`) OR `lease_until` < NOW(), VALUES(`leader_id`), `leader_id`),
-           `leader_host` = IF(`leader_id` = VALUES(`leader_id`) OR `lease_until` < NOW(), VALUES(`leader_host`), `leader_host`),
-           `lease_until` = IF(`leader_id` = VALUES(`leader_id`) OR `lease_until` < NOW(), VALUES(`lease_until`), `lease_until`),
-           `updated_at`  = IF(`leader_id` = VALUES(`leader_id`) OR `lease_until` < NOW(), NOW(), `updated_at`)",
+    // Atomic, evaluation-order-safe HA lease acquisition/renewal (immune to MySQL ON DUPLICATE KEY ordering):
+    // 1) Seed row if missing (`INSERT IGNORE`)
+    // 2) Renew or take over ONLY if we already own it OR the existing lease expired (`lease_until < NOW()`)
+    let ins_res = sqlx::query(
+        "INSERT IGNORE INTO `arma_scheduler_leader_lease` (`lease_key`, `leader_id`, `leader_host`, `lease_until`, `updated_at`)
+         VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), NOW())",
     )
     .bind(HA_LEASE_KEY)
     .bind(self_id)
@@ -36,7 +34,24 @@ pub async fn try_acquire_or_renew_leader_lease(pool: &MySqlPool, state: &AppStat
     .execute(pool)
     .await;
 
-    let (active_id, active_host) = if upsert_res.is_ok() {
+    let upd_res = if ins_res.is_ok() {
+        sqlx::query(
+            "UPDATE `arma_scheduler_leader_lease`
+             SET `leader_id` = ?, `leader_host` = ?, `lease_until` = DATE_ADD(NOW(), INTERVAL ? SECOND), `updated_at` = NOW()
+             WHERE `lease_key` = ? AND (`leader_id` = ? OR `lease_until` < NOW())",
+        )
+        .bind(self_id)
+        .bind(self_host)
+        .bind(ttl)
+        .bind(HA_LEASE_KEY)
+        .bind(self_id)
+        .execute(pool)
+        .await
+    } else {
+        ins_res
+    };
+
+    let (active_id, active_host) = if upd_res.is_ok() {
         match sqlx::query(
             "SELECT `leader_id`, `leader_host` FROM `arma_scheduler_leader_lease` WHERE `lease_key` = ? LIMIT 1",
         )
@@ -132,6 +147,37 @@ pub async fn try_acquire_or_renew_leader_lease(pool: &MySqlPool, state: &AppStat
     }
 
     is_leader
+}
+
+/// Forces THIS Control Server instance to immediately take over the HA Active Leader lease
+/// (e.g. when a Master Admin explicitly promotes a standby node in the UI).
+pub async fn force_takeover_leader_lease(pool: &MySqlPool, state: &AppState) -> bool {
+    let self_id = state.instance_id.as_str();
+    let self_host = state.host_label.as_str();
+    let ttl = HA_LEASE_TTL_SEC as i64;
+    let _ = sqlx::query(
+        "INSERT INTO `arma_scheduler_leader_lease` (`lease_key`, `leader_id`, `leader_host`, `lease_until`, `updated_at`)
+         VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), NOW())
+         ON DUPLICATE KEY UPDATE
+           `leader_id` = VALUES(`leader_id`),
+           `leader_host` = VALUES(`leader_host`),
+           `lease_until` = VALUES(`lease_until`),
+           `updated_at` = NOW()",
+    )
+    .bind(HA_LEASE_KEY)
+    .bind(self_id)
+    .bind(self_host)
+    .bind(ttl)
+    .execute(pool)
+    .await;
+    let now_sec = Utc::now().timestamp();
+    let payload = json!({
+        "leaderId": self_id,
+        "leaderHost": self_host,
+        "expiresAtSec": now_sec + ttl,
+    });
+    let _ = crate::db::save_kv_json(pool, "ha_rcon_bot_leader_lease", &payload).await;
+    try_acquire_or_renew_leader_lease(pool, state).await
 }
 
 /// Immediately releases the HA leader lease on graceful shutdown so a Standby server

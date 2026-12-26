@@ -250,6 +250,17 @@ pub async fn ensure_mariadb_schema(pool: &MySqlPool) -> Result<(), String> {
             `claimed_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (`task_id`, `slot_key`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        "CREATE TABLE IF NOT EXISTS `arma_rcon_command_relay` (
+            `id` VARCHAR(64) NOT NULL PRIMARY KEY,
+            `server_id` VARCHAR(64) NOT NULL,
+            `command_text` TEXT NOT NULL,
+            `requested_by` VARCHAR(128) NOT NULL DEFAULT '',
+            `status` VARCHAR(16) NOT NULL DEFAULT 'pending',
+            `result_text` MEDIUMTEXT NULL,
+            `created_at_ms` BIGINT NOT NULL,
+            `completed_at_ms` BIGINT NULL,
+            INDEX `idx_relay_status_created` (`status`, `created_at_ms`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
     ];
 
     for sql in stmts {

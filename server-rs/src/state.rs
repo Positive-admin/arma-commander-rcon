@@ -233,13 +233,38 @@ impl LoginRateLimiter {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct UpnpMappingEntry {
+    pub protocol: String,
+    pub internal_port: u16,
+    pub external_port: u16,
+    pub description: String,
+    pub lease_ttl_sec: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct UpnpState {
+    pub enabled: bool,
     pub mapped: bool,
+    pub protocol: String,
+    pub internal_port: u16,
+    pub external_port: u16,
     pub local_ip: String,
     pub external_ip: String,
     pub port: u16,
+    pub gateway: String,
     pub gateway_control_url: String,
+    pub udp_mapped: bool,
+    pub description: String,
+    pub lease_ttl_sec: u32,
+    pub active_mappings: Vec<UpnpMappingEntry>,
+    pub error: Option<String>,
     pub last_error: String,
+    pub nat_pmp_error: Option<String>,
+    pub connect_url_external: String,
+    pub connect_url_local: String,
+    pub last_attempt_at: Option<i64>,
+    pub last_success_at: Option<i64>,
     pub updated_at: String,
 }
 

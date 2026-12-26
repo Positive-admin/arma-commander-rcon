@@ -419,6 +419,7 @@ import {
   fetchMasterServerConfig,
   saveMasterServerConfig,
   restartServerSubsystemsRemote,
+  triggerHaLeaderTakeoverRemote,
   compactApplicationDiskSpace,
   getActiveMySQLConfig,
   getServerUptimeDisplay,
@@ -444,7 +445,7 @@ import {
 import * as ReactWindow from 'react-window';
 import packageJsonMeta from '../package.json';
 
-export const FALLBACK_COMPILED_VERSION = '1.0.3';
+export const FALLBACK_COMPILED_VERSION = '1.0.4';
 export const FACTUAL_BUILTIN_APP_VERSION = (
   (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ||
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_VERSION) ||
@@ -27999,6 +28000,54 @@ export default function App() {
                 </div>
               )}
 
+              {masterServerConfig?.haLeader && (
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 px-3 py-2 rounded-xl border border-slate-800 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded-full font-mono font-bold border ${
+                        masterServerConfig.haLeader.isLeader
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35'
+                      }`}
+                    >
+                      {masterServerConfig.haLeader.isLeader
+                        ? '● АКТИВНЫЙ ЛИДЕР (RCON + ЧАТ + БОТ)'
+                        : '◎ ГОРЯЧИЙ РЕЗЕРВ (STANDBY • РЕТРАНСЛЯЦИЯ RCON)'}
+                    </span>
+                    <span className="text-slate-400 font-mono">
+                      Этот узел: <strong className="text-slate-200">{masterServerConfig.haLeader.selfHost || '—'}</strong>
+                      {masterServerConfig.haLeader.activeLeaderHost && !masterServerConfig.haLeader.isLeader && (
+                        <>
+                          {' '}• Лидер: <strong className="text-emerald-300">{masterServerConfig.haLeader.activeLeaderHost}</strong>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  {!masterServerConfig.haLeader.isLeader && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!currentUser?.id) return;
+                        try {
+                          const d = await triggerHaLeaderTakeoverRemote(currentUser.id);
+                          if (d?.success) {
+                            showToast('✅ Этот сервер перехватил роль Активного лидера RCON!');
+                            await loadMasterServerConfiguration(true);
+                          } else {
+                            showToast(`⚠️ Не удалось перехватить лидерство: ${d?.error || 'проверьте MySQL'}`);
+                          }
+                        } catch (e: any) {
+                          showToast(`Ошибка перехвата лидерства: ${e?.message || 'нет связи'}`);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 font-bold text-[10px] cursor-pointer"
+                    >
+                      Сделать этот сервер активным
+                    </button>
+                  )}
+                </div>
+              )}
+
               {serverRuntimeDraft ? (
                 <div className="space-y-4">
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -28184,6 +28233,33 @@ export default function App() {
                           <span>Закрыть маппинг</span>
                         </button>
                       </div>
+
+                      {(() => {
+                        const u = upnpLiveStatus || masterServerConfig?.upnp;
+                        if (!u) return null;
+                        const detail = u.error || (u as any).lastError || '';
+                        if (!u.mapped && !detail) return null;
+                        return (
+                          <div
+                            className={`rounded-xl px-2.5 py-2 text-[11px] font-mono border ${
+                              u.mapped
+                                ? 'bg-emerald-950/35 border-emerald-500/30 text-emerald-200'
+                                : 'bg-amber-950/35 border-amber-500/30 text-amber-200'
+                            }`}
+                          >
+                            {u.mapped ? (
+                              <div>
+                                ✅ {u.protocol || 'UPnP'}: {u.localIp || 'LAN'}:{u.internalPort || serverRuntimeDraft.listenPort}
+                                {u.externalIp ? ` → ${u.externalIp}:${u.externalPort || serverRuntimeDraft.listenPort}` : ''}
+                                {u.gateway ? ` (шлюз ${u.gateway})` : ''}
+                                {detail ? <div className="text-[10px] text-emerald-300/80 mt-0.5">{detail}</div> : null}
+                              </div>
+                            ) : (
+                              <div>⚠️ {detail}</div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Right Column: Server SQL, RCON Engine Intervals, Cloud Backup & Security */}
