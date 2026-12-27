@@ -445,7 +445,7 @@ import {
 import * as ReactWindow from 'react-window';
 import packageJsonMeta from '../package.json';
 
-export const FALLBACK_COMPILED_VERSION = '1.0.4';
+export const FALLBACK_COMPILED_VERSION = '1.0.5';
 export const FACTUAL_BUILTIN_APP_VERSION = (
   (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ||
   (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_APP_VERSION) ||
@@ -19065,8 +19065,11 @@ export default function App() {
               <div className="bg-rose-950/30 border border-rose-500/40 rounded-xl px-3 py-1 text-[11px] text-rose-200 flex items-center justify-between gap-2">
                 <div className="flex items-center space-x-1.5 truncate">
                   <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                  <span className="truncate">
-                    <strong>RCON ({formatProtectedServerEndpoint(currentServer, isMasterAdmin)}):</strong> {lastRconError}
+                  <span className="truncate" title={lastRconError}>
+                    <strong>RCON ({formatProtectedServerEndpoint(currentServer, isMasterAdmin)}):</strong>{' '}
+                    {lastRconError === 'RCON unreachable or auth failed'
+                      ? 'Управляющий Сервер (или его Служба Windows) ещё работает на старой версии <= 1.0.3 — обновите Arma Commander Server до актуальной версии'
+                      : lastRconError}
                   </span>
                 </div>
                 <button

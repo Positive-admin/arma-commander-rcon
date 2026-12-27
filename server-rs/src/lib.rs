@@ -154,6 +154,8 @@ async fn restart_services_handler(State(state): State<AppState>, headers: Header
     };
     // Drop persistent RCON sockets so the background loop reconnects cleanly
     state.persistent_rcon.write().await.clear();
+    state.rcon_known_ports.write().await.clear();
+    state.rcon_inspect_cache.write().await.clear();
     let cfg = state.sql_config.read().await.clone();
     let mysql_ok = match connect_mysql_pool(&cfg).await {
         Ok(pool) => {
@@ -1165,13 +1167,19 @@ async fn mysql_mutate_handler(
         // Real-time synchronization across ALL connected admin clients (Desktop + Android)
         match action {
             "saveServer" => {
-                state
-                    .broadcast_event(
-                        "server:mutation",
-                        json!({ "action": "save", "server": payload, "isExplicitAdminSave": true }),
-                        json!({ "admin": admin.nickname }),
-                    )
-                    .await;
+                let status_only = res
+                    .get("statusOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !status_only {
+                    state
+                        .broadcast_event(
+                            "server:mutation",
+                            json!({ "action": "save", "server": payload, "isExplicitAdminSave": true }),
+                            json!({ "admin": admin.nickname }),
+                        )
+                        .await;
+                }
             }
             "deleteServer" => {
                 state
@@ -1531,6 +1539,8 @@ async fn delete_server_handler(
         Err((c, m)) => return (c, Json(json!({ "success": false, "error": m }))).into_response(),
     };
     state.persistent_rcon.write().await.remove(&server_id);
+    state.rcon_known_ports.write().await.remove(&server_id);
+    state.rcon_inspect_cache.write().await.remove(&server_id);
     state.live_sessions.write().await.remove(&server_id);
     let res = mutate_mariadb(&state, "deleteServer", &json!({ "id": server_id }), &admin).await;
     if res.get("success").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1646,7 +1656,13 @@ async fn rcon_connect_and_query_handler(
         },
     };
 
-    Json(rcon_manager::inspect_server_once(&state, &target).await).into_response()
+    let manual_user_refresh = body
+        .get("manualUserRefresh")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    Json(rcon_manager::inspect_server_once_ext(&state, &target, manual_user_refresh).await)
+        .into_response()
 }
 
 fn extract_rcon_commands_from_body(body: &Value) -> Vec<String> {
@@ -3069,6 +3085,10 @@ pub async fn run_server_with_shutdown(
         moderation_engine: Arc::new(RwLock::new(ModerationRuntimeEngine::default())),
         persistent_rcon: Arc::new(RwLock::new(HashMap::new())),
         rcon_connect_locks: Arc::new(RwLock::new(HashMap::new())),
+        rcon_inspect_locks: Arc::new(RwLock::new(HashMap::new())),
+        rcon_inspect_cache: Arc::new(RwLock::new(HashMap::new())),
+        rcon_known_ports: Arc::new(RwLock::new(HashMap::new())),
+        rcon_slot_ips: Arc::new(RwLock::new(HashMap::new())),
         live_sessions: Arc::new(RwLock::new(HashMap::new())),
         recent_events: Arc::new(RwLock::new(VecDeque::with_capacity(200))),
         audit_logs: Arc::new(RwLock::new(VecDeque::with_capacity(1000))),

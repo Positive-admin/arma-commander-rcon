@@ -477,9 +477,28 @@ pub fn run() {
                 *g = saved.minimize_to_tray;
             }
 
-            // Start embedded native Rust 24/7 server unless Windows Service is already running
+            // Start embedded native Rust 24/7 server unless Windows Service is already running.
+            // If Windows Service IS installed, automatically check whether its binary in ProgramData
+            // is outdated compared to this newly installed Arma Commander Server version and upgrade it!
             let svc_initial = winservice::query_windows_service_status();
-            if !svc_initial.running {
+            let svc_outdated_initial = winservice::is_installed_service_binary_outdated(&state.data_dir);
+            if svc_initial.installed && svc_outdated_initial {
+                let port_up = state.port;
+                let dir_up = state.data_dir.clone();
+                let app_ver = app.package_info().version.to_string();
+                std::thread::spawn(move || {
+                    #[cfg(windows)]
+                    if let Err(err) = winservice::install_windows_service_elevated(port_up, &dir_up) {
+                        winservice::show_windows_message_box(
+                            "Обновление Службы Windows Arma Commander Server",
+                            &format!(
+                                "Не удалось автоматически обновить бинарник фоновой Службы Windows до v{app_ver}:\n{err}\n\nНажмите правой кнопкой по значку Arma Commander Server в трее → «Обновить службу Windows до v{app_ver}»."
+                            ),
+                            true,
+                        );
+                    }
+                });
+            } else if !svc_initial.running {
                 let tx = spawn_embedded_server(
                     state.port,
                     state.data_dir.clone(),
@@ -591,7 +610,9 @@ pub fn run() {
                             let app_handle = app.clone();
                             std::thread::spawn(move || {
                                 let cur_svc = winservice::query_windows_service_status();
-                                if cur_svc.installed {
+                                let needs_binary_upgrade =
+                                    cur_svc.installed && winservice::is_installed_service_binary_outdated(&dir_now);
+                                if cur_svc.installed && !needs_binary_upgrade {
                                     #[cfg(windows)]
                                     match winservice::uninstall_windows_service_elevated() {
                                         Ok(()) => {
@@ -704,6 +725,8 @@ pub fn run() {
 
             // Live tray status updater (every 5 seconds) + periodic working set trim (every 10 min)
             let tray_handle = tray.clone();
+            let app_ver_bg = app.package_info().version.to_string();
+            let data_dir_bg = state.data_dir.clone();
             tauri::async_runtime::spawn(async move {
                 let health_url = format!("http://127.0.0.1:{port_bg}/api/health");
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -715,6 +738,7 @@ pub fn run() {
                         let _ = arma_trim_memory();
                     }
                     let svc = winservice::query_windows_service_status();
+                    let svc_outdated = winservice::is_installed_service_binary_outdated(&data_dir_bg);
                     let label = match client_bg.get(&health_url).send().await {
                         Ok(resp) if resp.status().is_success() => {
                             let json_val: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -722,8 +746,16 @@ pub fn run() {
                                 .get("mysqlConnected")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
+                            let running_ver = json_val
+                                .get("version")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&app_ver_bg);
                             let db_txt = if mysql_ok { "MySQL OK" } else { "MySQL: не подключена" };
-                            let mode_txt = if svc.running { "Служба" } else { "Онлайн" };
+                            let mode_txt = if svc.running {
+                                format!("Служба v{running_ver}")
+                            } else {
+                                format!("Онлайн v{running_ver}")
+                            };
                             format!("● {mode_txt} • Порт {port_bg} • {db_txt}")
                         }
                         _ => format!("○ Оффлайн • Порт {port_bg}"),
@@ -731,7 +763,9 @@ pub fn run() {
                     let _ = status_item_bg.set_text(&label);
                     let _ = tray_handle.set_tooltip(Some(&format!("Arma Commander Server — {label}")));
                     let _ = service_item_bg.set_text(if svc.installed {
-                        if svc.running {
+                        if svc_outdated {
+                            "⟳ Обновить бинарник Службы Windows до текущей версии"
+                        } else if svc.running {
                             "Удалить службу Windows (активна)"
                         } else {
                             "Удалить службу Windows (остановлена)"

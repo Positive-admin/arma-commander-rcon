@@ -312,6 +312,10 @@ pub struct AppState {
     pub moderation_engine: Arc<RwLock<ModerationRuntimeEngine>>,
     pub persistent_rcon: Arc<RwLock<HashMap<String, Arc<PersistentBattlEyeSession>>>>,
     pub rcon_connect_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub rcon_inspect_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub rcon_inspect_cache: Arc<RwLock<HashMap<String, (i64, serde_json::Value)>>>,
+    pub rcon_known_ports: Arc<RwLock<HashMap<String, u16>>>,
+    pub rcon_slot_ips: Arc<RwLock<HashMap<String, HashMap<u32, (String, String, i64)>>>>,
     pub live_sessions: Arc<RwLock<HashMap<String, LiveRconSessionSnapshot>>>,
     pub recent_events: Arc<RwLock<VecDeque<RealtimeEventEnvelope>>>,
     pub audit_logs: Arc<RwLock<VecDeque<AdminAuditLogRecord>>>,
@@ -409,6 +413,17 @@ impl AppState {
             return lock;
         }
         let mut guard = self.rcon_connect_locks.write().await;
+        guard
+            .entry(server_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn rcon_inspect_lock(&self, server_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self.rcon_inspect_locks.read().await.get(server_id).cloned() {
+            return lock;
+        }
+        let mut guard = self.rcon_inspect_locks.write().await;
         guard
             .entry(server_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))

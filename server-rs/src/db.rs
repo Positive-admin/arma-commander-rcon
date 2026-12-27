@@ -1329,37 +1329,151 @@ pub async fn mutate_mariadb(
     let res: Result<Value, String> = match action {
         "saveServer" => {
             let id = str_field("id");
-            let name = str_field("name");
-            let ip = str_field("ip");
-            let port = payload.get("port").and_then(|v| v.as_i64()).unwrap_or(2302) as i32;
-            let rcon_port = payload.get("rconPort").and_then(|v| v.as_i64()).unwrap_or(2306) as i32;
-            let rcon_password = str_field("rconPassword");
-            let game_type = payload.get("gameType").and_then(|v| v.as_str()).unwrap_or("Arma 3");
-            let enabled = if payload.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) { 1i8 } else { 0i8 };
-            sqlx::query(
-                "INSERT INTO `arma_servers` (`id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`, `enabled`)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                 ON DUPLICATE KEY UPDATE
-                   `name` = VALUES(`name`),
-                   `ip` = VALUES(`ip`),
-                   `port` = VALUES(`port`),
-                   `rcon_port` = IF(VALUES(`rcon_port`) > 0, VALUES(`rcon_port`), `rcon_port`),
-                   `rcon_password` = IF(VALUES(`rcon_password`) <> '', VALUES(`rcon_password`), `rcon_password`),
-                   `game_type` = VALUES(`game_type`),
-                   `enabled` = VALUES(`enabled`)",
-            )
-            .bind(&id)
-            .bind(&name)
-            .bind(&ip)
-            .bind(port)
-            .bind(rcon_port)
-            .bind(&rcon_password)
-            .bind(game_type)
-            .bind(enabled)
-            .execute(&pool)
-            .await
-            .map(|_| json!({ "success": true, "id": id }))
-            .map_err(|e| e.to_string())
+            let is_explicit = payload
+                .get("isExplicitAdminSave")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || payload
+                    .get("allowNew")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let can_edit_creds =
+                is_explicit && (viewer.is_master_or_senior() || viewer.can_manage_servers);
+
+            if !can_edit_creds {
+                // Background telemetry/status sync from a client MUST NEVER overwrite server IP, ports,
+                // RCON password, or enabled flag in MySQL (prevents masked non-master fields from corrupting RCON).
+                let current_map = str_field("currentMap");
+                let mission = str_field("mission");
+                let players_online =
+                    payload.get("playersOnline").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let max_players =
+                    payload.get("maxPlayers").and_then(|v| v.as_i64()).unwrap_or(64) as i32;
+                let is_online = if payload
+                    .get("isOnline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    1i8
+                } else {
+                    0i8
+                };
+                let latency_ms =
+                    payload.get("queryLatencyMs").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                sqlx::query(
+                    "UPDATE `arma_servers`
+                     SET `current_map` = IF(? <> '', ?, `current_map`),
+                         `mission` = IF(? <> '', ?, `mission`),
+                         `players_online` = ?,
+                         `max_players` = IF(? > 0, ?, `max_players`),
+                         `is_online` = ?,
+                         `query_latency_ms` = IF(? > 0, ?, `query_latency_ms`)
+                     WHERE `id` = ?",
+                )
+                .bind(&current_map)
+                .bind(&current_map)
+                .bind(&mission)
+                .bind(&mission)
+                .bind(players_online)
+                .bind(max_players)
+                .bind(max_players)
+                .bind(is_online)
+                .bind(latency_ms)
+                .bind(latency_ms)
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true, "id": id, "statusOnly": true }))
+                .map_err(|e| e.to_string())
+            } else {
+                let name = str_field("name");
+                let raw_ip = {
+                    let s = str_field("ip");
+                    if s.is_empty() {
+                        str_field("encryptedIp")
+                    } else {
+                        s
+                    }
+                };
+                let ip = unwrap_legacy_vault(&raw_ip);
+                let port = payload
+                    .get("port")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| {
+                        payload
+                            .get("encryptedPort")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| unwrap_legacy_vault(s).parse::<i64>().ok())
+                    })
+                    .unwrap_or(2302) as i32;
+                let rcon_port = payload
+                    .get("rconPort")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| {
+                        payload
+                            .get("encryptedRconPort")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| unwrap_legacy_vault(s).parse::<i64>().ok())
+                    })
+                    .unwrap_or(0) as i32;
+                let raw_pw = {
+                    let direct = str_field("rconPassword");
+                    if !direct.is_empty() && !direct.contains('•') && !direct.contains('🔒') {
+                        direct
+                    } else {
+                        str_field("encryptedRconPassword")
+                    }
+                };
+                let unwrapped_pw = unwrap_legacy_vault(&raw_pw);
+                let rcon_password = if unwrapped_pw.contains('•') || unwrapped_pw.contains('🔒') {
+                    String::new()
+                } else {
+                    unwrapped_pw
+                };
+                let game_type = payload
+                    .get("gameType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Arma 3");
+                let enabled = if payload
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+                {
+                    1i8
+                } else {
+                    0i8
+                };
+
+                // Drop cached RCON session & port hint so updated credentials take effect immediately
+                state.persistent_rcon.write().await.remove(&id);
+                state.rcon_known_ports.write().await.remove(&id);
+                state.rcon_inspect_cache.write().await.remove(&id);
+
+                sqlx::query(
+                    "INSERT INTO `arma_servers` (`id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`, `enabled`)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                       `name` = IF(VALUES(`name`) <> '', VALUES(`name`), `name`),
+                       `ip` = IF(VALUES(`ip`) <> '' AND VALUES(`ip`) <> '127.0.0.1', VALUES(`ip`), `ip`),
+                       `port` = IF(VALUES(`port`) > 0, VALUES(`port`), `port`),
+                       `rcon_port` = IF(VALUES(`rcon_port`) > 0, VALUES(`rcon_port`), `rcon_port`),
+                       `rcon_password` = IF(VALUES(`rcon_password`) <> '', VALUES(`rcon_password`), `rcon_password`),
+                       `game_type` = VALUES(`game_type`),
+                       `enabled` = VALUES(`enabled`)",
+                )
+                .bind(&id)
+                .bind(&name)
+                .bind(&ip)
+                .bind(port)
+                .bind(rcon_port)
+                .bind(&rcon_password)
+                .bind(game_type)
+                .bind(enabled)
+                .execute(&pool)
+                .await
+                .map(|_| json!({ "success": true, "id": id }))
+                .map_err(|e| e.to_string())
+            }
         }
         "deleteServer" => {
             let id = str_field("id");

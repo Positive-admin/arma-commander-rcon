@@ -32,13 +32,16 @@ pub fn show_windows_message_box(title: &str, text: &str, is_error: bool) {
 #[cfg(not(windows))]
 pub fn show_windows_message_box(_title: &str, _text: &str, _is_error: bool) {}
 
-pub fn resolve_service_binary_path() -> Option<PathBuf> {
+pub fn resolve_packaged_sidecar_binary_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             let candidates = [
                 exe_dir.join("arma-commander-server.exe"),
                 exe_dir.join("arma-commander-server-x86_64-pc-windows-msvc.exe"),
                 exe_dir.join("binaries").join("arma-commander-server.exe"),
+                exe_dir
+                    .join("binaries")
+                    .join("arma-commander-server-x86_64-pc-windows-msvc.exe"),
             ];
             for c in candidates {
                 if c.exists() {
@@ -47,11 +50,61 @@ pub fn resolve_service_binary_path() -> Option<PathBuf> {
             }
         }
     }
+    None
+}
+
+pub fn resolve_service_binary_path() -> Option<PathBuf> {
+    if let Some(packaged) = resolve_packaged_sidecar_binary_path() {
+        return Some(packaged);
+    }
     let fallback = PathBuf::from("C:\\ProgramData\\ArmaCommanderServer\\arma-commander-server.exe");
     if fallback.exists() {
         return Some(fallback);
     }
     None
+}
+
+fn compute_file_sha256(path: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
+/// Returns `true` when the Windows Service `ArmaCommanderServer` is installed, a newer packaged
+/// sidecar binary exists next to `Arma Commander Server`, and `data_dir\arma-commander-server.exe`
+/// has a different SHA-256 hash (meaning the service is still running an older release binary!).
+pub fn is_installed_service_binary_outdated(data_dir: &Path) -> bool {
+    let svc = query_windows_service_status();
+    if !svc.installed {
+        return false;
+    }
+    let Some(src_bin) = resolve_packaged_sidecar_binary_path() else {
+        return false;
+    };
+    let svc_bin = data_dir.join("arma-commander-server.exe");
+    if src_bin == svc_bin {
+        return false;
+    }
+    let Some(src_hash) = compute_file_sha256(&src_bin) else {
+        return false;
+    };
+    let Some(svc_hash) = compute_file_sha256(&svc_bin) else {
+        return true;
+    };
+    src_hash != svc_hash
 }
 
 #[cfg(windows)]
