@@ -165,7 +165,7 @@ function installNativeFetchProxy(): void {
       /\/api\/updates\/upload|\/api\/cloud-backup|\/api\/mysql\/mutate/i.test(rawUrl) &&
       (Boolean(bodyBase64) || /exportDatabaseSqlDump|batchImportDossiers|optimizeDatabaseTables/i.test(bodyText || ''));
 
-    const nativeResp = await invoke<NativeHttpResponsePayload>('arma_native_http_fetch', {
+    const invokePromise = invoke<NativeHttpResponsePayload>('arma_native_http_fetch', {
       req: {
         url: rawUrl,
         method,
@@ -174,7 +174,34 @@ function installNativeFetchProxy(): void {
         bodyBase64,
         timeoutMs: isLongTransfer ? 180000 : 30000,
       },
+    }).catch((err: unknown) => {
+      if (err instanceof Error) throw err;
+      throw new Error(typeof err === 'string' && err.trim() ? err : 'Ошибка HTTP-запроса');
     });
+
+    const signal = init?.signal;
+    const nativeResp = await (signal
+      ? new Promise<NativeHttpResponsePayload>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+            return;
+          }
+          const onAbort = () => {
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          invokePromise.then(
+            (val) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        })
+      : invokePromise);
 
     const respHeaders = new Headers();
     for (const [k, v] of nativeResp.headers || []) {

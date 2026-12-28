@@ -29,6 +29,8 @@ impl Default for AppRuntimeState {
         let http_client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(45))
+            .pool_idle_timeout(Some(std::time::Duration::from_secs(15)))
+            .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
             .danger_accept_invalid_certs(true)
             .pool_max_idle_per_host(8)
             .build()
@@ -312,38 +314,66 @@ async fn arma_native_http_fetch(
         .map_err(|e| format!("Invalid HTTP method: {e}"))?;
 
     let timeout_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 600_000);
-    let mut builder = state
-        .http_client
-        .request(method, &req.url)
-        .timeout(std::time::Duration::from_millis(timeout_ms));
-
-    if let Some(hdrs) = req.headers {
-        for (k, v) in hdrs {
+    let body_bytes_payload: Option<Vec<u8>> = if let Some(b64) = req.body_base64 {
+        Some(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("Invalid request body base64: {e}"))?,
+        )
+    } else {
+        req.body_text.map(|t| t.into_bytes())
+    };
+    let headers_vec: Vec<(String, String)> = req
+        .headers
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| {
             let lower = k.to_ascii_lowercase();
-            if lower == "host"
-                || lower == "content-length"
-                || lower == "origin"
-                || lower == "accept-encoding"
-            {
-                continue;
+            lower != "host"
+                && lower != "content-length"
+                && lower != "origin"
+                && lower != "accept-encoding"
+        })
+        .collect();
+
+    let is_idempotent = method == reqwest::Method::GET || method == reqwest::Method::HEAD;
+    let max_attempts: usize = if is_idempotent { 2 } else { 1 };
+    let mut last_err = String::new();
+    let mut resp_opt = None;
+
+    for attempt in 0..max_attempts {
+        let mut builder = state
+            .http_client
+            .request(method.clone(), &req.url)
+            .timeout(std::time::Duration::from_millis(timeout_ms));
+        for (k, v) in &headers_vec {
+            builder = builder.header(k, v);
+        }
+        if attempt > 0 {
+            builder = builder.header("Connection", "close");
+        }
+        if let Some(ref bytes) = body_bytes_payload {
+            builder = builder.body(bytes.clone());
+        }
+        match builder.send().await {
+            Ok(r) => {
+                resp_opt = Some(r);
+                break;
             }
-            builder = builder.header(&k, &v);
+            Err(e) => {
+                let retryable = attempt + 1 < max_attempts
+                    && (e.is_connect() || e.is_request() || e.is_body());
+                last_err = format!("Failed to fetch: {e}");
+                if retryable {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
         }
     }
 
-    if let Some(b64) = req.body_base64 {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("Invalid request body base64: {e}"))?;
-        builder = builder.body(bytes);
-    } else if let Some(text) = req.body_text {
-        builder = builder.body(text);
-    }
-
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch: {e}"))?;
+    let resp = resp_opt.ok_or(last_err)?;
 
     let status = resp.status();
     let status_code = status.as_u16();

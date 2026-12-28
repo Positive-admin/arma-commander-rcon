@@ -86,25 +86,34 @@ fn compute_file_sha256(path: &Path) -> Option<[u8; 32]> {
 /// Returns `true` when the Windows Service `ArmaCommanderServer` is installed, a newer packaged
 /// sidecar binary exists next to `Arma Commander Server`, and `data_dir\arma-commander-server.exe`
 /// has a different SHA-256 hash (meaning the service is still running an older release binary!).
-pub fn is_installed_service_binary_outdated(data_dir: &Path) -> bool {
-    let svc = query_windows_service_status();
-    if !svc.installed {
+pub fn is_installed_service_binary_outdated_known(data_dir: &Path, svc_installed: bool) -> bool {
+    use std::sync::OnceLock;
+    static PACKAGED_HASH: OnceLock<Option<(PathBuf, [u8; 32])>> = OnceLock::new();
+
+    if !svc_installed {
         return false;
     }
-    let Some(src_bin) = resolve_packaged_sidecar_binary_path() else {
+    let packaged = PACKAGED_HASH.get_or_init(|| {
+        let src_bin = resolve_packaged_sidecar_binary_path()?;
+        let hash = compute_file_sha256(&src_bin)?;
+        Some((src_bin, hash))
+    });
+    let Some((src_bin, src_hash)) = packaged.as_ref() else {
         return false;
     };
     let svc_bin = data_dir.join("arma-commander-server.exe");
-    if src_bin == svc_bin {
+    if src_bin == &svc_bin {
         return false;
     }
-    let Some(src_hash) = compute_file_sha256(&src_bin) else {
-        return false;
-    };
     let Some(svc_hash) = compute_file_sha256(&svc_bin) else {
         return true;
     };
-    src_hash != svc_hash
+    src_hash != &svc_hash
+}
+
+pub fn is_installed_service_binary_outdated(data_dir: &Path) -> bool {
+    let svc = query_windows_service_status();
+    is_installed_service_binary_outdated_known(data_dir, svc.installed)
 }
 
 #[cfg(windows)]

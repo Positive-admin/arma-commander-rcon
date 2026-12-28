@@ -498,14 +498,28 @@ export async function probeServerConnection(
   const url = base ? `${base}/api/server/status` : buildClientServerApiUrl('/api/server/status');
 
   const startedAt = Date.now();
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const fetchOnceWithTimeout = async (perAttemptMs: number) => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), perAttemptMs) : null;
+    try {
+      return await fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
   try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      ...(controller ? { signal: controller.signal } : {}),
-    });
+    let res: Response;
+    try {
+      res = await fetchOnceWithTimeout(timeoutMs);
+    } catch (firstErr: any) {
+      // One quick retry after 300ms so a transient keep-alive reset or local hiccup never triggers false offline
+      await new Promise((r) => setTimeout(r, 300));
+      res = await fetchOnceWithTimeout(Math.max(2500, timeoutMs));
+    }
     const latencyMs = Date.now() - startedAt;
     if (!res.ok) {
       return {
@@ -641,11 +655,9 @@ export async function probeServerConnection(
       error:
         err?.name === 'AbortError'
           ? `Таймаут подключения к серверу (${timeoutMs} мс)`
-          : err?.message || 'Сервер недоступен',
+          : err?.message || (typeof err === 'string' && err.trim() ? err : 'Сервер недоступен'),
       checkedAt: Date.now(),
     };
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 

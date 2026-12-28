@@ -2447,14 +2447,19 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  const consecutiveHealthFailuresRef = useRef(0);
+  const hasEverReachedServerRef = useRef(false);
+
   const handleProbeClientServer = useCallback(
     async (showSuccessNotice = false, overrideAddress?: string) => {
       const health = await probeServerConnection(5000, overrideAddress);
-      setServerHealth(health);
-      if (health.upnp) {
-        setUpnpLiveStatus(health.upnp);
-      }
       if (health.reachable) {
+        consecutiveHealthFailuresRef.current = 0;
+        hasEverReachedServerRef.current = true;
+        setServerHealth(health);
+        if (health.upnp) {
+          setUpnpLiveStatus(health.upnp);
+        }
         dismissSystemMessageByDedupeKey('client:server-unreachable');
         if (health.natLoopbackBypassed) {
           notifyInfo(
@@ -2470,18 +2475,29 @@ export default function App() {
           );
         }
       } else {
-        notifyWarning(
-          'Нет связи с сервером',
-          `Клиент не может подключиться к серверу (${health.serverUrl}): ${health.error || 'сервер недоступен'}`,
-          {
-            dedupeKey: 'client:server-unreachable',
-            actionLabel: 'Настроить сервер',
-            onAction: () => {
-              setServerEndpointInput(getClientServerBaseUrl());
-              setShowServerEndpointModal(true);
-            },
-          }
-        );
+        consecutiveHealthFailuresRef.current += 1;
+        // Require 2 consecutive failed background probes before flipping an active session to Offline
+        // so a single transient local hiccup does not spam warnings; manual checks report immediately.
+        const shouldReportOffline =
+          showSuccessNotice ||
+          Boolean(overrideAddress) ||
+          !hasEverReachedServerRef.current ||
+          consecutiveHealthFailuresRef.current >= 2;
+        if (shouldReportOffline) {
+          setServerHealth(health);
+          notifyWarning(
+            'Нет связи с сервером',
+            `Клиент не может подключиться к серверу (${health.serverUrl}): ${health.error || 'сервер недоступен'}`,
+            {
+              dedupeKey: 'client:server-unreachable',
+              actionLabel: 'Настроить сервер',
+              onAction: () => {
+                setServerEndpointInput(getClientServerBaseUrl());
+                setShowServerEndpointModal(true);
+              },
+            }
+          );
+        }
       }
       return health;
     },

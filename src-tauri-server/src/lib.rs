@@ -52,7 +52,14 @@ fn spawn_embedded_server(
                 break;
             }
             // If Windows Service took over the port, wait cleanly without exiting the supervisor
-            let svc = winservice::query_windows_service_status();
+            let svc = tokio::task::spawn_blocking(winservice::query_windows_service_status)
+                .await
+                .unwrap_or_else(|_| winservice::WindowsServiceStatus {
+                    installed: false,
+                    running: false,
+                    service_name: winservice::WINDOWS_SERVICE_NAME.to_string(),
+                    binary_path: String::new(),
+                });
             if svc.running {
                 if let Ok(mut g) = bind_error.lock() {
                     *g = String::new();
@@ -332,33 +339,66 @@ async fn arma_native_http_fetch(
     let method = reqwest::Method::from_bytes(method_str.as_bytes())
         .map_err(|e| format!("Invalid HTTP method: {e}"))?;
     let timeout_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 600_000);
-    let mut builder = state
-        .http_client
-        .request(method, &req.url)
-        .timeout(std::time::Duration::from_millis(timeout_ms));
-
-    if let Some(hdrs) = req.headers {
-        for (k, v) in hdrs {
+    let body_bytes_payload: Option<Vec<u8>> = if let Some(b64) = req.body_base64 {
+        Some(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| format!("Invalid base64: {e}"))?,
+        )
+    } else {
+        req.body_text.map(|t| t.into_bytes())
+    };
+    let headers_vec: Vec<(String, String)> = req
+        .headers
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(k, _)| {
             let lower = k.to_ascii_lowercase();
-            if lower == "host" || lower == "content-length" || lower == "origin" || lower == "accept-encoding" {
-                continue;
+            lower != "host"
+                && lower != "content-length"
+                && lower != "origin"
+                && lower != "accept-encoding"
+        })
+        .collect();
+
+    let is_idempotent = method == reqwest::Method::GET || method == reqwest::Method::HEAD;
+    let max_attempts: usize = if is_idempotent { 2 } else { 1 };
+    let mut last_err = String::new();
+    let mut resp_opt = None;
+
+    for attempt in 0..max_attempts {
+        let mut builder = state
+            .http_client
+            .request(method.clone(), &req.url)
+            .timeout(std::time::Duration::from_millis(timeout_ms));
+        for (k, v) in &headers_vec {
+            builder = builder.header(k, v);
+        }
+        if attempt > 0 {
+            builder = builder.header("Connection", "close");
+        }
+        if let Some(ref bytes) = body_bytes_payload {
+            builder = builder.body(bytes.clone());
+        }
+        match builder.send().await {
+            Ok(r) => {
+                resp_opt = Some(r);
+                break;
             }
-            builder = builder.header(&k, &v);
+            Err(e) => {
+                let retryable = attempt + 1 < max_attempts
+                    && (e.is_connect() || e.is_request() || e.is_body());
+                last_err = format!("Failed to fetch: {e}");
+                if retryable {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
         }
     }
-    if let Some(b64) = req.body_base64 {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("Invalid base64: {e}"))?;
-        builder = builder.body(bytes);
-    } else if let Some(text) = req.body_text {
-        builder = builder.body(text);
-    }
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch: {e}"))?;
+    let resp = resp_opt.ok_or(last_err)?;
     let status = resp.status();
     let status_code = status.as_u16();
     let status_text = status.canonical_reason().unwrap_or("").to_string();
@@ -443,6 +483,8 @@ pub fn run() {
     let http_client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(6))
         .timeout(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(Some(std::time::Duration::from_secs(15)))
+        .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
         .danger_accept_invalid_certs(true)
         .build()
         .unwrap_or_default();
@@ -753,15 +795,46 @@ pub fn run() {
                 let health_url = format!("http://127.0.0.1:{port_bg}/api/health");
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
                 let mut ticks: u64 = 0;
+                let mut cached_svc_outdated = false;
                 loop {
                     ticker.tick().await;
                     ticks = ticks.wrapping_add(1);
                     if ticks % 120 == 0 {
                         let _ = arma_trim_memory();
                     }
-                    let svc = winservice::query_windows_service_status();
-                    let svc_outdated = winservice::is_installed_service_binary_outdated(&data_dir_bg);
-                    let label = match client_bg.get(&health_url).send().await {
+                    // Run synchronous sc.exe / SHA-256 disk checks on the blocking threadpool so
+                    // the embedded Axum server and HTTP bridge on Tokio workers are NEVER stalled!
+                    let check_hash_now = ticks == 1 || ticks % 12 == 0;
+                    let dir_for_check = data_dir_bg.clone();
+                    let (svc, outdated_opt) = tokio::task::spawn_blocking(move || {
+                        let svc = winservice::query_windows_service_status();
+                        let outdated = if check_hash_now {
+                            Some(winservice::is_installed_service_binary_outdated_known(
+                                &dir_for_check,
+                                svc.installed,
+                            ))
+                        } else {
+                            None
+                        };
+                        (svc, outdated)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            winservice::WindowsServiceStatus {
+                                installed: false,
+                                running: false,
+                                service_name: winservice::WINDOWS_SERVICE_NAME.to_string(),
+                                binary_path: String::new(),
+                            },
+                            None,
+                        )
+                    });
+                    if let Some(outdated_val) = outdated_opt {
+                        cached_svc_outdated = outdated_val;
+                    }
+                    let svc_outdated = svc.installed && cached_svc_outdated;
+                    let label = match client_bg.get(&health_url).timeout(std::time::Duration::from_secs(4)).send().await {
                         Ok(resp) if resp.status().is_success() => {
                             let json_val: serde_json::Value = resp.json().await.unwrap_or_default();
                             let mysql_ok = json_val

@@ -288,7 +288,9 @@ pub async fn release_leader_lease(pool: &MySqlPool, instance_id: &str) {
     .await;
 }
 
-/// Spawns the background HA Leader Election loop (renews lease every 10s, TTL 35s).
+/// Spawns the background HA Leader Election loop (renews lease every 10s, TTL 35s)
+/// and refreshes the in-memory `cached_cluster_peers` snapshot so `/api/health` and
+/// `/api/server/status` ALWAYS respond in <1ms from RAM without touching MySQL.
 pub fn spawn_ha_leader_elector(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(10));
@@ -297,6 +299,8 @@ pub fn spawn_ha_leader_elector(state: AppState) {
             let pool_opt = state.db_pool.read().await.clone();
             if let Some(pool) = pool_opt {
                 let _ = try_acquire_or_renew_leader_lease(&pool, &state).await;
+                let peers = load_live_ha_cluster_peers(&pool).await;
+                *state.cached_cluster_peers.write().await = peers;
             }
         }
     });

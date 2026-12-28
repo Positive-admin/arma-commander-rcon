@@ -69,7 +69,7 @@ pub async fn connect_mysql_pool(cfg: &SqlConnectionConfig) -> Result<MySqlPool, 
         .to_mysql_url()
         .ok_or_else(|| "MySQL host, user, or database is empty".to_string())?;
     let pool = MySqlPoolOptions::new()
-        .max_connections(16)
+        .max_connections(32)
         .acquire_timeout(std::time::Duration::from_secs(6))
         .connect(&url)
         .await

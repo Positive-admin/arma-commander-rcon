@@ -61,11 +61,9 @@ fn client_ip_from_headers(headers: &HeaderMap) -> String {
 
 async fn build_cluster_summary_json(state: &AppState) -> Value {
     let ha = state.ha_leader_status.read().await.clone();
-    let peers = if let Some(pool) = state.db_pool.read().await.clone() {
-        scheduler::load_live_ha_cluster_peers(&pool).await
-    } else {
-        Vec::new()
-    };
+    // Always read pre-cached cluster peers from RAM so /api/health and /api/server/status
+    // never block on MySQL pool contention or table scans.
+    let peers = state.cached_cluster_peers.read().await.clone();
     json!({
         "serverId": state.instance_id.as_str(),
         "role": if ha.is_leader { "primary" } else { "standby" },
@@ -3103,6 +3101,7 @@ pub async fn run_server_with_shutdown(
         instance_id: Arc::new(instance_id),
         host_label: Arc::new(host_label),
         ha_leader_status: Arc::new(RwLock::new(initial_ha_status)),
+        cached_cluster_peers: Arc::new(RwLock::new(Vec::new())),
         data_dir,
         updates_dir,
         session_secret: Arc::new(RwLock::new(session_secret)),
@@ -3161,6 +3160,8 @@ pub async fn run_server_with_shutdown(
     // Immediate HA leader election on startup + background lease renewer (10s tick, 35s TTL)
     if let Some(pool) = state.db_pool.read().await.clone() {
         let _ = scheduler::try_acquire_or_renew_leader_lease(&pool, &state).await;
+        let peers = scheduler::load_live_ha_cluster_peers(&pool).await;
+        *state.cached_cluster_peers.write().await = peers;
     }
     scheduler::spawn_ha_leader_elector(state.clone());
 
@@ -3381,8 +3382,10 @@ pub async fn run_server_with_shutdown(
     let mut serve_shutdown_rx = shutdown_rx.clone();
     let mut hard_stop_rx = shutdown_rx;
     let serve_fut = axum::serve(listener, app).with_graceful_shutdown(async move {
-        if !*serve_shutdown_rx.borrow() {
-            let _ = serve_shutdown_rx.changed().await;
+        while !*serve_shutdown_rx.borrow() {
+            if serve_shutdown_rx.changed().await.is_err() {
+                break;
+            }
         }
     });
 
@@ -3391,8 +3394,10 @@ pub async fn run_server_with_shutdown(
             res.map_err(|e| format!("Server error: {e}"))?;
         }
         _ = async move {
-            if !*hard_stop_rx.borrow() {
-                let _ = hard_stop_rx.changed().await;
+            while !*hard_stop_rx.borrow() {
+                if hard_stop_rx.changed().await.is_err() {
+                    break;
+                }
             }
             // Allow up to 2.5s for in-flight HTTP requests to finish, then close long-lived SSE/WS streams
             tokio::time::sleep(std::time::Duration::from_millis(2500)).await;

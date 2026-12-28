@@ -298,6 +298,7 @@ pub struct AppState {
     pub instance_id: Arc<String>,
     pub host_label: Arc<String>,
     pub ha_leader_status: Arc<RwLock<HaLeaderStatus>>,
+    pub cached_cluster_peers: Arc<RwLock<Vec<serde_json::Value>>>,
     pub data_dir: PathBuf,
     pub updates_dir: PathBuf,
     pub session_secret: Arc<RwLock<String>>,
