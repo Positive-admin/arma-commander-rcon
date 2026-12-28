@@ -280,7 +280,8 @@ export function ingestServerClusterTopology(
       ? normalizeServerBaseUrl(respondedFromUrl) || respondedFromUrl
       : getClientServerBaseUrl();
   const originResolved =
-    currentBase || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3000');
+    currentBase ||
+    (isRealWebServerOrigin() ? window.location.origin : 'http://127.0.0.1:3000');
 
   if (!clientClusterState.primaryUrl) {
     clientClusterState.primaryUrl = normalizeServerBaseUrl(originResolved) || originResolved;
@@ -324,9 +325,30 @@ export function ingestServerClusterTopology(
   emitClusterStateChange();
 }
 
+/**
+ * Returns `true` ONLY when the SPA is served by a real HTTP/HTTPS Control Server
+ * (and NOT inside Tauri 2's virtual `http(s)://tauri.localhost` WebView origin).
+ */
+export function isRealWebServerOrigin(): boolean {
+  if (typeof window === 'undefined' || !window.location) return false;
+  const proto = window.location.protocol;
+  if (proto !== 'http:' && proto !== 'https:') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  if (
+    !host ||
+    host === 'tauri.localhost' ||
+    host === 'asset.localhost' ||
+    host === 'ipc.localhost' ||
+    host.endsWith('.localhost')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function normalizeServerBaseUrl(rawUrl: string | undefined | null): string {
   const trimmed = String(rawUrl || '').trim();
-  if (!trimmed) return '';
+  if (!trimmed || /^https?:\/?\/?$/i.test(trimmed)) return '';
   const hasExplicitScheme = /^https?:\/\//i.test(trimmed);
   let candidate = trimmed.replace(/\/+$/, '');
   if (!hasExplicitScheme) {
@@ -334,9 +356,19 @@ export function normalizeServerBaseUrl(rawUrl: string | undefined | null): strin
   }
   try {
     const parsed = new URL(candidate);
+    const hostLower = (parsed.hostname || '').toLowerCase();
+    if (
+      !hostLower ||
+      hostLower === 'tauri.localhost' ||
+      hostLower === 'asset.localhost' ||
+      hostLower === 'ipc.localhost' ||
+      hostLower.endsWith('.localhost')
+    ) {
+      return '';
+    }
     const isBareIpOrLocalhost =
-      parsed.hostname === 'localhost' ||
-      /^\d{1,3}(\.\d{1,3}){3}$/.test(parsed.hostname);
+      hostLower === 'localhost' ||
+      /^\d{1,3}(\.\d{1,3}){3}$/.test(hostLower);
     // When user types a direct IP like "203.0.113.10" without a port, default to central Server port 3000
     if (!parsed.port && parsed.protocol === 'http:' && isBareIpOrLocalhost) {
       parsed.port = '3000';
@@ -405,15 +437,11 @@ export function clearSessionServerBaseUrl(): void {
 }
 
 export function getDefaultClientServerBaseUrl(): string {
-  if (typeof window === 'undefined') {
-    return 'http://127.0.0.1:3000';
-  }
-  const isFile = window.location.protocol === 'file:';
-  // Web SPA served from the Arma Commander Server uses same-origin ''
-  if (!isFile && (window.location.protocol === 'http:' || window.location.protocol === 'https:')) {
+  // Web SPA served directly from the Arma Commander Server uses same-origin ''
+  if (isRealWebServerOrigin()) {
     return '';
   }
-  // Standalone Electron desktop Client defaults to central server port 3000
+  // Standalone Tauri 2 Desktop / Server / Android app ALWAYS defaults to central server port 3000
   return 'http://127.0.0.1:3000';
 }
 
@@ -494,7 +522,7 @@ export async function probeServerConnection(
   const overrideBase = overrideAddress !== undefined ? normalizeServerBaseUrl(overrideAddress) : null;
   const base = overrideBase !== null ? overrideBase : getClientServerBaseUrl();
   const displayUrl =
-    base || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3000');
+    base || (isRealWebServerOrigin() ? window.location.origin : 'http://127.0.0.1:3000');
   const url = base ? `${base}/api/server/status` : buildClientServerApiUrl('/api/server/status');
 
   const startedAt = Date.now();
@@ -672,7 +700,7 @@ let lastFailoverAttemptAt = 0;
 function getCurrentNormalizedEndpoint(): string {
   const raw = getClientServerBaseUrl();
   if (raw) return normalizeServerBaseUrl(raw) || raw;
-  if (typeof window !== 'undefined' && (window.location.protocol === 'http:' || window.location.protocol === 'https:')) {
+  if (isRealWebServerOrigin()) {
     return normalizeServerBaseUrl(window.location.origin) || window.location.origin;
   }
   return 'http://127.0.0.1:3000';

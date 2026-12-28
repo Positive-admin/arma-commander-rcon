@@ -66,6 +66,7 @@ import {
   getSavedServerAddressForInput,
   clearSavedServerAddress,
   clearSessionServerBaseUrl,
+  isRealWebServerOrigin,
   normalizeServerBaseUrl,
   getClientClusterState,
   subscribeClientClusterState,
@@ -1992,10 +1993,7 @@ export default function App() {
   const [loginServerAddress, setLoginServerAddress] = useState<string>(() => {
     const saved = getSavedServerAddressForInput();
     if (saved) return saved;
-    if (
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:')
-    ) {
+    if (isRealWebServerOrigin()) {
       return window.location.origin;
     }
     return '';
@@ -2507,9 +2505,7 @@ export default function App() {
   useEffect(() => {
     const unsubTx = clientTransactionQueue.subscribe(setTxQueueSnapshot);
 
-    const hasHttpOrigin =
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+    const hasHttpOrigin = isRealWebServerOrigin();
     const hasConfiguredTarget = Boolean(getSavedServerAddressForInput()) || hasHttpOrigin;
 
     const electronApi = typeof window !== 'undefined' ? (window as any)?.electronAPI : null;
@@ -5933,10 +5929,12 @@ export default function App() {
     }
 
     const savedAddr = getSavedServerAddressForInput();
-    const hasHttpOrigin =
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:');
-    const targetAddr = savedAddr || (hasHttpOrigin ? window.location.origin : '');
+    const hasHttpOrigin = isRealWebServerOrigin();
+    const fallbackLocalServer =
+      serverHostModeInfo?.mode === 'server'
+        ? `http://127.0.0.1:${serverHostModeInfo.serverPort || 3000}`
+        : '';
+    const targetAddr = savedAddr || (hasHttpOrigin ? window.location.origin : fallbackLocalServer);
 
     if (!targetAddr) {
       hasEvaluatedAutoLoginRef.current = true;
@@ -6023,10 +6021,12 @@ export default function App() {
       return;
     }
     const rawAddr = loginServerAddress.trim() || getSavedServerAddressForInput();
-    const hasHttpOrigin =
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:');
-    const targetAddr = rawAddr || (hasHttpOrigin ? window.location.origin : '');
+    const hasHttpOrigin = isRealWebServerOrigin();
+    const fallbackLocalServer =
+      serverHostModeInfo?.mode === 'server'
+        ? `http://127.0.0.1:${serverHostModeInfo.serverPort || 3000}`
+        : '';
+    const targetAddr = rawAddr || (hasHttpOrigin ? window.location.origin : fallbackLocalServer);
     if (!targetAddr) {
       setAutoReconnectCountdown(null);
       return;
@@ -6094,10 +6094,13 @@ export default function App() {
 
   // Countdown timer effect for auto-reconnection in the authorization window
   useEffect(() => {
-    const hasHttpOrigin =
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:');
-    const hasTargetAddr = Boolean(loginServerAddress.trim() || getSavedServerAddressForInput() || hasHttpOrigin);
+    const hasHttpOrigin = isRealWebServerOrigin();
+    const hasTargetAddr = Boolean(
+      loginServerAddress.trim() ||
+        getSavedServerAddressForInput() ||
+        hasHttpOrigin ||
+        serverHostModeInfo?.mode === 'server'
+    );
 
     if (
       currentUser ||
@@ -6151,10 +6154,12 @@ export default function App() {
     e.preventDefault();
     setAuthError(null);
 
-    const hasHttpOrigin =
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:');
-    const rawServerAddr = loginServerAddress.trim() || (hasHttpOrigin ? window.location.origin : '');
+    const hasHttpOrigin = isRealWebServerOrigin();
+    const fallbackLocalServer =
+      serverHostModeInfo?.mode === 'server'
+        ? `http://127.0.0.1:${serverHostModeInfo.serverPort || 3000}`
+        : '';
+    const rawServerAddr = loginServerAddress.trim() || (hasHttpOrigin ? window.location.origin : fallbackLocalServer);
     if (!rawServerAddr) {
       setAuthError('Укажите IP-адрес или URL управляющего сервера (например: 203.0.113.10 или 198.51.100.10:3000)');
       return;
@@ -6311,10 +6316,14 @@ export default function App() {
       clearSessionServerBaseUrl();
       clearSavedServerAddress();
       setServerHealth(null);
-      const hasHttpOrigin =
-        typeof window !== 'undefined' &&
-        (window.location.protocol === 'http:' || window.location.protocol === 'https:');
-      setLoginServerAddress(hasHttpOrigin ? window.location.origin : '');
+      const hasHttpOrigin = isRealWebServerOrigin();
+      setLoginServerAddress(
+        hasHttpOrigin
+          ? window.location.origin
+          : serverHostModeInfo?.mode === 'server'
+            ? `http://127.0.0.1:${serverHostModeInfo.serverPort || 3000}`
+            : ''
+      );
     }
 
     showToast('Вы вышли из системы. Все оперативные данные очищены из памяти клиента.');
@@ -9620,7 +9629,7 @@ export default function App() {
     if (base && /^https?:\/\//i.test(base)) {
       return `${base}/api/updates`;
     }
-    if (typeof window !== 'undefined' && window.location && /^https?:$/i.test(window.location.protocol)) {
+    if (isRealWebServerOrigin()) {
       return `${window.location.origin}/api/updates`;
     }
     return '';
@@ -16481,9 +16490,9 @@ export default function App() {
   // VIEW 1: LOGIN SCREEN (КЛИЕНТ -> ПРЯМОЕ ПОДКЛЮЧЕНИЕ К СЕРВЕРУ ПО IP)
   // =========================================================================
   if (!currentUser) {
-    const hasHttpOrigin =
-      typeof window !== 'undefined' &&
-      (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+    const hasHttpOrigin = isRealWebServerOrigin();
+    const isLocalServerHost = serverHostModeInfo?.mode === 'server';
+    const localHostUrl = `http://127.0.0.1:${serverHostModeInfo?.serverPort || 3000}`;
 
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4 pb-[11vh] selection:bg-amber-500 selection:text-black">
@@ -16643,10 +16652,10 @@ export default function App() {
                 <label className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
                   Адрес сервера (IP или IP:Порт)
                 </label>
-                {hasHttpOrigin && (
+                {(hasHttpOrigin || isLocalServerHost) && (
                   <button
                     type="button"
-                    onClick={() => setLoginServerAddress(window.location.origin)}
+                    onClick={() => setLoginServerAddress(hasHttpOrigin ? window.location.origin : localHostUrl)}
                     className="text-[10px] font-mono text-cyan-400 hover:text-cyan-300 cursor-pointer"
                   >
                     Текущий хост
@@ -16673,7 +16682,8 @@ export default function App() {
                   disabled={isProbingLoginServer}
                   onClick={async () => {
                     const target =
-                      loginServerAddress.trim() || (hasHttpOrigin ? window.location.origin : '');
+                      loginServerAddress.trim() ||
+                      (hasHttpOrigin ? window.location.origin : isLocalServerHost ? localHostUrl : '');
                     const normalized = normalizeServerBaseUrl(target);
                     if (!normalized) {
                       setAuthError('Укажите корректный IP-адрес или URL сервера для проверки');

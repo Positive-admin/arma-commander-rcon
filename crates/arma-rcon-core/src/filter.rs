@@ -48,7 +48,10 @@ pub fn parse_reforger_map_and_scenario(
         } else if let Some(bslash_idx) = s.rfind('\\') {
             s = s[bslash_idx + 1..].to_string();
         }
-        if s.len() > 5 && s[s.len() - 5..].eq_ignore_ascii_case(".conf") {
+        if s.len() > 5
+            && s.as_bytes()[s.len() - 5..].eq_ignore_ascii_case(b".conf")
+            && s.is_char_boundary(s.len() - 5)
+        {
             s.truncate(s.len() - 5);
         }
         s.trim().to_string()
@@ -268,5 +271,9 @@ mod tests {
             parse_reforger_map_and_scenario("Conflict - Arland", "Arma Reforger", "", "RU #2"),
             ("Arland".to_string(), "Conflict - Arland".to_string())
         );
+        // Cyrillic / multi-byte UTF-8 map strings must never panic on `.conf` suffix check
+        let (t_ru, s_ru) = parse_reforger_map_and_scenario("Эверон", "Arma Reforger", "", "Сервер");
+        assert!(!t_ru.is_empty());
+        assert!(!s_ru.is_empty());
     }
 }

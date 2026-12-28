@@ -73,7 +73,8 @@ pub fn parse_players_output(raw: &str) -> Vec<ParsedPlayer> {
         if let Some(c) = re.captures(trimmed_line) {
             let raw_name = c[8].trim();
             let in_lobby = raw_name.len() >= 7
-                && raw_name[raw_name.len() - 7..].eq_ignore_ascii_case("(lobby)");
+                && raw_name.as_bytes()[raw_name.len() - 7..].eq_ignore_ascii_case(b"(lobby)")
+                && raw_name.is_char_boundary(raw_name.len() - 7);
             let name = if in_lobby {
                 raw_name[..raw_name.len() - 7].trim().to_string()
             } else {
@@ -196,5 +197,28 @@ mod tests {
         assert!(players[0].verified);
         assert_eq!(players[1].slot_id, 2);
         assert_eq!(players[1].name, "Medic Two");
+    }
+
+    #[test]
+    fn parses_cyrillic_and_utf8_nicknames_without_panic() {
+        let raw = "\
+Players on server:
+[#] [IP Address]:[Port] [Ping] [GUID] [Name]
+--------------------------------------------------
+0   198.51.100.10:2304   35   cf0e8f70000000000000000000000001(OK) Иван
+1   198.51.100.11:2304   42   cf0e8f70000000000000000000000002(OK) Вован
+2   198.51.100.12:2304   55   cf0e8f70000000000000000000000003(OK) Сергей (Lobby)
+3   198.51.100.13:2304   -1   - Снайпер_77 (Lobby)
+(4 players in total)";
+        let players = parse_players_output(raw);
+        assert_eq!(players.len(), 4);
+        assert_eq!(players[0].name, "Иван");
+        assert!(!players[0].in_lobby);
+        assert_eq!(players[1].name, "Вован");
+        assert!(!players[1].in_lobby);
+        assert_eq!(players[2].name, "Сергей");
+        assert!(players[2].in_lobby);
+        assert_eq!(players[3].name, "Снайпер_77");
+        assert!(players[3].in_lobby);
     }
 }
