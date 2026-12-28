@@ -182,25 +182,88 @@ function Log($m) {{
 try {{
   New-Item -ItemType Directory -Force -Path '{data}' | Out-Null
   Set-Content -LiteralPath $log -Value '' -Encoding UTF8
-  Log 'Начало установки службы {svc}...'
+  Log 'Начало установки/обновления службы {svc}...'
+
+  # Clean up leftover renamed binaries from any previous upgrades
+  Get-ChildItem -LiteralPath '{data}' -Filter 'arma-commander-server.exe.old*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
   $existing = Get-Service -Name '{svc}' -ErrorAction SilentlyContinue
   if ($existing) {{
-    Log 'Найдена существующая служба — останавливаем и удаляем...'
+    Log ('Найдена существующая служба (статус: ' + $existing.Status + ') — останавливаем...')
     try {{ Stop-Service -Name '{svc}' -Force -ErrorAction SilentlyContinue }} catch {{}}
-    Start-Sleep -Seconds 2
-    & sc.exe delete '{svc}' | Out-Null
-    Start-Sleep -Seconds 2
+    for ($i = 0; $i -lt 12; $i++) {{
+      $stNow = (Get-Service -Name '{svc}' -ErrorAction SilentlyContinue).Status
+      if ($stNow -eq 'Stopped' -or -not $stNow) {{ break }}
+      Start-Sleep -Milliseconds 500
+    }}
+  }}
+
+  # Ensure no lingering arma-commander-server.exe holds a file lock (critical when upgrading older builds with open SSE/WS streams)
+  $procs = Get-Process -Name 'arma-commander-server' -ErrorAction SilentlyContinue
+  if ($procs) {{
+    Log ('Принудительное завершение оставшихся процессов arma-commander-server (' + $procs.Count + ')...')
+    try {{ $procs | Stop-Process -Force -ErrorAction SilentlyContinue }} catch {{}}
+    try {{ & taskkill.exe /F /T /IM arma-commander-server.exe 2>$null | Out-Null }} catch {{}}
+    for ($i = 0; $i -lt 10; $i++) {{
+      if (-not (Get-Process -Name 'arma-commander-server' -ErrorAction SilentlyContinue)) {{ break }}
+      Start-Sleep -Milliseconds 500
+    }}
   }}
 
   if ('{src_bin}' -ne '{svc_bin}') {{
     Log 'Копирование бинарника службы в {svc_bin}...'
-    Copy-Item -LiteralPath '{src_bin}' -Destination '{svc_bin}' -Force
+    $copied = $false
+    $lastErr = ''
+    for ($try = 1; $try -le 5; $try++) {{
+      try {{
+        Copy-Item -LiteralPath '{src_bin}' -Destination '{svc_bin}' -Force
+        $copied = $true
+        break
+      }} catch {{
+        $lastErr = $_.Exception.Message
+        Log ('Попытка копирования ' + $try + '/5 не удалась: ' + $lastErr)
+        # Windows always allows renaming a locked/scanned executable aside so the new binary can be placed cleanly
+        if ($try -ge 2 -and (Test-Path -LiteralPath '{svc_bin}')) {{
+          $backupPath = '{svc_bin}.old.' + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + '.' + $try
+          try {{
+            Move-Item -LiteralPath '{svc_bin}' -Destination $backupPath -Force
+            Log ('Старый занятый файл перемещён в ' + $backupPath)
+          }} catch {{}}
+        }}
+        Start-Sleep -Milliseconds 800
+      }}
+    }}
+    if (-not $copied) {{
+      throw $lastErr
+    }}
   }}
 
   $binPathName = '\"{svc_bin}\" --service --port {port} --data-dir \"{data}\"'
-  Log ('Создание службы: ' + $binPathName)
-  New-Service -Name '{svc}' -BinaryPathName $binPathName -DisplayName '{disp}' -Description 'Arma Commander Native Rust 24/7 RCON & MariaDB Control Server' -StartupType Automatic | Out-Null
+  $existingNow = Get-Service -Name '{svc}' -ErrorAction SilentlyContinue
+  $keepExisting = $false
+  if ($existingNow) {{
+    $curImagePath = ''
+    try {{
+      $curImagePath = [string](Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\{svc}' -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
+    }} catch {{}}
+    if ($curImagePath.Trim() -eq $binPathName.Trim()) {{
+      Log 'Конфигурация службы уже актуальна — обновляем бинарник без пересоздания службы.'
+      try {{ Set-Service -Name '{svc}' -StartupType Automatic -ErrorAction SilentlyContinue }} catch {{}}
+      $keepExisting = $true
+    }} else {{
+      Log ('Путь службы изменился (' + $curImagePath + ') — пересоздаём службу...')
+      & sc.exe delete '{svc}' | Out-Null
+      for ($i = 0; $i -lt 12; $i++) {{
+        if (-not (Get-Service -Name '{svc}' -ErrorAction SilentlyContinue)) {{ break }}
+        Start-Sleep -Milliseconds 500
+      }}
+    }}
+  }}
+
+  if (-not $keepExisting) {{
+    Log ('Создание службы: ' + $binPathName)
+    New-Service -Name '{svc}' -BinaryPathName $binPathName -DisplayName '{disp}' -Description 'Arma Commander Native Rust 24/7 RCON & MariaDB Control Server' -StartupType Automatic | Out-Null
+  }}
 
   Log 'Настройка автоперезапуска службы при сбоях...'
   & sc.exe failure '{svc}' reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
@@ -219,7 +282,11 @@ try {{
 
   Log 'Запуск службы {svc}...'
   Start-Service -Name '{svc}'
-  Start-Sleep -Seconds 1
+  for ($i = 0; $i -lt 10; $i++) {{
+    $st = (Get-Service -Name '{svc}' -ErrorAction SilentlyContinue).Status
+    if ($st -eq 'Running') {{ break }}
+    Start-Sleep -Milliseconds 500
+  }}
   $st = (Get-Service -Name '{svc}').Status
   Log ('Готово! Текущий статус службы: ' + $st)
   exit 0
@@ -289,7 +356,14 @@ pub fn uninstall_windows_service_elevated() -> Result<(), String> {
     let script = format!(
         "\u{FEFF}$ErrorActionPreference = 'SilentlyContinue'
 Stop-Service -Name '{svc}' -Force
-Start-Sleep -Seconds 2
+for ($i = 0; $i -lt 8; $i++) {{
+  $st = (Get-Service -Name '{svc}').Status
+  if ($st -eq 'Stopped' -or -not $st) {{ break }}
+  Start-Sleep -Milliseconds 500
+}}
+Get-Process -Name 'arma-commander-server' | Stop-Process -Force
+& taskkill.exe /F /T /IM arma-commander-server.exe 2>$null | Out-Null
+Start-Sleep -Seconds 1
 & sc.exe delete '{svc}' | Out-Null
 Start-Sleep -Seconds 1
 exit 0

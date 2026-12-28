@@ -11,6 +11,6 @@ pub use battleye::{
 };
 pub use filter::{
     is_reforger_or_system_noise_message, is_reforger_server_descriptor, parse_incoming_chat_line,
-    ParsedChatLine,
+    parse_reforger_map_and_scenario, ParsedChatLine,
 };
 pub use parsers::{parse_bans_output, parse_players_output, ParsedBan, ParsedPlayer};

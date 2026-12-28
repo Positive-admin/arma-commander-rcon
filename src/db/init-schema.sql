@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS `arma_servers` (
   `name` VARCHAR(255) NOT NULL,
   `ip` VARCHAR(128) NOT NULL,
   `port` INT NOT NULL DEFAULT 2302,
+  `query_port` INT NOT NULL DEFAULT 0,
   `rcon_port` INT NOT NULL DEFAULT 2306,
   `rcon_password` VARCHAR(512) DEFAULT '',
   `encrypted_credentials` LONGTEXT NULL,

@@ -363,6 +363,7 @@ export interface MobileCommanderShellProps {
     name: string;
     ip: string;
     port: number;
+    queryPort?: number;
     rconPort: number;
     rconPassword: string;
     gameType: 'Arma 2' | 'Arma 3' | 'Arma Reforger';
@@ -638,6 +639,7 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
   const [newSrvName, setNewSrvName] = useState('');
   const [newSrvIp, setNewSrvIp] = useState('');
   const [newSrvPort, setNewSrvPort] = useState('2302');
+  const [newSrvQueryPort, setNewSrvQueryPort] = useState('');
   const [newSrvRconPort, setNewSrvRconPort] = useState('2306');
   const [newSrvRconPass, setNewSrvRconPass] = useState('');
   const [newSrvGameType, setNewSrvGameType] = useState<'Arma 3' | 'Arma 2' | 'Arma Reforger'>('Arma 3');
@@ -2292,7 +2294,18 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                     <button
                       key={gt}
                       type="button"
-                      onClick={() => setNewSrvGameType(gt)}
+                      onClick={() => {
+                        setNewSrvGameType(gt);
+                        if (gt === 'Arma Reforger') {
+                          if (newSrvPort === '2302' || !newSrvPort) setNewSrvPort('2001');
+                          if (newSrvRconPort === '2306' || !newSrvRconPort) setNewSrvRconPort('19999');
+                          if (!newSrvQueryPort) setNewSrvQueryPort('17777');
+                        } else {
+                          if (newSrvPort === '2001') setNewSrvPort('2302');
+                          if (newSrvRconPort === '19999') setNewSrvRconPort('2306');
+                          if (newSrvQueryPort === '17777') setNewSrvQueryPort('');
+                        }
+                      }}
                       className={`py-1.5 rounded-lg text-[11px] font-bold border ${
                         newSrvGameType === gt
                           ? 'bg-amber-500 text-slate-950 border-amber-400'
@@ -2310,20 +2323,28 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                   placeholder="IP адрес сервера"
                   className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
                 />
-                <div className="grid grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-3 gap-1.5">
                   <input
                     type="number"
                     value={newSrvPort}
                     onChange={(e) => setNewSrvPort(e.target.value)}
-                    placeholder="Игровой порт (2302)"
-                    className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
+                    placeholder={newSrvGameType === 'Arma Reforger' ? 'Игра (2001)' : 'Игра (2302)'}
+                    className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    value={newSrvQueryPort}
+                    onChange={(e) => setNewSrvQueryPort(e.target.value)}
+                    placeholder={newSrvGameType === 'Arma Reforger' ? 'A2S (17777)' : 'A2S (авто)'}
+                    title="A2S Query порт (UDP)"
+                    className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
                   />
                   <input
                     type="number"
                     value={newSrvRconPort}
                     onChange={(e) => setNewSrvRconPort(e.target.value)}
-                    placeholder="RCON порт (2306)"
-                    className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
+                    placeholder={newSrvGameType === 'Arma Reforger' ? 'RCON (19999)' : 'RCON (2306)'}
+                    className="px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white font-mono"
                   />
                 </div>
                 <input
@@ -2339,16 +2360,25 @@ export const MobileCommanderShell: React.FC<MobileCommanderShellProps> = ({
                   onClick={async () => {
                     setSavingSrv(true);
                     try {
+                      const parsedQueryPort = Number(newSrvQueryPort);
+                      const effectiveQueryPort =
+                        Number.isFinite(parsedQueryPort) && parsedQueryPort > 0
+                          ? parsedQueryPort
+                          : newSrvGameType === 'Arma Reforger'
+                            ? 17777
+                            : undefined;
                       await onAddServer({
                         name: newSrvName,
                         ip: newSrvIp,
-                        port: Number(newSrvPort) || 2302,
-                        rconPort: Number(newSrvRconPort) || 2306,
+                        port: Number(newSrvPort) || (newSrvGameType === 'Arma Reforger' ? 2001 : 2302),
+                        ...(effectiveQueryPort ? { queryPort: effectiveQueryPort } : {}),
+                        rconPort: Number(newSrvRconPort) || (newSrvGameType === 'Arma Reforger' ? 19999 : 2306),
                         rconPassword: newSrvRconPass,
                         gameType: newSrvGameType,
                       });
                       setNewSrvName('');
                       setNewSrvIp('');
+                      setNewSrvQueryPort('');
                       setNewSrvRconPass('');
                       setShowAddSrvForm(false);
                     } finally {

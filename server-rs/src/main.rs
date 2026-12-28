@@ -104,6 +104,7 @@ mod win_service {
 
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let _ = rt.block_on(run_server_with_shutdown(opts, shutdown_rx));
+        rt.shutdown_timeout(Duration::from_secs(2));
 
         let _ = status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
@@ -149,4 +150,5 @@ fn main() {
             std::process::exit(1);
         }
     });
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
 }

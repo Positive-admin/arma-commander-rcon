@@ -601,11 +601,13 @@ export function ensureServerEncryptedFields(server: ArmaServer): ArmaServer {
   const plainPort = resolveServerPlainPort(server);
   const plainRconPort = resolveServerPlainRconPort(server);
   const plainRconPassword = resolveServerPlainRconPassword(server);
+  const plainQueryPort = Number(server.queryPort) > 0 ? Number(server.queryPort) : 0;
 
   return {
     ...server,
     ip: plainIp,
     port: plainPort,
+    ...(plainQueryPort > 0 ? { queryPort: plainQueryPort } : {}),
     rconPort: plainRconPort,
     rconPassword: plainRconPassword,
     hasRconPort: server.hasRconPort !== undefined ? Boolean(server.hasRconPort) : plainRconPort > 0,
@@ -1076,6 +1078,19 @@ export function sanitizeServerMapAndMission(s: ArmaServer): ArmaServer {
   if (!s) return s;
   let currentMap = String(s.currentMap || '').trim();
   let mission = String(s.mission || '').trim();
+  const isReforger =
+    String(s.gameType || '').toLowerCase().includes('reforger') ||
+    String(s.name || '').toLowerCase().includes('reforger') ||
+    Number(s.port) === 2001;
+
+  if (isReforger) {
+    if (!currentMap || /^(stratis|altis|takistan|malden|arma\s*reforger)$/i.test(currentMap)) {
+      currentMap = 'Everon';
+    }
+    if (/^arma\s*reforger$/i.test(mission)) {
+      mission = '';
+    }
+  }
 
   if (currentMap) {
     const mapKey = currentMap.toLowerCase();
@@ -3905,6 +3920,7 @@ export async function detectServerConfigViaRcon(
     serverName: server.name,
     ip: plainIp || server.encryptedIp || server.ip,
     port: plainPort || server.encryptedPort || server.port,
+    queryPort: Number(server.queryPort) > 0 ? Number(server.queryPort) : 0,
     rconPort: plainRconPort > 0 ? plainRconPort : 0,
     rconPassword: plainRconPassword || '',
     encryptedIp: server.encryptedIp,
@@ -3954,6 +3970,11 @@ export async function detectServerConfigViaRcon(
             id: safeId,
             guid: cleanGuid,
             name: safeName,
+            score: typeof p?.score === 'number' ? p.score : 0,
+            durationMinutes:
+              typeof p?.durationMinutes === 'number' && p.durationMinutes > 0
+                ? p.durationMinutes
+                : undefined,
             connectionState: connState,
             isAlive: typeof p?.isAlive === 'boolean' ? p.isAlive : !isLobby,
           };
@@ -4136,6 +4157,16 @@ export async function queryArmaServer(
           /\.conf$/i.test(m))
     );
 
+  const isStaleNonReforgerMapOnReforger = (m?: string) =>
+    isSrvReforger &&
+    Boolean(
+      m &&
+        /^(stratis|altis|takistan|malden|arma\s*reforger)$/i.test(m.trim())
+    );
+
+  const isGenericReforgerGameMission = (m?: string) =>
+    isSrvReforger && Boolean(m && /^arma\s*reforger$/i.test(m.trim()));
+
   const defaultGameMap = String(srvGameType).toLowerCase().includes('arma 2')
     ? 'Takistan'
     : isSrvReforger
@@ -4143,19 +4174,27 @@ export async function queryArmaServer(
     : 'Altis';
 
   const rawFallbackMap = latestInStore?.currentMap || server.currentMap || '';
-  const fallbackMap = isLeakedReforgerMap(rawFallbackMap) ? defaultGameMap : rawFallbackMap;
+  const fallbackMap =
+    isLeakedReforgerMap(rawFallbackMap) || isStaleNonReforgerMapOnReforger(rawFallbackMap)
+      ? defaultGameMap
+      : rawFallbackMap;
   const rawFallbackMission = latestInStore?.mission || server.mission || '';
-  const fallbackMission = isLeakedReforgerMap(rawFallbackMission) ? '' : rawFallbackMission;
+  const fallbackMission =
+    isLeakedReforgerMap(rawFallbackMission) || isGenericReforgerGameMission(rawFallbackMission)
+      ? ''
+      : rawFallbackMission;
 
   const inspectMapValid =
     inspect.currentMap &&
     !inspect.currentMap.includes('Не определена') &&
-    !isLeakedReforgerMap(inspect.currentMap);
+    !isLeakedReforgerMap(inspect.currentMap) &&
+    !isStaleNonReforgerMapOnReforger(inspect.currentMap);
 
   const inspectMissionValid =
     inspect.mission &&
     !inspect.mission.includes('Не выбрана') &&
-    !isLeakedReforgerMap(inspect.mission);
+    !isLeakedReforgerMap(inspect.mission) &&
+    !isGenericReforgerGameMission(inspect.mission);
 
   const rawRealMap = inspectMapValid
     ? inspect.currentMap
@@ -4243,14 +4282,17 @@ export async function queryArmaServer(
     }
   }
 
+  const inspectReportedOnline = typeof inspect.playersOnline === 'number' ? inspect.playersOnline : 0;
   const nextPlayersOnline =
-    mergedLivePlayers.length > 0
+    isSrvReforger && (inspect.a2sSuccess || inspect.rconAuthenticated || inspect.isAuthoritativePlayers)
+      ? Math.max(mergedLivePlayers.length, inspectReportedOnline)
+      : mergedLivePlayers.length > 0
       ? mergedLivePlayers.length
-      : inspect.isAuthoritativePlayers
-      ? inspect.playersOnline
+      : inspect.isAuthoritativePlayers || inspect.a2sSuccess
+      ? inspectReportedOnline
       : typeof latestInStore?.playersOnline === 'number'
       ? latestInStore.playersOnline
-      : server.playersOnline || inspect.playersOnline;
+      : server.playersOnline || inspectReportedOnline;
 
   // Always preserve the latest custom server name from mariaStore so in-flight polls or A2S/RCON never overwrite a user-customized server name!
   const preservedName =

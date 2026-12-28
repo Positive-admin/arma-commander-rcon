@@ -155,6 +155,7 @@ async fn restart_services_handler(State(state): State<AppState>, headers: Header
     // Drop persistent RCON sockets so the background loop reconnects cleanly
     state.persistent_rcon.write().await.clear();
     state.rcon_known_ports.write().await.clear();
+    state.a2s_known_ports.write().await.clear();
     state.rcon_inspect_cache.write().await.clear();
     let cfg = state.sql_config.read().await.clone();
     let mysql_ok = match connect_mysql_pool(&cfg).await {
@@ -1540,6 +1541,7 @@ async fn delete_server_handler(
     };
     state.persistent_rcon.write().await.remove(&server_id);
     state.rcon_known_ports.write().await.remove(&server_id);
+    state.a2s_known_ports.write().await.remove(&server_id);
     state.rcon_inspect_cache.write().await.remove(&server_id);
     state.live_sessions.write().await.remove(&server_id);
     let res = mutate_mariadb(&state, "deleteServer", &json!({ "id": server_id }), &admin).await;
@@ -1607,6 +1609,16 @@ async fn rcon_connect_and_query_handler(
 
     let target = match srv_from_db {
         Some(mut rec) => {
+            if let Some(qp) = body
+                .get("queryPort")
+                .or_else(|| body.get("a2sPort"))
+                .and_then(|v| v.as_u64())
+                .filter(|p| *p > 0 && *p <= 65535)
+            {
+                if rec.query_port == 0 {
+                    rec.query_port = qp as u16;
+                }
+            }
             if rec.rcon_port == 0 {
                 if let Some(rp) = body.get("rconPort").and_then(|v| v.as_u64()).filter(|p| *p > 0 && *p <= 65535) {
                     rec.rcon_port = rp as u16;
@@ -1632,6 +1644,11 @@ async fn rcon_connect_and_query_handler(
             name: body.get("serverName").or_else(|| body.get("name")).and_then(|v| v.as_str()).unwrap_or("").into(),
             ip: db::unwrap_legacy_vault(body.get("ip").and_then(|v| v.as_str()).unwrap_or("")),
             port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(2302) as u16,
+            query_port: body
+                .get("queryPort")
+                .or_else(|| body.get("a2sPort"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u16,
             rcon_port: body.get("rconPort").and_then(|v| v.as_u64()).unwrap_or(2306) as u16,
             rcon_password: db::unwrap_legacy_vault(
                 body.get("rconPassword")
@@ -1779,6 +1796,16 @@ async fn rcon_command_handler(
 
     let target = match srv_from_db {
         Some(mut rec) => {
+            if let Some(qp) = body
+                .get("queryPort")
+                .or_else(|| body.get("a2sPort"))
+                .and_then(|v| v.as_u64())
+                .filter(|p| *p > 0 && *p <= 65535)
+            {
+                if rec.query_port == 0 {
+                    rec.query_port = qp as u16;
+                }
+            }
             if rec.rcon_port == 0 {
                 if let Some(rp) = body.get("rconPort").and_then(|v| v.as_u64()).filter(|p| *p > 0 && *p <= 65535) {
                     rec.rcon_port = rp as u16;
@@ -1804,6 +1831,11 @@ async fn rcon_command_handler(
             name: body.get("serverName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             ip: db::unwrap_legacy_vault(body.get("ip").and_then(|v| v.as_str()).unwrap_or("")),
             port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(2302) as u16,
+            query_port: body
+                .get("queryPort")
+                .or_else(|| body.get("a2sPort"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u16,
             rcon_port: body.get("rconPort").and_then(|v| v.as_u64()).unwrap_or(2306) as u16,
             rcon_password: db::unwrap_legacy_vault(
                 body.get("rconPassword")
@@ -2938,7 +2970,7 @@ async fn sync_cluster_session_secret(
 
 pub async fn run_server_with_shutdown(
     opts: ServerLaunchOptions,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let port = opts.port;
     let data_dir = opts.data_dir;
@@ -3088,6 +3120,7 @@ pub async fn run_server_with_shutdown(
         rcon_inspect_locks: Arc::new(RwLock::new(HashMap::new())),
         rcon_inspect_cache: Arc::new(RwLock::new(HashMap::new())),
         rcon_known_ports: Arc::new(RwLock::new(HashMap::new())),
+        a2s_known_ports: Arc::new(RwLock::new(HashMap::new())),
         rcon_slot_ips: Arc::new(RwLock::new(HashMap::new())),
         live_sessions: Arc::new(RwLock::new(HashMap::new())),
         recent_events: Arc::new(RwLock::new(VecDeque::with_capacity(200))),
@@ -3345,16 +3378,39 @@ pub async fn run_server_with_shutdown(
     );
     append_server_log(&log_dir_final, &format!("Listening on http://{bind_addr}"));
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.changed().await;
-        })
-        .await
-        .map_err(|e| format!("Server error: {e}"))?;
+    let mut serve_shutdown_rx = shutdown_rx.clone();
+    let mut hard_stop_rx = shutdown_rx;
+    let serve_fut = axum::serve(listener, app).with_graceful_shutdown(async move {
+        if !*serve_shutdown_rx.borrow() {
+            let _ = serve_shutdown_rx.changed().await;
+        }
+    });
 
-    // Release HA leader lease immediately so any Hot Standby server takes over within seconds
+    tokio::select! {
+        res = serve_fut => {
+            res.map_err(|e| format!("Server error: {e}"))?;
+        }
+        _ = async move {
+            if !*hard_stop_rx.borrow() {
+                let _ = hard_stop_rx.changed().await;
+            }
+            // Allow up to 2.5s for in-flight HTTP requests to finish, then close long-lived SSE/WS streams
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        } => {
+            append_server_log(
+                &log_dir_final,
+                "Shutdown grace timeout reached; forcefully closing long-lived SSE/WS streams",
+            );
+        }
+    }
+
+    // Release HA leader lease immediately (bounded so stop never stalls on unavailable MySQL)
     if let Some(pool) = state_for_shutdown.db_pool.read().await.clone() {
-        scheduler::release_leader_lease(&pool, state_for_shutdown.instance_id.as_str()).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            scheduler::release_leader_lease(&pool, state_for_shutdown.instance_id.as_str()),
+        )
+        .await;
     }
 
     append_server_log(&log_dir_final, "Server stopped gracefully");

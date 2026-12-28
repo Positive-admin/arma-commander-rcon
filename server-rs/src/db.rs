@@ -16,6 +16,8 @@ pub struct FullServerRecord {
     pub name: String,
     pub ip: String,
     pub port: u16,
+    #[serde(default)]
+    pub query_port: u16,
     pub rcon_port: u16,
     pub rcon_password: String,
     pub game_type: String,
@@ -40,6 +42,7 @@ impl FullServerRecord {
             "name": self.name,
             "ip": self.ip,
             "port": self.port,
+            "queryPort": self.query_port,
             "rconPort": if viewer_is_master { self.rcon_port } else { 0 },
             "hasRconPort": self.rcon_port > 0,
             "rconPassword": "",
@@ -104,6 +107,7 @@ pub async fn ensure_mariadb_schema(pool: &MySqlPool) -> Result<(), String> {
             `name` VARCHAR(255) NOT NULL,
             `ip` VARCHAR(128) NOT NULL,
             `port` INT NOT NULL DEFAULT 2302,
+            `query_port` INT NOT NULL DEFAULT 0,
             `rcon_port` INT NOT NULL DEFAULT 2306,
             `rcon_password` VARCHAR(512) DEFAULT '',
             `encrypted_credentials` LONGTEXT NULL,
@@ -277,6 +281,7 @@ pub async fn ensure_mariadb_schema(pool: &MySqlPool) -> Result<(), String> {
         "ALTER TABLE `scheduled_rcon_tasks` ADD COLUMN `created_by` VARCHAR(128) DEFAULT ''",
         "ALTER TABLE `arma_servers` ADD COLUMN `enabled` TINYINT(1) NOT NULL DEFAULT 1",
         "ALTER TABLE `arma_servers` ADD COLUMN `order_index` INT DEFAULT 0",
+        "ALTER TABLE `arma_servers` ADD COLUMN `query_port` INT NOT NULL DEFAULT 0",
         "ALTER TABLE `arma_player_dossiers` ADD COLUMN `ban_count_reset_at` VARCHAR(64) DEFAULT ''",
         "ALTER TABLE `arma_player_dossiers` ADD COLUMN `ban_history_json` LONGTEXT NULL",
         "ALTER TABLE `arma_admins` ADD COLUMN `permissions_json` LONGTEXT NULL",
@@ -794,7 +799,7 @@ pub fn unwrap_legacy_vault(raw: &str) -> String {
 
 pub async fn load_servers_from_sql(pool: &MySqlPool) -> Result<Vec<FullServerRecord>, String> {
     let rows = match sqlx::query(
-        "SELECT `id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `encrypted_credentials`,
+        "SELECT `id`, `name`, `ip`, `port`, `query_port`, `rcon_port`, `rcon_password`, `encrypted_credentials`,
                 `game_type`, `current_map`, `mission`, `players_online`, `max_players`, `server_fps`,
                 `uptime`, `version`, `is_online`, `query_latency_ms`, `last_query_time`,
                 `order_index`, `enabled`
@@ -820,6 +825,7 @@ pub async fn load_servers_from_sql(pool: &MySqlPool) -> Result<Vec<FullServerRec
     for r in rows {
         let mut ip = unwrap_legacy_vault(&r.try_get::<String, _>("ip").unwrap_or_default());
         let mut port = r.try_get::<i32, _>("port").unwrap_or(2302).max(0) as u16;
+        let query_port = r.try_get::<i32, _>("query_port").unwrap_or(0).max(0) as u16;
         let mut rcon_port = r.try_get::<i32, _>("rcon_port").unwrap_or(0).max(0) as u16;
         let mut rcon_password = unwrap_legacy_vault(
             &r.try_get::<Option<String>, _>("rcon_password")
@@ -885,6 +891,7 @@ pub async fn load_servers_from_sql(pool: &MySqlPool) -> Result<Vec<FullServerRec
             name: r.try_get("name").unwrap_or_default(),
             ip,
             port: if port == 0 { 2302 } else { port },
+            query_port,
             rcon_port,
             rcon_password,
             game_type: r.try_get::<Option<String>, _>("game_type").ok().flatten().unwrap_or_else(|| "Arma 3".into()),
@@ -1406,6 +1413,12 @@ pub async fn mutate_mariadb(
                             .and_then(|s| unwrap_legacy_vault(s).parse::<i64>().ok())
                     })
                     .unwrap_or(2302) as i32;
+                let query_port = payload
+                    .get("queryPort")
+                    .or_else(|| payload.get("a2sPort"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
+                    .max(0) as i32;
                 let rcon_port = payload
                     .get("rconPort")
                     .and_then(|v| v.as_i64())
@@ -1444,18 +1457,20 @@ pub async fn mutate_mariadb(
                     0i8
                 };
 
-                // Drop cached RCON session & port hint so updated credentials take effect immediately
+                // Drop cached RCON session & port hints so updated credentials take effect immediately
                 state.persistent_rcon.write().await.remove(&id);
                 state.rcon_known_ports.write().await.remove(&id);
+                state.a2s_known_ports.write().await.remove(&id);
                 state.rcon_inspect_cache.write().await.remove(&id);
 
-                sqlx::query(
-                    "INSERT INTO `arma_servers` (`id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`, `enabled`)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                let save_res = sqlx::query(
+                    "INSERT INTO `arma_servers` (`id`, `name`, `ip`, `port`, `query_port`, `rcon_port`, `rcon_password`, `game_type`, `enabled`)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                      ON DUPLICATE KEY UPDATE
                        `name` = IF(VALUES(`name`) <> '', VALUES(`name`), `name`),
                        `ip` = IF(VALUES(`ip`) <> '' AND VALUES(`ip`) <> '127.0.0.1', VALUES(`ip`), `ip`),
                        `port` = IF(VALUES(`port`) > 0, VALUES(`port`), `port`),
+                       `query_port` = VALUES(`query_port`),
                        `rcon_port` = IF(VALUES(`rcon_port`) > 0, VALUES(`rcon_port`), `rcon_port`),
                        `rcon_password` = IF(VALUES(`rcon_password`) <> '', VALUES(`rcon_password`), `rcon_password`),
                        `game_type` = VALUES(`game_type`),
@@ -1465,14 +1480,41 @@ pub async fn mutate_mariadb(
                 .bind(&name)
                 .bind(&ip)
                 .bind(port)
+                .bind(query_port)
                 .bind(rcon_port)
                 .bind(&rcon_password)
                 .bind(game_type)
                 .bind(enabled)
                 .execute(&pool)
-                .await
-                .map(|_| json!({ "success": true, "id": id }))
-                .map_err(|e| e.to_string())
+                .await;
+
+                match save_res {
+                    Ok(_) => Ok(json!({ "success": true, "id": id })),
+                    Err(_) => sqlx::query(
+                        "INSERT INTO `arma_servers` (`id`, `name`, `ip`, `port`, `rcon_port`, `rcon_password`, `game_type`, `enabled`)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                         ON DUPLICATE KEY UPDATE
+                           `name` = IF(VALUES(`name`) <> '', VALUES(`name`), `name`),
+                           `ip` = IF(VALUES(`ip`) <> '' AND VALUES(`ip`) <> '127.0.0.1', VALUES(`ip`), `ip`),
+                           `port` = IF(VALUES(`port`) > 0, VALUES(`port`), `port`),
+                           `rcon_port` = IF(VALUES(`rcon_port`) > 0, VALUES(`rcon_port`), `rcon_port`),
+                           `rcon_password` = IF(VALUES(`rcon_password`) <> '', VALUES(`rcon_password`), `rcon_password`),
+                           `game_type` = VALUES(`game_type`),
+                           `enabled` = VALUES(`enabled`)",
+                    )
+                    .bind(&id)
+                    .bind(&name)
+                    .bind(&ip)
+                    .bind(port)
+                    .bind(rcon_port)
+                    .bind(&rcon_password)
+                    .bind(game_type)
+                    .bind(enabled)
+                    .execute(&pool)
+                    .await
+                    .map(|_| json!({ "success": true, "id": id }))
+                    .map_err(|e| e.to_string()),
+                }
             }
         }
         "deleteServer" => {

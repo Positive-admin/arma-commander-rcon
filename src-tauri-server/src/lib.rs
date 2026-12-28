@@ -485,17 +485,39 @@ pub fn run() {
             if svc_initial.installed && svc_outdated_initial {
                 let port_up = state.port;
                 let dir_up = state.data_dir.clone();
+                let bind_err_up = state.bind_error.clone();
+                let app_handle_up = app.handle().clone();
                 let app_ver = app.package_info().version.to_string();
                 std::thread::spawn(move || {
                     #[cfg(windows)]
-                    if let Err(err) = winservice::install_windows_service_elevated(port_up, &dir_up) {
-                        winservice::show_windows_message_box(
-                            "Обновление Службы Windows Arma Commander Server",
-                            &format!(
-                                "Не удалось автоматически обновить бинарник фоновой Службы Windows до v{app_ver}:\n{err}\n\nНажмите правой кнопкой по значку Arma Commander Server в трее → «Обновить службу Windows до v{app_ver}»."
-                            ),
-                            true,
-                        );
+                    match winservice::install_windows_service_elevated(port_up, &dir_up) {
+                        Ok(st_after) => {
+                            if !st_after.running {
+                                let st_inner = app_handle_up.state::<ServerGuiRuntimeState>();
+                                let new_tx = spawn_embedded_server(port_up, dir_up.clone(), bind_err_up.clone());
+                                if let Ok(mut g) = st_inner.shutdown_tx.lock() {
+                                    *g = Some(new_tx);
+                                };
+                            }
+                        }
+                        Err(err) => {
+                            // Never leave the server offline if service upgrade failed or UAC was cancelled
+                            let after = winservice::query_windows_service_status();
+                            if !after.running {
+                                let st_inner = app_handle_up.state::<ServerGuiRuntimeState>();
+                                let new_tx = spawn_embedded_server(port_up, dir_up.clone(), bind_err_up.clone());
+                                if let Ok(mut g) = st_inner.shutdown_tx.lock() {
+                                    *g = Some(new_tx);
+                                };
+                            }
+                            winservice::show_windows_message_box(
+                                "Обновление Службы Windows Arma Commander Server",
+                                &format!(
+                                    "Не удалось автоматически обновить бинарник фоновой Службы Windows до v{app_ver}:\n{err}\n\nВстроенный сервер v{app_ver} запущен автоматически, чтобы панель оставалась в сети. Повторить обновление службы можно через правый клик по значку в трее."
+                                ),
+                                true,
+                            );
+                        }
                     }
                 });
             } else if !svc_initial.running {

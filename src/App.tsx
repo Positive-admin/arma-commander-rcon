@@ -3689,11 +3689,15 @@ export default function App() {
     (srv: ArmaServer | null | undefined): number => {
       if (!srv || !srv.isOnline) return 0;
       const list = onlinePlayersByServerId[srv.id];
-      if (authoritativeServerPolledMap[srv.id] && Array.isArray(list)) {
-        return list.length;
+      const listLen = Array.isArray(list) ? list.length : 0;
+      if (normalizeArmaGameType(srv.gameType, srv.name) === 'Arma Reforger') {
+        return Math.max(listLen, srv.playersOnline || 0);
       }
-      if (Array.isArray(list) && list.length > 0) {
-        return list.length;
+      if (authoritativeServerPolledMap[srv.id] && Array.isArray(list)) {
+        return listLen;
+      }
+      if (listLen > 0) {
+        return listLen;
       }
       return srv.playersOnline || 0;
     },
@@ -4594,23 +4598,30 @@ export default function App() {
           }));
         }
         setServers(prev =>
-          prev.map(s =>
-            s.id === srv.id
-              ? {
-                  ...s,
-                  isOnline: updated.isOnline,
-                  playersOnline:
-                    hasAuthoritativePlayerList && Array.isArray(inspect.players)
-                      ? inspect.players.length
-                      : updated.playersOnline,
-                  maxPlayers: updated.maxPlayers || s.maxPlayers,
-                  mission: updated.mission || s.mission,
-                  currentMap: updated.currentMap || s.currentMap,
-                  queryLatencyMs: updated.queryLatencyMs ?? s.queryLatencyMs,
-                  serverFps: updated.serverFps ?? s.serverFps,
-                }
-              : s
-          )
+          prev.map(s => {
+            if (s.id !== srv.id) return s;
+            const isReforgerSrv =
+              normalizeArmaGameType(updated.gameType || s.gameType, updated.name || s.name) ===
+              'Arma Reforger';
+            const nextCount = isReforgerSrv
+              ? Math.max(
+                  Array.isArray(inspect.players) ? inspect.players.length : 0,
+                  updated.playersOnline || 0
+                )
+              : hasAuthoritativePlayerList && Array.isArray(inspect.players)
+              ? inspect.players.length
+              : updated.playersOnline;
+            return {
+              ...s,
+              isOnline: updated.isOnline,
+              playersOnline: nextCount,
+              maxPlayers: updated.maxPlayers || s.maxPlayers,
+              mission: updated.mission || s.mission,
+              currentMap: updated.currentMap || s.currentMap,
+              queryLatencyMs: updated.queryLatencyMs ?? s.queryLatencyMs,
+              serverFps: updated.serverFps ?? s.serverFps,
+            };
+          })
         );
         if (inspect.availableMissions && inspect.availableMissions.length > 0) {
           setServerMissionsMap(prev => {
@@ -4839,7 +4850,11 @@ export default function App() {
               ipAddress: rp.ipAddress || rp.ip || '0.0.0.0',
               ping: Number(rp.ping) || 0,
               connectionState: rp.connectionState || (rp.inLobby || rp.status === 'Lobby' ? 'lobby' : 'in_game'),
-              score: 0,
+              score: Number(rp.score) || 0,
+              durationMinutes:
+                typeof rp.durationMinutes === 'number' && rp.durationMinutes > 0
+                  ? rp.durationMinutes
+                  : undefined,
               deaths: 0,
               isAlive: !(rp.inLobby || rp.status === 'Lobby' || rp.connectionState === 'lobby'),
               side: 'BLUFOR',
@@ -4849,11 +4864,15 @@ export default function App() {
           });
           authoritativeServerPolledMapRef.current = { ...authoritativeServerPolledMapRef.current, [targetId]: true };
           setAuthoritativeServerPolledMap(prev => (prev[targetId] ? prev : { ...prev, [targetId]: true }));
-          const nextSig = mappedPlayers.map(p => `${p.id}:${p.slotId}:${p.name}:${p.ping}:${p.connectionState}`).join('|');
+          const nextSig = mappedPlayers
+            .map(p => `${p.id}:${p.slotId}:${p.name}:${p.ping}:${p.connectionState}:${p.durationMinutes || 0}`)
+            .join('|');
           setCustomServerPlayers(prev => {
             const oldList = prev[targetId];
             if (oldList && oldList.length === mappedPlayers.length) {
-              const oldSig = oldList.map(p => `${p.id}:${p.slotId}:${p.name}:${p.ping}:${p.connectionState}`).join('|');
+              const oldSig = oldList
+                .map(p => `${p.id}:${p.slotId}:${p.name}:${p.ping}:${p.connectionState}:${p.durationMinutes || 0}`)
+                .join('|');
               if (oldSig === nextSig) return prev;
             }
             return {
@@ -4861,12 +4880,57 @@ export default function App() {
               [targetId]: mappedPlayers,
             };
           });
+          const isReforgerTarget =
+            normalizeArmaGameType(matchedSrv.gameType, matchedSrv.name) === 'Arma Reforger';
+          const evOnline = typeof event.data.isOnline === 'boolean' ? event.data.isOnline : true;
+          const evReportedCount =
+            typeof event.data.playersOnline === 'number'
+              ? event.data.playersOnline
+              : mappedPlayers.length;
+          const nextPlayersCount = isReforgerTarget
+            ? Math.max(mappedPlayers.length, evReportedCount)
+            : mappedPlayers.length > 0
+            ? mappedPlayers.length
+            : evReportedCount;
+          const evMaxPlayers =
+            typeof event.data.maxPlayers === 'number' && event.data.maxPlayers > 0
+              ? event.data.maxPlayers
+              : undefined;
+          const evMap =
+            typeof event.data.currentMap === 'string' && event.data.currentMap.trim()
+              ? event.data.currentMap.trim()
+              : undefined;
+          const evMission =
+            typeof event.data.mission === 'string' && event.data.mission.trim()
+              ? event.data.mission.trim()
+              : undefined;
+          const evLatency =
+            typeof event.data.latencyMs === 'number' && event.data.latencyMs >= 0
+              ? event.data.latencyMs
+              : undefined;
           setServers(prev => {
             const cur = prev.find(s => s.id === targetId);
-            if (cur && cur.isOnline && cur.playersOnline === mappedPlayers.length) return prev;
+            if (
+              cur &&
+              cur.isOnline === evOnline &&
+              cur.playersOnline === nextPlayersCount &&
+              (!evMaxPlayers || cur.maxPlayers === evMaxPlayers) &&
+              (!evMap || cur.currentMap === evMap) &&
+              (!evMission || cur.mission === evMission)
+            ) {
+              return prev;
+            }
             return prev.map(s =>
               s.id === targetId
-                ? { ...s, isOnline: true, playersOnline: mappedPlayers.length }
+                ? {
+                    ...s,
+                    isOnline: evOnline,
+                    playersOnline: nextPlayersCount,
+                    ...(evMaxPlayers ? { maxPlayers: evMaxPlayers } : {}),
+                    ...(evMap ? { currentMap: evMap } : {}),
+                    ...(evMission ? { mission: evMission } : {}),
+                    ...(evLatency !== undefined ? { queryLatencyMs: evLatency } : {}),
+                  }
                 : s
             );
           });
@@ -8536,6 +8600,7 @@ export default function App() {
   const [newServerName, setNewServerName] = useState('');
   const [newServerIp, setNewServerIp] = useState('');
   const [newServerPort, setNewServerPort] = useState(2302);
+  const [newServerQueryPort, setNewServerQueryPort] = useState(0);
   const [newServerRconPort, setNewServerRconPort] = useState(2306);
   const [newServerRconPassword, setNewServerRconPassword] = useState('');
   const [newServerNodeId, setNewServerNodeId] = useState('');
@@ -8547,6 +8612,7 @@ export default function App() {
   const [editServerName, setEditServerName] = useState('');
   const [editServerIp, setEditServerIp] = useState('');
   const [editServerPort, setEditServerPort] = useState(2302);
+  const [editServerQueryPort, setEditServerQueryPort] = useState('');
   const [editServerRconPort, setEditServerRconPort] = useState('');
   const [editServerRconPassword, setEditServerRconPassword] = useState('');
   const [editServerGameType, setEditServerGameType] = useState<'Arma 3' | 'Arma Reforger' | 'Arma 2' | 'DayZ'>('Arma 3');
@@ -14137,11 +14203,19 @@ export default function App() {
     setIsConnectingServer(true);
     try {
       // Connect to server via real UDP BattlEye RCON & Steam A2S_INFO
+      const parsedNewQueryPort = Number(newServerQueryPort);
+      const effectiveNewQueryPort =
+        Number.isFinite(parsedNewQueryPort) && parsedNewQueryPort > 0
+          ? parsedNewQueryPort
+          : newServerGameType === 'Arma Reforger'
+          ? 17777
+          : 0;
       const config = await detectServerConfigViaRcon({
         name: newServerName.trim(),
         gameType: newServerGameType,
         ip: newServerIp.trim(),
         port: Number(newServerPort),
+        ...(effectiveNewQueryPort > 0 ? { queryPort: effectiveNewQueryPort } : {}),
         rconPort: Number(newServerRconPort),
         rconPassword: newServerRconPassword.trim(),
       });
@@ -14159,6 +14233,7 @@ export default function App() {
         name: newServerName.trim() || config.serverName || `Arma Server #${servers.length + 1}`,
         ip: newServerIp.trim(),
         port: Number(newServerPort),
+        ...(effectiveNewQueryPort > 0 ? { queryPort: effectiveNewQueryPort } : {}),
         rconPort: Number(newServerRconPort),
         rconPassword: newServerRconPassword.trim() || undefined,
         gameType: newServerGameType,
@@ -14212,6 +14287,7 @@ export default function App() {
       setShowAddServerModal(false);
       setNewServerName('');
       setNewServerIp('');
+      setNewServerQueryPort(0);
       setNewServerRconPassword('');
       setNewServerNodeId('');
 
@@ -14263,6 +14339,7 @@ export default function App() {
     setEditServerName(server.name || '');
     setEditServerIp(resolveServerPlainIp(server));
     setEditServerPort(resolveServerPlainPort(server));
+    setEditServerQueryPort(server.queryPort && server.queryPort > 0 ? String(server.queryPort) : '');
     setEditServerRconPort(plainRconPort > 0 ? String(plainRconPort) : '');
     setEditServerRconPassword('');
     setEditServerGameType((server.gameType as any) || 'Arma 3');
@@ -14278,6 +14355,11 @@ export default function App() {
     const customName = editServerName.trim();
     const effectiveIp = editServerIp.trim() || resolveServerPlainIp(editingServer);
     const effectivePort = Number(editServerPort) || resolveServerPlainPort(editingServer);
+    const parsedEditQueryPort = Number(editServerQueryPort);
+    const effectiveQueryPort =
+      Number.isFinite(parsedEditQueryPort) && parsedEditQueryPort > 0
+        ? parsedEditQueryPort
+        : 0;
     const parsedEditRconPort = Number(editServerRconPort);
     const effectiveRconPort =
       Number.isFinite(parsedEditRconPort) && parsedEditRconPort > 0
@@ -14295,6 +14377,7 @@ export default function App() {
         name: customName,
         ip: effectiveIp,
         port: effectivePort,
+        queryPort: effectiveQueryPort,
         rconPort: effectiveRconPort,
         rconPassword: effectiveRconPassword,
         gameType: editServerGameType,
@@ -16987,7 +17070,8 @@ export default function App() {
               name: input.name.trim() || `Arma Server #${servers.length + 1}`,
               ip: input.ip.trim(),
               port: Number(input.port) || 2302,
-              rconPort: Number(input.rconPort) || 2306,
+              ...(Number(input.queryPort) > 0 ? { queryPort: Number(input.queryPort) } : {}),
+              rconPort: Number(input.rconPort) || (input.gameType === 'Arma Reforger' ? 19999 : 2306),
               rconPassword: input.rconPassword.trim() || undefined,
               gameType: input.gameType || 'Arma 3',
               currentMap: '',
@@ -19210,7 +19294,7 @@ export default function App() {
                       const cleanPlayerIp = resolveValidPlayerIp(player.ipAddress, mergedIps, pDos, player.name, player.guid);
                       const displayPlayerIpLabel = formatPlayerIpLabel(player.ipAddress, mergedIps, pDos, player.name, player.guid);
                       const isPopupOpen = selectedPlayerPopup?.guid === player.guid;
-                      const playMin = pDos?.totalPlayMinutes || 1;
+                      const playMin = pDos?.totalPlayMinutes || player.durationMinutes || 1;
                       const playText =
                         playMin >= 60 ? `${(playMin / 60).toFixed(1)}ч` : `${playMin}м`;
 
@@ -31901,9 +31985,11 @@ function createWindow() {
                         if (game === 'Arma Reforger') {
                           if (newServerPort === 2302) setNewServerPort(2001);
                           if (newServerRconPort === 2306) setNewServerRconPort(19999);
+                          if (newServerQueryPort === 0) setNewServerQueryPort(17777);
                         } else {
                           if (newServerPort === 2001) setNewServerPort(2302);
                           if (newServerRconPort === 19999) setNewServerRconPort(2306);
+                          if (newServerQueryPort === 17777) setNewServerQueryPort(0);
                         }
                       }}
                       className={`p-2 rounded-xl border flex flex-col items-center space-y-1.5 transition-all cursor-pointer ${
@@ -31919,15 +32005,33 @@ function createWindow() {
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-slate-300">RCON порт:</label>
-                <input
-                  type="number"
-                  required
-                  value={newServerRconPort}
-                  onChange={e => setNewServerRconPort(Number(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-300">
+                    RCON порт{newServerGameType === 'Arma Reforger' ? ' (опционально)' : ''}:
+                  </label>
+                  <input
+                    type="number"
+                    required={newServerGameType !== 'Arma Reforger'}
+                    value={newServerRconPort}
+                    onChange={e => setNewServerRconPort(Number(e.target.value))}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-slate-300">
+                    A2S Query порт (UDP, 0 = авто):
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={65535}
+                    value={newServerQueryPort}
+                    onChange={e => setNewServerQueryPort(Number(e.target.value))}
+                    placeholder={newServerGameType === 'Arma Reforger' ? '17777' : 'Авто (порт+1)'}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-amber-500"
+                  />
+                </div>
               </div>
 
               <div className="space-y-1">
@@ -32045,7 +32149,7 @@ function createWindow() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <label className="font-semibold text-slate-300">IP адрес сервера:</label>
                   <input
@@ -32066,15 +32170,38 @@ function createWindow() {
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:border-amber-500"
                   />
                 </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="font-semibold text-slate-300">
+                    A2S Query порт (Steam A2S, {editServerGameType === 'Arma Reforger' ? 'по умолч. 17777' : 'пусто = авто'}):
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={65535}
+                    value={editServerQueryPort}
+                    onChange={e => setEditServerQueryPort(e.target.value)}
+                    placeholder={editServerGameType === 'Arma Reforger' ? 'Авто (17777)' : 'Авто (порт + 1)'}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:border-amber-500"
+                  />
+                </div>
                 {isMasterAdmin && (
                   <div className="space-y-1">
                     <label className="font-semibold text-slate-300">RCON порт:</label>
                     <input
                       type="number"
-                      required={!editingServer?.hasRconPort}
+                      required={!editingServer?.hasRconPort && editServerGameType !== 'Arma Reforger'}
                       value={editServerRconPort}
                       onChange={e => setEditServerRconPort(e.target.value)}
-                      placeholder={editingServer?.hasRconPort ? 'Сохранён на сервере' : '2306'}
+                      placeholder={
+                        editingServer?.hasRconPort
+                          ? 'Сохранён на сервере'
+                          : editServerGameType === 'Arma Reforger'
+                          ? '19999'
+                          : '2306'
+                      }
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-white font-mono focus:outline-none focus:border-amber-500"
                     />
                   </div>

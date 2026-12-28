@@ -24,16 +24,34 @@ pub struct ParsedBan {
 
 pub fn parse_players_output(raw: &str) -> Vec<ParsedPlayer> {
     static RE_PLAYER: OnceLock<Regex> = OnceLock::new();
-    // Handles all BattlEye `players` formats across Arma 2 / OA / DayZ / Arma 3:
+    static RE_REFORGER_3COL: OnceLock<Regex> = OnceLock::new();
+    static RE_REFORGER_2COL: OnceLock<Regex> = OnceLock::new();
+
+    // 1. Standard BattlEye `players` formats across Arma 2 / OA / DayZ / Arma 3 / Reforger BE:
     // - Verified GUID:      `14  198.51.100.10:2304   42   cf0e8f70000000000000000000000001(OK) PilotOne`
     // - Unverified GUID:    `15  203.0.113.20:2304    88   a619874a000000000000000000000002(?) CadetTwo (Lobby)`
     // - Pending/bare `-`:   `5   203.0.113.30:2304    -1   -                                NewPlayer (Lobby)`
-    // - Bare hex GUID:      `6   203.0.113.31:2304    55   b729874a000000000000000000000003 Veteran`
+    // - Bare hex or UUID:   `6   203.0.113.31:2304    55   7a3f9c12-4b5e-4d8a-9c1e-0123456789ab Veteran`
     let re = RE_PLAYER.get_or_init(|| {
         Regex::new(
-            r"^\s*(\d+)\s+([0-9.]+):(\d+)\s+(-?\d+)\s+(?:([0-9a-fA-F]{16,64})(?:\((OK|\?)\))?|-(?:\((OK|\?)\))?)\s+(.+?)\s*$",
+            r"^\s*(\d+)\s+([0-9.]+):(\d+)\s+(-?\d+)\s+(?:([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{16,64})(?:\((OK|\?)\))?|-(?:\((OK|\?)\))?)\s+(.+?)\s*$",
         )
         .expect("valid players regex")
+    });
+
+    // 2. Arma Reforger Enfusion RCON `players` / `#players` semicolon or pipe table:
+    //    `[PlayerId] ; [PlayerUid] ; [PlayerName]`
+    //    e.g. `1 ; 7a3f9c12-4b5e-4d8a-9c1e-0123456789ab ; Operator_Ivan`
+    let re_ref3 = RE_REFORGER_3COL.get_or_init(|| {
+        Regex::new(
+            r"^\s*(\d+)\s*[;|]\s*([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{16,64}|-)\s*[;|]\s*(.+?)\s*$",
+        )
+        .expect("valid reforger 3-col players regex")
+    });
+
+    // 3. Arma Reforger 2-column `#players` output (`[PlayerId] ; [PlayerName]`):
+    let re_ref2 = RE_REFORGER_2COL.get_or_init(|| {
+        Regex::new(r"^\s*(\d+)\s*[;|]\s*([^;|]+?)\s*$").expect("valid reforger 2-col players regex")
     });
 
     let mut out = Vec::new();
@@ -42,8 +60,13 @@ pub fn parse_players_output(raw: &str) -> Vec<ParsedPlayer> {
         if trimmed_line.is_empty()
             || trimmed_line.starts_with("Players on server")
             || trimmed_line.starts_with("[#]")
+            || trimmed_line.starts_with("[PlayerId]")
             || trimmed_line.starts_with("---")
+            || trimmed_line.eq_ignore_ascii_case("no players connected")
             || trimmed_line.ends_with("players in total)")
+            || trimmed_line.ends_with("players in total")
+            || trimmed_line.ends_with("player in total)")
+            || trimmed_line.ends_with("player in total")
         {
             continue;
         }
@@ -72,6 +95,40 @@ pub fn parse_players_output(raw: &str) -> Vec<ParsedPlayer> {
                 name,
                 in_lobby,
             });
+            continue;
+        }
+        if let Some(c) = re_ref3.captures(trimmed_line) {
+            let name = c[3].trim().to_string();
+            if !name.is_empty() && !name.eq_ignore_ascii_case("[PlayerName]") {
+                let guid = c[2].trim().to_ascii_lowercase();
+                let has_guid = guid != "-" && !guid.is_empty();
+                out.push(ParsedPlayer {
+                    slot_id: c[1].parse().unwrap_or(0),
+                    ip: String::new(),
+                    port: 0,
+                    ping: 0,
+                    guid: if has_guid { guid } else { "-".to_string() },
+                    verified: has_guid,
+                    name,
+                    in_lobby: false,
+                });
+                continue;
+            }
+        }
+        if let Some(c) = re_ref2.captures(trimmed_line) {
+            let name = c[2].trim().to_string();
+            if !name.is_empty() && !name.eq_ignore_ascii_case("[PlayerName]") {
+                out.push(ParsedPlayer {
+                    slot_id: c[1].parse().unwrap_or(0),
+                    ip: String::new(),
+                    port: 0,
+                    ping: 0,
+                    guid: "-".to_string(),
+                    verified: false,
+                    name,
+                    in_lobby: false,
+                });
+            }
         }
     }
     out
@@ -126,5 +183,18 @@ mod tests {
         assert_eq!(players[3].guid, "b729874a000000000000000000000003");
         assert!(!players[3].verified);
         assert_eq!(players[3].name, "UnverifiedFour");
+    }
+
+    #[test]
+    fn parses_arma_reforger_enfusion_players_table() {
+        let reforger_sample = "Players on server:\n[PlayerId] ; [PlayerUid] ; [PlayerName]\n1 ; 7a3f9c12-4b5e-4d8a-9c1e-0123456789ab ; Rifleman_One\n2 ; 9b1d4e23-1122-3344-5566-778899aabbcc ; Medic Two\n";
+        let players = parse_players_output(reforger_sample);
+        assert_eq!(players.len(), 2);
+        assert_eq!(players[0].slot_id, 1);
+        assert_eq!(players[0].guid, "7a3f9c12-4b5e-4d8a-9c1e-0123456789ab");
+        assert_eq!(players[0].name, "Rifleman_One");
+        assert!(players[0].verified);
+        assert_eq!(players[1].slot_id, 2);
+        assert_eq!(players[1].name, "Medic Two");
     }
 }

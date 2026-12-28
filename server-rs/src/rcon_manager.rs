@@ -5,9 +5,9 @@ use crate::state::{AppState, LiveRconSessionSnapshot};
 use arma_moderation_core::{LivePlayerState, ModerationAction};
 use arma_rcon_core::{
     is_reforger_or_system_noise_message, is_reforger_server_descriptor, parse_incoming_chat_line,
-    parse_players_output, query_a2s_info, query_a2s_players, split_battleye_say_command,
-    BattlEyeClient, LiveRconBroadcast, PersistentBattlEyeSession, RconError,
-    BATTLEYE_RCON_MAX_PAYLOAD_BYTES,
+    parse_players_output, parse_reforger_map_and_scenario, query_a2s_info, query_a2s_players,
+    split_battleye_say_command, BattlEyeClient, LiveRconBroadcast, PersistentBattlEyeSession,
+    RconError, BATTLEYE_RCON_MAX_PAYLOAD_BYTES,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -39,19 +39,16 @@ async fn dispatch_moderation_actions(
     }
 }
 
-/// Builds deduplicated BattlEye RCON candidate ports in priority order:
-/// 0) `known_port` (last verified working RCON UDP port for this server)
-/// 1) For Arma 2 servers whose `rcon_port` is still the Arma 3 UI default `2306`, try `srv.port` (2302) first
-/// 2) configured `rcon_port`
-/// 3) game `port` (Arma 2 OA & some Arma 3 servers listen on the game port)
-/// 4) `port - 1` (standard Arma 3 `RConPort`, e.g. 2601 for 2602 or 2301 for 2302)
-/// 5) `port + 4` (classic BattlEye default, e.g. 2306 for 2302 or 2606 for 2602)
-/// 6) `port + 1` and `port + 2` (common multi-instance dedicated server layouts)
+/// Builds deduplicated BattlEye / Enfusion RCON candidate ports in priority order:
+/// - Arma Reforger: `known_port`, explicit custom `rcon_port` (`!= 2306`), `19999` (official Reforger default),
+///   multi-instance offset `19999 + (port - 2001)`, `rcon_port`, `port + 2`, `port + 1`, `port`.
+/// - Arma 2 / Arma 3 / DayZ: `known_port`, Arma 2 game port (`2302` when `rcon_port == 2306`),
+///   configured `rcon_port`, game `port`, `port - 1`, `port + 4`, `port + 1`, `port + 2`.
 pub fn build_rcon_candidate_ports_with_hint(
     srv: &FullServerRecord,
     known_port: Option<u16>,
 ) -> Vec<u16> {
-    let mut ports = Vec::with_capacity(7);
+    let mut ports = Vec::with_capacity(8);
     let mut push_unique = |p: u16| {
         if p > 0 && !ports.contains(&p) {
             ports.push(p);
@@ -59,6 +56,23 @@ pub fn build_rcon_candidate_ports_with_hint(
     };
     if let Some(kp) = known_port {
         push_unique(kp);
+    }
+    let is_reforger = is_reforger_server_descriptor(Some(&srv.game_type), Some(&srv.name));
+    if is_reforger {
+        if srv.rcon_port > 0 && srv.rcon_port != 2306 {
+            push_unique(srv.rcon_port);
+        }
+        push_unique(19999);
+        if (2001..=2100).contains(&srv.port) {
+            push_unique(19999u16.saturating_add(srv.port - 2001));
+        }
+        push_unique(srv.rcon_port);
+        if srv.port > 0 && srv.port <= u16::MAX - 2 {
+            push_unique(srv.port + 2);
+            push_unique(srv.port + 1);
+        }
+        push_unique(srv.port);
+        return ports;
     }
     let is_arma2 = srv.game_type.to_ascii_lowercase().contains("arma 2")
         || srv.name.to_ascii_lowercase().contains("arma 2");
@@ -76,6 +90,50 @@ pub fn build_rcon_candidate_ports_with_hint(
     if srv.port > 0 && srv.port <= u16::MAX - 2 {
         push_unique(srv.port + 1);
         push_unique(srv.port + 2);
+    }
+    ports
+}
+
+/// Builds deduplicated Valve/Steam A2S UDP query candidate ports in priority order.
+/// Arma Reforger defaults to `"a2s": { "port": 17777 }` while game port is `2001`
+/// (whereas Arma 2 / Arma 3 default to `port + 1`, e.g. `2303` for `2302`).
+pub fn build_a2s_candidate_ports_with_hint(
+    srv: &FullServerRecord,
+    is_reforger: bool,
+    known_a2s_port: Option<u16>,
+) -> Vec<u16> {
+    let mut ports = Vec::with_capacity(12);
+    let mut push_unique = |p: u16| {
+        if p > 0 && !ports.contains(&p) {
+            ports.push(p);
+        }
+    };
+    if srv.query_port > 0 {
+        push_unique(srv.query_port);
+    }
+    if let Some(kp) = known_a2s_port {
+        push_unique(kp);
+    }
+    if is_reforger {
+        push_unique(17777);
+        if (2001..=2100).contains(&srv.port) {
+            push_unique(17777u16.saturating_add(srv.port - 2001));
+        }
+        push_unique(srv.port.saturating_add(1));
+        push_unique(srv.port);
+        push_unique(17778);
+        push_unique(17779);
+        push_unique(17780);
+        push_unique(srv.port.saturating_add(2));
+        if srv.rcon_port > 0 && srv.rcon_port != 19999 && srv.rcon_port != 2306 {
+            push_unique(srv.rcon_port);
+        }
+        push_unique(27016);
+        push_unique(27015);
+    } else {
+        push_unique(srv.port.saturating_add(1));
+        push_unique(srv.port);
+        push_unique(27016);
     }
     ports
 }
@@ -1074,8 +1132,9 @@ pub async fn inspect_server_once_ext(
         if let Some((cached_ms, cached_val)) = state.rcon_inspect_cache.read().await.get(&srv.id).cloned() {
             let age_ms = now_ms.saturating_sub(cached_ms);
             let cached_auth = cached_val
-                .get("rconAuthenticated")
+                .get("isAuthoritativePlayers")
                 .and_then(|v| v.as_bool())
+                .or_else(|| cached_val.get("rconAuthenticated").and_then(|v| v.as_bool()))
                 .unwrap_or(false);
             let max_ttl = if cached_auth { 2600 } else { 1400 };
             if age_ms >= 0 && age_ms <= max_ttl {
@@ -1089,12 +1148,12 @@ pub async fn inspect_server_once_ext(
         }
     }
 
-    let is_reforger = is_reforger_server_descriptor(Some(&srv.game_type), Some(&srv.name));
+    let mut is_reforger = is_reforger_server_descriptor(Some(&srv.game_type), Some(&srv.name));
     let pool_opt_for_ha = state.db_pool.read().await.clone();
     let is_standby = pool_opt_for_ha.is_some() && !state.is_ha_leader().await;
 
     // HA Hot Standby fast-path:
-    // Reuse the Active Leader's fresh (< 45s) authoritative RCON snapshot from MySQL instead of
+    // Reuse the Active Leader's fresh (< 45s) authoritative RCON/Reforger-A2S snapshot from MySQL instead of
     // opening duplicate BattlEye RCON logins that exhaust MaxRConAdmins or get killed every 15s!
     if is_standby {
         if let Some(pool) = &pool_opt_for_ha {
@@ -1105,7 +1164,11 @@ pub async fn inspect_server_once_ext(
                     .get("rconAuthenticated")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if age_ms >= 0 && age_ms <= 45_000 && snap_rcon_ok {
+                let snap_a2s_ok = snap
+                    .get("a2sSuccess")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if age_ms >= 0 && age_ms <= 45_000 && (snap_rcon_ok || (is_reforger && snap_a2s_ok)) {
                     let mut resp = snap.clone();
                     if let Some(obj) = resp.as_object_mut() {
                         obj.insert("servedFromHaLeader".into(), json!(true));
@@ -1116,22 +1179,77 @@ pub async fn inspect_server_once_ext(
         }
     }
 
-    let query_port = srv.port.saturating_add(1);
+    let known_a2s_port = state.a2s_known_ports.read().await.get(&srv.id).copied();
+    let a2s_candidates = build_a2s_candidate_ports_with_hint(srv, is_reforger, known_a2s_port);
     let mut a2s_info = None;
+    let mut winning_a2s_addr: Option<SocketAddr> = None;
+    let mut winning_a2s_port: u16 = 0;
     let mut a2s_players = Vec::new();
     let mut latency_ms: u64 = 0;
 
-    for candidate_port in [query_port, srv.port] {
-        if let Ok(addr) = format!("{}:{}", srv.ip.trim(), candidate_port).parse::<SocketAddr>() {
-            if let Ok(info_res) = query_a2s_info(addr, 2200).await {
+    if let Some(&primary_a2s_port) = a2s_candidates.first() {
+        if let Ok(addr) = format!("{}:{}", srv.ip.trim(), primary_a2s_port).parse::<SocketAddr>() {
+            if let Ok(info_res) = query_a2s_info(addr, 2000).await {
                 latency_ms = info_res.ping_ms;
-                if is_reforger || info_res.players > 0 {
-                    if let Ok(pl) = query_a2s_players(addr, 2200).await {
-                        a2s_players = pl;
+                a2s_info = Some(info_res);
+                winning_a2s_addr = Some(addr);
+                winning_a2s_port = primary_a2s_port;
+            }
+        }
+    }
+
+    // If primary A2S port did not respond and there are fallback ports (e.g. Arma Reforger 17777 / custom port),
+    // probe all remaining A2S candidate ports concurrently so discovery finishes in < 1.6s total.
+    if a2s_info.is_none() && a2s_candidates.len() > 1 {
+        let mut join_set = tokio::task::JoinSet::new();
+        let ip_trimmed = srv.ip.trim().to_string();
+        for &cand_port in &a2s_candidates[1..] {
+            if let Ok(addr) = format!("{ip_trimmed}:{cand_port}").parse::<SocketAddr>() {
+                join_set.spawn(async move {
+                    query_a2s_info(addr, 1600)
+                        .await
+                        .ok()
+                        .map(|info| (cand_port, addr, info))
+                });
+            }
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(Some((found_port, found_addr, info_res))) = joined {
+                latency_ms = info_res.ping_ms;
+                a2s_info = Some(info_res);
+                winning_a2s_addr = Some(found_addr);
+                winning_a2s_port = found_port;
+                join_set.abort_all();
+                break;
+            }
+        }
+    }
+
+    if let (Some(addr), Some(info_res)) = (winning_a2s_addr, a2s_info.as_ref()) {
+        if winning_a2s_port > 0 && !srv.id.is_empty() {
+            state
+                .a2s_known_ports
+                .write()
+                .await
+                .insert(srv.id.clone(), winning_a2s_port);
+        }
+        if info_res.folder.to_ascii_lowercase().contains("reforger")
+            || info_res.game.to_ascii_lowercase().contains("reforger")
+        {
+            is_reforger = true;
+        }
+        if is_reforger || info_res.players > 0 {
+            match query_a2s_players(addr, 2400).await {
+                Ok(pl) => {
+                    a2s_players = pl;
+                }
+                Err(_) if is_reforger && info_res.players > 0 => {
+                    // Single quick UDP retry on Arma Reforger when A2S_INFO reports active players
+                    if let Ok(pl_retry) = query_a2s_players(addr, 2400).await {
+                        a2s_players = pl_retry;
                     }
                 }
-                a2s_info = Some(info_res);
-                break;
+                Err(_) => {}
             }
         }
     }
@@ -1247,8 +1365,30 @@ pub async fn inspect_server_once_ext(
             }
         }
 
-        if let Some(raw_players) = raw_players_opt {
-            let parsed = parse_players_output(&raw_players);
+        if let Some(mut raw_players) = raw_players_opt {
+            let mut parsed = parse_players_output(&raw_players);
+            // Some Enfusion / Arma Reforger builds respond to `#players` when `players` returns empty or unknown command
+            if is_reforger
+                && parsed.is_empty()
+                && (raw_players.to_ascii_lowercase().contains("unknown")
+                    || a2s_info.as_ref().map(|a| a.players > 0).unwrap_or(false))
+            {
+                if let Some(ref sess) = active_sess_opt {
+                    if let Ok(alt_raw) = sess.execute("#players", 3000).await {
+                        let alt_parsed = parse_players_output(&alt_raw);
+                        if !alt_parsed.is_empty() {
+                            raw_players = alt_raw;
+                            parsed = alt_parsed;
+                        }
+                    }
+                }
+            }
+            let _ = &raw_players;
+            let a2s_meta_by_name: std::collections::HashMap<String, (i32, f32)> = a2s_players
+                .iter()
+                .filter(|ap| !ap.name.trim().is_empty())
+                .map(|ap| (ap.name.trim().to_lowercase(), (ap.score, ap.duration_secs)))
+                .collect();
             let pool_opt = state.db_pool.read().await.clone();
             let prev_live_players = state
                 .live_sessions
@@ -1345,6 +1485,15 @@ pub async fn inspect_server_once_ext(
                 } else {
                     format!("{}:slot-{}:{}", srv.id, p.slot_id, p.name)
                 };
+                let (a2s_score, a2s_dur_secs) = a2s_meta_by_name
+                    .get(&p.name.trim().to_lowercase())
+                    .copied()
+                    .unwrap_or((0, 0.0));
+                let dur_mins = if a2s_dur_secs > 0.0 {
+                    ((a2s_dur_secs / 60.0).round() as i32).max(1)
+                } else {
+                    1
+                };
                 players_json.push(json!({
                     "id": unique_id,
                     "slotId": p.slot_id,
@@ -1358,6 +1507,9 @@ pub async fn inspect_server_once_ext(
                     "status": if p.in_lobby { "Lobby" } else { "In Game" },
                     "connectionState": if p.in_lobby { "lobby" } else { "in_game" },
                     "isAlive": !p.in_lobby,
+                    "score": a2s_score,
+                    "durationSecs": a2s_dur_secs,
+                    "durationMinutes": dur_mins,
                     "serverId": srv.id,
                 }));
             }
@@ -1399,9 +1551,22 @@ pub async fn inspect_server_once_ext(
         rcon_error = Some("Не задан RCON-пароль в настройках сервера".into());
     }
 
-    // Fallback to Steam A2S_PLAYER list if BattlEye RCON did not return players (Reforger or temporary RCON error),
+    // On Arma Reforger, many dedicated servers do not enable `"rcon"` in `config.json` (only Steam A2S on UDP 17777).
+    // Suppress UDP timeout banners when A2S succeeded unless an active RCON port explicitly rejected the password.
+    if is_reforger && !rcon_authenticated && a2s_info.is_some() {
+        let is_explicit_bad_pass = rcon_error
+            .as_deref()
+            .map(|msg| msg.contains("Неверный RCON-пароль"))
+            .unwrap_or(false);
+        if !is_explicit_bad_pass {
+            rcon_error = None;
+        }
+    }
+
+    // Fallback / merge Steam A2S_PLAYER list if BattlEye/Enfusion RCON did not return all players
+    // (primary live player list source for Arma Reforger servers without Enfusion RCON, and fallback on temporary BE errors),
     // preserving any recently captured live IP/GUID/slot/ping from `live_sessions` or `rcon_slot_ips`.
-    if players_json.is_empty() && !a2s_players.is_empty() && (!rcon_authenticated || is_reforger) {
+    if !a2s_players.is_empty() && (players_json.is_empty() && !rcon_authenticated || is_reforger) {
         let recent_live = state
             .live_sessions
             .read()
@@ -1418,7 +1583,11 @@ pub async fn inspect_server_once_ext(
             .cloned()
             .unwrap_or_default();
 
-        let mut seen_a2s_names = std::collections::HashSet::new();
+        let mut seen_a2s_names: std::collections::HashSet<String> = players_json
+            .iter()
+            .filter_map(|item| item.get("name").and_then(|v| v.as_str()))
+            .map(|n| n.trim().to_lowercase())
+            .collect();
         for (idx, p) in a2s_players.iter().enumerate() {
             let trimmed_name = p.name.trim();
             if trimmed_name.is_empty() {
@@ -1452,7 +1621,13 @@ pub async fn inspect_server_once_ext(
                 .and_then(|item| item.get("slotId"))
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
-                .unwrap_or_else(|| if p.index > 0 { p.index as usize } else { idx + 1 });
+                .unwrap_or_else(|| {
+                    if p.index > 0 {
+                        p.index as usize
+                    } else {
+                        players_json.len() + 1
+                    }
+                });
             if preserved_ip.is_empty() {
                 if let Some((slot_num, (ip_str, _, ts_ms))) = recent_slot_ips
                     .iter()
@@ -1464,6 +1639,11 @@ pub async fn inspect_server_once_ext(
                     }
                 }
             }
+            let dur_mins = if p.duration_secs > 0.0 {
+                ((p.duration_secs / 60.0).round() as i32).max(1)
+            } else {
+                1
+            };
 
             players_json.push(json!({
                 "id": if !preserved_guid.is_empty() {
@@ -1477,36 +1657,76 @@ pub async fn inspect_server_once_ext(
                 "ipAddress": preserved_ip,
                 "ping": preserved_ping,
                 "guid": preserved_guid,
-                "verified": false,
+                "verified": !preserved_guid.is_empty(),
                 "inLobby": false,
                 "status": "In Game",
                 "connectionState": "in_game",
                 "isAlive": true,
+                "score": p.score,
+                "durationSecs": p.duration_secs,
+                "durationMinutes": dur_mins,
                 "serverId": srv.id,
             }));
         }
     }
 
     let is_online = rcon_authenticated || a2s_info.is_some();
-    let players_count = if !players_json.is_empty() {
+    let is_authoritative_players = rcon_authenticated || (is_reforger && a2s_info.is_some());
+    let a2s_reported_players = a2s_info.as_ref().map(|a| a.players as i32).unwrap_or(0);
+    let players_count = if rcon_authenticated && !is_reforger {
         players_json.len() as i32
     } else {
-        a2s_info.as_ref().map(|a| a.players as i32).unwrap_or(0)
+        (players_json.len() as i32).max(a2s_reported_players)
     };
     let max_players = a2s_info
         .as_ref()
         .map(|a| a.max_players as i32)
+        .filter(|&m| m > 0)
         .unwrap_or(srv.max_players);
-    let current_map = a2s_info
-        .as_ref()
-        .map(|a| a.map.clone())
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| srv.current_map.clone());
-    let mission = a2s_info
-        .as_ref()
-        .map(|a| a.game.clone())
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| srv.mission.clone());
+    let (current_map, mission) = if is_reforger {
+        if let Some(a) = &a2s_info {
+            parse_reforger_map_and_scenario(&a.map, &a.game, &a.keywords, &srv.name)
+        } else {
+            let clean_prev_map = srv.current_map.trim();
+            let clean_prev_mis = srv.mission.trim();
+            let stale_non_reforger_map = matches!(
+                clean_prev_map.to_ascii_lowercase().as_str(),
+                "" | "stratis" | "altis" | "takistan" | "malden" | "arma reforger"
+            );
+            let stale_generic_mis = clean_prev_mis.eq_ignore_ascii_case("arma reforger");
+            if clean_prev_map.ends_with(".conf") {
+                parse_reforger_map_and_scenario(clean_prev_map, clean_prev_mis, "", &srv.name)
+            } else if clean_prev_mis.ends_with(".conf") {
+                parse_reforger_map_and_scenario(clean_prev_mis, clean_prev_map, "", &srv.name)
+            } else {
+                (
+                    if stale_non_reforger_map {
+                        "Everon".to_string()
+                    } else {
+                        clean_prev_map.to_string()
+                    },
+                    if stale_generic_mis {
+                        String::new()
+                    } else {
+                        clean_prev_mis.to_string()
+                    },
+                )
+            }
+        }
+    } else {
+        (
+            a2s_info
+                .as_ref()
+                .map(|a| a.map.clone())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| srv.current_map.clone()),
+            a2s_info
+                .as_ref()
+                .map(|a| a.game.clone())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| srv.mission.clone()),
+        )
+    };
 
     let active_rcon_port = state
         .rcon_known_ports
@@ -1706,8 +1926,9 @@ pub async fn inspect_server_once_ext(
     let result_payload = json!({
         "success": is_online,
         "rconAuthenticated": rcon_authenticated,
-        "isAuthoritativePlayers": rcon_authenticated,
+        "isAuthoritativePlayers": is_authoritative_players,
         "a2sSuccess": a2s_info.is_some(),
+        "a2sPort": winning_a2s_port,
         "rconError": rcon_error,
         "serverId": srv.id,
         "isReforger": is_reforger,
@@ -1733,9 +1954,9 @@ pub async fn inspect_server_once_ext(
             .insert(srv.id.clone(), (now_ms, result_payload.clone()));
     }
 
-    // Publish authoritative live RCON snapshot to MySQL when Active Leader succeeds so Hot Standby
-    // Control Servers can serve live player IPs/GUIDs/pings instantly with zero duplicate RCON logins.
-    if rcon_authenticated && state.is_ha_leader().await {
+    // Publish authoritative live RCON / Arma Reforger A2S snapshot to MySQL when Active Leader succeeds so Hot Standby
+    // Control Servers can serve live player lists instantly with zero duplicate RCON logins.
+    if is_authoritative_players && state.is_ha_leader().await {
         if let Some(pool) = state.db_pool.read().await.clone() {
             let _ = save_kv_json(&pool, &live_rcon_snapshot_kv_key(&srv.id), &result_payload).await;
         }

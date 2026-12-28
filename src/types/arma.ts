@@ -19,6 +19,7 @@ export interface ArmaServer {
   name: string;
   ip: string;
   port: number;
+  queryPort?: number;
   rconPort: number;
   rconPassword?: string;
   hasRconPort?: boolean;
@@ -133,6 +134,7 @@ export interface Player {
   firstSeen?: string;
   lastSeen?: string;
   totalPlayMinutes?: number;
+  durationMinutes?: number;
   totalBans?: number;
   banHistory?: PlayerBanHistoryEntry[];
   isAdmin?: boolean;

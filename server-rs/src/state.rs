@@ -315,6 +315,7 @@ pub struct AppState {
     pub rcon_inspect_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub rcon_inspect_cache: Arc<RwLock<HashMap<String, (i64, serde_json::Value)>>>,
     pub rcon_known_ports: Arc<RwLock<HashMap<String, u16>>>,
+    pub a2s_known_ports: Arc<RwLock<HashMap<String, u16>>>,
     pub rcon_slot_ips: Arc<RwLock<HashMap<String, HashMap<u32, (String, String, i64)>>>>,
     pub live_sessions: Arc<RwLock<HashMap<String, LiveRconSessionSnapshot>>>,
     pub recent_events: Arc<RwLock<VecDeque<RealtimeEventEnvelope>>>,
