@@ -472,6 +472,22 @@ export function compareSemverStrings(vA?: string | null, vB?: string | null): nu
   return 0;
 }
 
+function extractAliasName(entry: unknown): string {
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry === 'object' && 'name' in entry) {
+    return String((entry as { name?: unknown }).name ?? '');
+  }
+  return '';
+}
+
+function extractAliasIp(entry: unknown): string {
+  if (typeof entry === 'string') return entry;
+  if (entry && typeof entry === 'object' && 'ip' in entry) {
+    return String((entry as { ip?: unknown }).ip ?? '');
+  }
+  return '';
+}
+
 const ReactWindowList = (ReactWindow as any).List;
 const useReactWindowDynamicRowHeight = (ReactWindow as any).useDynamicRowHeight;
 
@@ -3017,8 +3033,8 @@ export default function App() {
               isAlive: true,
               connectionState: d.connectionState || 'in_game',
               ipAddress: d.lastIp,
-              allNicknames: (d.allNicknames || []).map(n => n.name),
-              allIps: (d.allIps || []).map(i => i.ip),
+              allNicknames: (Array.isArray(d.allNicknames) ? d.allNicknames : []).map(extractAliasName).filter(Boolean),
+              allIps: (Array.isArray(d.allIps) ? d.allIps : []).map(extractAliasIp).filter(Boolean),
               country: d.country || 'RU',
             }));
             changed = true;
@@ -3622,7 +3638,7 @@ export default function App() {
             [
               lp.name,
               ...(lp.allNicknames || []),
-              ...((matchedDossier?.allNicknames || []).map(n => n.name)),
+              ...((Array.isArray(matchedDossier?.allNicknames) ? matchedDossier.allNicknames : []).map(extractAliasName)),
             ].filter(Boolean)
           );
           const combinedIpSet = new Set<string>(
@@ -3630,7 +3646,7 @@ export default function App() {
               cleanLpIp,
               cleanDosIp,
               ...(lp.allIps || []).map(filterNonServerIp),
-              ...((matchedDossier?.allIps || []).map(i => filterNonServerIp(i.ip))),
+              ...((Array.isArray(matchedDossier?.allIps) ? matchedDossier.allIps : []).map(i => filterNonServerIp(extractAliasIp(i)))),
             ].filter(Boolean)
           );
           const matchedDosGuid = String(matchedDossier?.playerGuid || '').trim();
@@ -3678,8 +3694,8 @@ export default function App() {
               isAlive: true,
               connectionState: d.connectionState || 'in_game',
               ipAddress: d.lastIp,
-              allNicknames: (d.allNicknames || []).map(n => n.name),
-              allIps: (d.allIps || []).map(i => i.ip),
+              allNicknames: (Array.isArray(d.allNicknames) ? d.allNicknames : []).map(extractAliasName).filter(Boolean),
+              allIps: (Array.isArray(d.allIps) ? d.allIps : []).map(extractAliasIp).filter(Boolean),
               country: d.country || 'RU',
               totalBans: computePlayerEffectiveBanCount(d, bans, playerDossiers),
               banHistory: computePlayerEffectiveBanHistory(d, bans, playerDossiers),
@@ -6923,8 +6939,8 @@ export default function App() {
                     deaths: d.deaths || 0,
                     isAlive: true,
                     ipAddress: d.lastIp || '0.0.0.0',
-                    allNicknames: (d.allNicknames || []).map(n => n.name),
-                    allIps: (d.allIps || []).map(i => i.ip),
+                    allNicknames: (Array.isArray(d.allNicknames) ? d.allNicknames : []).map(extractAliasName).filter(Boolean),
+                    allIps: (Array.isArray(d.allIps) ? d.allIps : []).map(extractAliasIp).filter(Boolean),
                     country: d.country || 'RU',
                   }));
           if (srvPlayers.length > 0) {
@@ -7460,8 +7476,8 @@ export default function App() {
         (d.playerGuid || '').toLowerCase().includes(searchLower) ||
         (d.steamId || '').includes(searchLower) ||
         (d.lastIp || '').includes(searchLower) ||
-        (d.allNicknames || []).some(alias => (alias?.name || '').toLowerCase().includes(searchLower)) ||
-        (d.allIps || []).some(ipObj => (ipObj?.ip || '').includes(searchLower))
+        (Array.isArray(d.allNicknames) ? d.allNicknames : []).some(alias => extractAliasName(alias).toLowerCase().includes(searchLower)) ||
+        (Array.isArray(d.allIps) ? d.allIps : []).some(ipObj => extractAliasIp(ipObj).includes(searchLower))
       );
     });
 
@@ -8413,21 +8429,32 @@ export default function App() {
       ),
     ];
 
-    const matchedOnline = allOnlineAcrossServers.find(
-      ({ player }) =>
-        (cleanGuidLower && player.guid.toLowerCase() === cleanGuidLower) ||
-        player.name.trim().toLowerCase() === targetNick.toLowerCase() ||
-        player.name.trim().toLowerCase() === cleanNickLower
-    );
+    const targetNickLower = targetNick.toLowerCase();
+
+    const matchedOnline = allOnlineAcrossServers.find(({ player }) => {
+      if (!player) return false;
+      const pGuidLower = String(player.guid || '').trim().toLowerCase();
+      const pNameLower = String(player.name || '').trim().toLowerCase();
+      return (
+        (Boolean(cleanGuidLower) && pGuidLower === cleanGuidLower) ||
+        (Boolean(pNameLower) && (pNameLower === targetNickLower || pNameLower === cleanNickLower))
+      );
+    });
 
     // 2. Check historical dossier in database
-    const matchedDossier = playerDossiers.find(
-      d =>
-        (cleanGuidLower && d.playerGuid.toLowerCase() === cleanGuidLower) ||
-        d.currentNickname.trim().toLowerCase() === targetNick.toLowerCase() ||
-        d.currentNickname.trim().toLowerCase() === cleanNickLower ||
-        (d.allNicknames || []).some(n => n.name.trim().toLowerCase() === targetNick.toLowerCase())
-    );
+    const matchedDossier = playerDossiers.find(d => {
+      if (!d) return false;
+      const dGuidLower = String(d.playerGuid || '').trim().toLowerCase();
+      const dNickLower = String(d.currentNickname || '').trim().toLowerCase();
+      return (
+        (Boolean(cleanGuidLower) && dGuidLower === cleanGuidLower) ||
+        (Boolean(dNickLower) && (dNickLower === targetNickLower || dNickLower === cleanNickLower)) ||
+        (Array.isArray(d.allNicknames) ? d.allNicknames : []).some(n => {
+          const aliasLower = extractAliasName(n).trim().toLowerCase();
+          return Boolean(aliasLower) && (aliasLower === targetNickLower || aliasLower === cleanNickLower);
+        })
+      );
+    });
 
     const originSrv =
       servers.find(s => s.id === (matchedOnline?.srvId || msg.serverId || matchedDossier?.serverId)) ||
@@ -8471,8 +8498,12 @@ export default function App() {
         totalPlayMinutes: matchedDossier.totalPlayMinutes || 1,
         isAlive: Boolean(matchedDossier.isOnlineNow),
         connectionState: matchedDossier.isOnlineNow ? matchedDossier.connectionState || 'in_game' : 'lobby',
-        allNicknames: (matchedDossier.allNicknames || []).map(n => n.name),
-        allIps: (matchedDossier.allIps || []).map(i => i.ip),
+        allNicknames: (Array.isArray(matchedDossier.allNicknames) ? matchedDossier.allNicknames : [])
+          .map(extractAliasName)
+          .filter(Boolean),
+        allIps: (Array.isArray(matchedDossier.allIps) ? matchedDossier.allIps : [])
+          .map(extractAliasIp)
+          .filter(Boolean),
         side: (matchedDossier.side as any) || 'BLUFOR',
         totalBans: getPlayerBanCount(matchedDossier),
         banHistory: getPlayerBanHistory(matchedDossier),
@@ -14553,14 +14584,32 @@ export default function App() {
     const updatedNicknames = existingDossier
       ? [
           { name: cleanName, lastUsed: nowIso },
-          ...existingDossier.allNicknames.filter(n => n.name.toLowerCase() !== cleanName.toLowerCase()),
+          ...(Array.isArray(existingDossier.allNicknames) ? existingDossier.allNicknames : [])
+            .map(n =>
+              typeof n === 'string'
+                ? { name: n, lastUsed: existingDossier.lastSeen || nowIso }
+                : n
+            )
+            .filter(n => {
+              const nm = extractAliasName(n);
+              return Boolean(nm) && nm.toLowerCase() !== cleanName.toLowerCase();
+            }),
         ]
       : [{ name: cleanName, lastUsed: nowIso }];
 
     const updatedIps = existingDossier
       ? [
           { ip: cleanIp, lastUsed: nowIso, country: 'RU' },
-          ...existingDossier.allIps.filter(i => i.ip !== cleanIp),
+          ...(Array.isArray(existingDossier.allIps) ? existingDossier.allIps : [])
+            .map(i =>
+              typeof i === 'string'
+                ? { ip: i, lastUsed: existingDossier.lastSeen || nowIso, country: existingDossier.country || 'RU' }
+                : i
+            )
+            .filter(i => {
+              const ipVal = extractAliasIp(i);
+              return Boolean(ipVal) && ipVal !== cleanIp;
+            }),
         ]
       : [{ ip: cleanIp, lastUsed: nowIso, country: 'RU' }];
 
@@ -15239,7 +15288,7 @@ export default function App() {
         ipAddress: updated.lastIp || '0.0.0.0',
         country: updated.country || prev.country,
         totalPlayMinutes: updated.totalPlayMinutes,
-        allNicknames: (updated.allNicknames || []).map(n => (typeof n === 'string' ? n : n.name)),
+        allNicknames: (Array.isArray(updated.allNicknames) ? updated.allNicknames : []).map(extractAliasName).filter(Boolean),
         allIps: (updated.allIps || [])
           .map(i => (typeof i === 'string' ? i : i.ip))
           .filter(ip => Boolean(ip && ip !== '0.0.0.0')),
@@ -15271,24 +15320,24 @@ export default function App() {
       const cleanIp = editDossierLastIp.trim() || '0.0.0.0';
       const nowIso = new Date().toISOString();
 
-      const nextAliases = [...(editingDossierModal.allNicknames || [])];
+      const nextAliases = [...(Array.isArray(editingDossierModal.allNicknames) ? editingDossierModal.allNicknames : [])];
       if (
         cleanNick &&
         !nextAliases.some(
-          a => (typeof a === 'string' ? a : a.name).trim().toLowerCase() === cleanNick.toLowerCase()
+          a => extractAliasName(a).trim().toLowerCase() === cleanNick.toLowerCase()
         )
       ) {
         nextAliases.unshift({ name: cleanNick, lastUsed: nowIso });
       }
 
-      const nextIps = [...(editingDossierModal.allIps || [])].filter(i => {
-        const ipStr = typeof i === 'string' ? i : i?.ip;
+      const nextIps = [...(Array.isArray(editingDossierModal.allIps) ? editingDossierModal.allIps : [])].filter(i => {
+        const ipStr = extractAliasIp(i).trim();
         return Boolean(ipStr && ipStr !== '0.0.0.0');
       });
       if (
         cleanIp &&
         cleanIp !== '0.0.0.0' &&
-        !nextIps.some(i => (typeof i === 'string' ? i : i.ip).trim() === cleanIp)
+        !nextIps.some(i => extractAliasIp(i).trim() === cleanIp)
       ) {
         nextIps.unshift({ ip: cleanIp, lastUsed: nowIso, country: editDossierCountry || 'RU' });
       }
@@ -19307,7 +19356,7 @@ export default function App() {
                           [
                             player.ipAddress,
                             ...(player.allIps || []),
-                            ...(pDos?.allIps?.map(ipObj => ipObj.ip) || []),
+                            ...(Array.isArray(pDos?.allIps) ? pDos.allIps.map(extractAliasIp) : []),
                           ]
                             .map(ip => unwrapAndCleanIpv4(ip || ''))
                             .filter(
@@ -23064,9 +23113,9 @@ export default function App() {
                                     connectionState: dossier.isOnlineNow
                                       ? dossier.connectionState || 'in_game'
                                       : 'lobby',
-                                    allNicknames: (dossier.allNicknames || []).map(n => n.name),
-                                    allIps: (dossier.allIps || [])
-                                      .map(i => i.ip)
+                                    allNicknames: (Array.isArray(dossier.allNicknames) ? dossier.allNicknames : []).map(extractAliasName).filter(Boolean),
+                                    allIps: (Array.isArray(dossier.allIps) ? dossier.allIps : [])
+                                      .map(extractAliasIp)
                                       .filter(ip => Boolean(ip && ip !== '0.0.0.0')),
                                     side: (dossier.side as any) || 'BLUFOR',
                                     totalBans: getPlayerBanCount(dossier),
@@ -23109,22 +23158,25 @@ export default function App() {
 
                           {/* Aliases Tag */}
                           <div className="flex items-center space-x-1.5">
-                            {(dossier.allNicknames.length > 1 || isMasterAdmin) && (
+                            {((Array.isArray(dossier.allNicknames) ? dossier.allNicknames.length : 0) > 1 || isMasterAdmin) && (
                               <button
                                 type="button"
                                 onClick={() =>
                                   setPlayerForAliases({
                                     name: dossier.currentNickname,
                                     guid: dossier.playerGuid,
-                                    aliases: dossier.allNicknames,
-                                    ips: (dossier.allIps || []).filter(i => i.ip && i.ip !== '0.0.0.0'),
+                                    aliases: Array.isArray(dossier.allNicknames) ? dossier.allNicknames : [],
+                                    ips: (Array.isArray(dossier.allIps) ? dossier.allIps : []).filter(i => {
+                                      const ipVal = extractAliasIp(i);
+                                      return Boolean(ipVal && ipVal !== '0.0.0.0');
+                                    }),
                                   })
                                 }
                                 className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/30 flex items-center space-x-1 cursor-pointer"
                                 title="Просмотр и управление историей никнеймов и IP"
                               >
                                 <Tag className="w-3 h-3" />
-                                <span>{dossier.allNicknames.length} ника ▾</span>
+                                <span>{Array.isArray(dossier.allNicknames) ? dossier.allNicknames.length : 0} ника ▾</span>
                               </button>
                             )}
                           </div>
@@ -23442,7 +23494,7 @@ export default function App() {
                                   const names = Array.from(
                                     new Set([
                                       dossier.currentNickname,
-                                      ...(dossier.allNicknames || []).map(n => n.name),
+                                      ...(Array.isArray(dossier.allNicknames) ? dossier.allNicknames : []).map(extractAliasName),
                                     ].filter(Boolean))
                                   );
                                   fetchPlayerChatHistoryFromMariaDB(
@@ -23544,9 +23596,9 @@ export default function App() {
                                 connectionState: dossier.isOnlineNow
                                   ? dossier.connectionState || 'in_game'
                                   : 'lobby',
-                                allNicknames: (dossier.allNicknames || []).map(n => n.name),
-                                allIps: (dossier.allIps || [])
-                                  .map(i => i.ip)
+                                allNicknames: (Array.isArray(dossier.allNicknames) ? dossier.allNicknames : []).map(extractAliasName).filter(Boolean),
+                                allIps: (Array.isArray(dossier.allIps) ? dossier.allIps : [])
+                                  .map(extractAliasIp)
                                   .filter(ip => Boolean(ip && ip !== '0.0.0.0')),
                                 side: (dossier.side as any) || 'BLUFOR',
                                 totalBans: getPlayerBanCount(dossier),
@@ -23579,7 +23631,7 @@ export default function App() {
                                 const names = Array.from(
                                   new Set([
                                     dossier.currentNickname,
-                                    ...(dossier.allNicknames || []).map(n => n.name),
+                                    ...(Array.isArray(dossier.allNicknames) ? dossier.allNicknames : []).map(extractAliasName),
                                   ].filter(Boolean))
                                 );
                                 fetchPlayerChatHistoryFromMariaDB(
@@ -24903,8 +24955,8 @@ export default function App() {
                                         isAlive: true,
                                         ipAddress: d.lastIp,
                                         country: d.country,
-                                        allNicknames: (d.allNicknames || []).map(n => n.name),
-                                        allIps: (d.allIps || []).map(i => i.ip),
+                                        allNicknames: (Array.isArray(d.allNicknames) ? d.allNicknames : []).map(extractAliasName).filter(Boolean),
+                                        allIps: (Array.isArray(d.allIps) ? d.allIps : []).map(extractAliasIp).filter(Boolean),
                                         totalBans: getPlayerBanCount(d),
                                         banHistory: getPlayerBanHistory(d),
                                         serverId: d.serverId || b.serverId,
@@ -31622,9 +31674,9 @@ function createWindow() {
             <div className="space-y-2">
               <span className="text-xs font-semibold text-slate-300">Все известные никнеймы с этим GUID:</span>
               <div className="bg-slate-950 rounded-2xl border border-slate-800 p-3 space-y-2 max-h-40 overflow-y-auto">
-                {playerForAliases.aliases.map((alias, idx) => {
-                  const nameStr = typeof alias === 'string' ? alias : alias.name;
-                  const dateStr = typeof alias === 'string' ? null : alias.lastUsed;
+                {(Array.isArray(playerForAliases.aliases) ? playerForAliases.aliases : []).map((alias, idx) => {
+                  const nameStr = extractAliasName(alias);
+                  const dateStr = alias && typeof alias === 'object' ? (alias as any).lastUsed : null;
                   return (
                     <div key={idx} className="flex items-center justify-between text-xs py-1 border-b border-slate-800/60 last:border-0">
                       <div className="flex items-center space-x-2">
@@ -31673,8 +31725,8 @@ function createWindow() {
             <div className="space-y-2">
               <span className="text-xs font-semibold text-slate-300">История IP адресов:</span>
               <div className="bg-slate-950 rounded-2xl border border-slate-800 p-3 space-y-2 max-h-36 overflow-y-auto">
-                {playerForAliases.ips.map((ipItem, idx) => {
-                  const ipStr = typeof ipItem === 'string' ? ipItem : ipItem.ip;
+                {(Array.isArray(playerForAliases.ips) ? playerForAliases.ips : []).map((ipItem, idx) => {
+                  const ipStr = extractAliasIp(ipItem);
                   return (
                     <div key={idx} className="flex items-center justify-between text-xs py-1 font-mono">
                       <div className="flex items-center space-x-1.5">

@@ -898,8 +898,12 @@ export function mergePlayerDossierRecords(
   addNick(primaryNickname, latestLastSeen);
   addNick(existing.currentNickname, existing.lastSeen || latestLastSeen);
   addNick(incoming.currentNickname, incoming.lastSeen || latestLastSeen);
-  (existing.allNicknames || []).forEach(n => addNick(n.name, n.lastUsed || existing.lastSeen));
-  (incoming.allNicknames || []).forEach(n => addNick(n.name, n.lastUsed || incoming.lastSeen));
+  (Array.isArray(existing.allNicknames) ? existing.allNicknames : []).forEach(n =>
+    addNick(typeof n === 'string' ? n : String(n?.name || ''), (n && typeof n === 'object' && n.lastUsed) || existing.lastSeen)
+  );
+  (Array.isArray(incoming.allNicknames) ? incoming.allNicknames : []).forEach(n =>
+    addNick(typeof n === 'string' ? n : String(n?.name || ''), (n && typeof n === 'object' && n.lastUsed) || incoming.lastSeen)
+  );
 
   const primaryIp =
     isIncomingNewer && incoming.lastIp && incoming.lastIp !== '0.0.0.0'
@@ -919,8 +923,12 @@ export function mergePlayerDossierRecords(
   addIp(primaryIp, latestLastSeen, incoming.country || existing.country);
   addIp(existing.lastIp, existing.lastSeen || latestLastSeen, existing.country);
   addIp(incoming.lastIp, incoming.lastSeen || latestLastSeen, incoming.country);
-  (existing.allIps || []).forEach(i => addIp(i.ip, i.lastUsed || existing.lastSeen, i.country));
-  (incoming.allIps || []).forEach(i => addIp(i.ip, i.lastUsed || incoming.lastSeen, i.country));
+  (Array.isArray(existing.allIps) ? existing.allIps : []).forEach(i =>
+    addIp(typeof i === 'string' ? i : String(i?.ip || ''), (i && typeof i === 'object' && i.lastUsed) || existing.lastSeen, i && typeof i === 'object' ? i.country : undefined)
+  );
+  (Array.isArray(incoming.allIps) ? incoming.allIps : []).forEach(i =>
+    addIp(typeof i === 'string' ? i : String(i?.ip || ''), (i && typeof i === 'object' && i.lastUsed) || incoming.lastSeen, i && typeof i === 'object' ? i.country : undefined)
+  );
 
   const srvMap = new Map<string, { serverId: string; serverName: string; lastSeen: string }>();
   for (const sp of [...(existing.serversPlayed || []), ...(incoming.serversPlayed || [])]) {

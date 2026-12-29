@@ -1682,21 +1682,28 @@ export function notifyDossierListeners() {
     const loser = scoreQuality(d) > scoreQuality(existing) ? existing : d;
 
     const nickMap = new Map<string, { name: string; lastUsed: string }>();
-    for (const n of [...(winner.allNicknames || []), ...(loser.allNicknames || [])]) {
-      if (!n || !n.name) continue;
-      const k = n.name.toLowerCase();
-      if (!nickMap.has(k)) nickMap.set(k, n);
+    for (const rawN of [...(Array.isArray(winner.allNicknames) ? winner.allNicknames : []), ...(Array.isArray(loser.allNicknames) ? loser.allNicknames : [])] as unknown[]) {
+      const nickStr = typeof rawN === 'string' ? rawN.trim() : String((rawN as any)?.name || '').trim();
+      if (!nickStr) continue;
+      const k = nickStr.toLowerCase();
+      if (!nickMap.has(k)) {
+        nickMap.set(k, {
+          name: nickStr,
+          lastUsed: (rawN && typeof rawN === 'object' && (rawN as any).lastUsed) || winner.lastSeen || '',
+        });
+      }
     }
     winner.allNicknames = Array.from(nickMap.values());
 
     const ipMap = new Map<string, { ip: string; lastUsed: string; country: string }>();
-    for (const ipObj of [...(winner.allIps || []), ...(loser.allIps || [])]) {
-      if (!ipObj || !ipObj.ip || ipObj.ip === '0.0.0.0') continue;
-      if (!ipMap.has(ipObj.ip)) {
-        ipMap.set(ipObj.ip, {
-          ip: ipObj.ip,
-          lastUsed: ipObj.lastUsed || '',
-          country: ipObj.country || 'RU',
+    for (const rawIpObj of [...(Array.isArray(winner.allIps) ? winner.allIps : []), ...(Array.isArray(loser.allIps) ? loser.allIps : [])] as unknown[]) {
+      const ipStr = typeof rawIpObj === 'string' ? rawIpObj.trim() : String((rawIpObj as any)?.ip || '').trim();
+      if (!ipStr || ipStr === '0.0.0.0') continue;
+      if (!ipMap.has(ipStr)) {
+        ipMap.set(ipStr, {
+          ip: ipStr,
+          lastUsed: (rawIpObj && typeof rawIpObj === 'object' && (rawIpObj as any).lastUsed) || '',
+          country: (rawIpObj && typeof rawIpObj === 'object' && (rawIpObj as any).country) || 'RU',
         });
       }
     }
@@ -3702,12 +3709,19 @@ export async function syncLivePlayersToDatabase(
     const mergedNickStrings = Array.from(
       new Set([p.name, ...(p.allNicknames || [])].filter(Boolean))
     );
-    const prevNickObjs = existing?.allNicknames || [];
+    const prevNickObjs = Array.isArray(existing?.allNicknames) ? existing.allNicknames : [];
     const updatedNicknames = [
       ...mergedNickStrings.map(n => ({ name: n, lastUsed: nowIso })),
-      ...prevNickObjs.filter(
-        n => !mergedNickStrings.some(m => m.toLowerCase() === n.name.toLowerCase())
-      ),
+      ...prevNickObjs
+        .map(n =>
+          typeof n === 'string'
+            ? { name: n, lastUsed: existing?.lastSeen || nowIso }
+            : n
+        )
+        .filter(n => {
+          const nName = String(n?.name || '').trim();
+          return Boolean(nName) && !mergedNickStrings.some(m => m.toLowerCase() === nName.toLowerCase());
+        }),
     ];
 
     const incomingIp =
@@ -6744,11 +6758,11 @@ export async function importPlayerDossiersBatch(
       addNick(primaryNick, mergedLastSeen);
       addNick(existing.currentNickname, existing.lastSeen || mergedLastSeen);
       addNick(rawInc.currentNickname, rawInc.lastSeen || mergedLastSeen);
-      (existing.allNicknames || []).forEach(n =>
-        addNick(typeof n === 'string' ? n : n.name, (n && n.lastUsed) || existing.lastSeen)
+      (Array.isArray(existing.allNicknames) ? existing.allNicknames : []).forEach(n =>
+        addNick(typeof n === 'string' ? n : String(n?.name || ''), (n && typeof n === 'object' && n.lastUsed) || existing.lastSeen)
       );
-      (rawInc.allNicknames || []).forEach(n =>
-        addNick(typeof n === 'string' ? n : n.name, (n && n.lastUsed) || rawInc.lastSeen)
+      (Array.isArray(rawInc.allNicknames) ? rawInc.allNicknames : []).forEach(n =>
+        addNick(typeof n === 'string' ? n : String(n?.name || ''), (n && typeof n === 'object' && n.lastUsed) || rawInc.lastSeen)
       );
 
       const primaryIp =
@@ -6767,18 +6781,18 @@ export async function importPlayerDossiersBatch(
       addIp(primaryIp, mergedLastSeen, rawInc.country || existing.country);
       addIp(existing.lastIp, existing.lastSeen || mergedLastSeen, existing.country);
       addIp(rawInc.lastIp, rawInc.lastSeen || mergedLastSeen, rawInc.country);
-      (existing.allIps || []).forEach(i =>
+      (Array.isArray(existing.allIps) ? existing.allIps : []).forEach(i =>
         addIp(
-          typeof i === 'string' ? i : i.ip,
-          (i && i.lastUsed) || existing.lastSeen,
-          typeof i === 'object' ? i.country : existing.country
+          typeof i === 'string' ? i : String(i?.ip || ''),
+          (i && typeof i === 'object' && i.lastUsed) || existing.lastSeen,
+          (i && typeof i === 'object' ? i.country : undefined) || existing.country
         )
       );
-      (rawInc.allIps || []).forEach(i =>
+      (Array.isArray(rawInc.allIps) ? rawInc.allIps : []).forEach(i =>
         addIp(
-          typeof i === 'string' ? i : i.ip,
-          (i && i.lastUsed) || rawInc.lastSeen,
-          typeof i === 'object' ? i.country : rawInc.country
+          typeof i === 'string' ? i : String(i?.ip || ''),
+          (i && typeof i === 'object' && i.lastUsed) || rawInc.lastSeen,
+          (i && typeof i === 'object' ? i.country : undefined) || rawInc.country
         )
       );
 
@@ -11178,8 +11192,8 @@ export function injectRealtimePlayerEvent(event: any): void {
 
       const existingIdx = mariaStore.dossiers.findIndex(
         d =>
-          (gLower && !gLower.startsWith('connecting-') && d.playerGuid.toLowerCase() === gLower) ||
-          (nLower && d.currentNickname.trim().toLowerCase() === nLower)
+          (gLower && !gLower.startsWith('connecting-') && String(d?.playerGuid || '').toLowerCase() === gLower) ||
+          (nLower && String(d?.currentNickname || '').trim().toLowerCase() === nLower)
       );
       if (existingIdx >= 0) {
         const existing = mariaStore.dossiers[existingIdx];
@@ -11253,8 +11267,8 @@ export function injectRealtimePlayerEvent(event: any): void {
     const pNameLower = String(p.name || '').trim().toLowerCase();
     const idx = mariaStore.dossiers.findIndex(
       d =>
-        (pGuidLower && !pGuidLower.startsWith('connecting-') && d.playerGuid.toLowerCase() === pGuidLower) ||
-        (pNameLower && d.currentNickname.trim().toLowerCase() === pNameLower)
+        (pGuidLower && !pGuidLower.startsWith('connecting-') && String(d?.playerGuid || '').toLowerCase() === pGuidLower) ||
+        (pNameLower && String(d?.currentNickname || '').trim().toLowerCase() === pNameLower)
     );
     if (idx >= 0) {
       const existing = mariaStore.dossiers[idx];
